@@ -1,0 +1,241 @@
+/*
+ * Opmaaktaal voor gegenereerde pagina's.
+ *
+ * Dit is de complete woordenschat die het model tot zijn beschikking heeft; de
+ * beschrijving ervan staat in skills/page-render.md en gaat mee de prompt in.
+ * Elke klasse die je hier toevoegt, moet daar én in de allowlist van
+ * public/sanitize.js worden bijgeschreven — anders wordt hij er bij het
+ * renderen weer uitgefilterd.
+ *
+ * Ontwerpuitgangspunt: redactioneel, rustig, één kolom die ademt. De inhoud
+ * komt van een website en moet lezen als een geschreven pagina, niet als een
+ * chatantwoord met kopjes.
+ */
+
+.doc {
+  --doc-gap: 30px;
+  max-width: 720px;
+  margin: 0 auto;
+  font-size: 16.5px;
+  line-height: 1.68;
+  color: var(--text);
+}
+
+/* De volledige afstandsregeling staat onderaan, bij "afstand tussen broers".
+   Ze moet ná de componenten staan die hun eigen `margin: 0` zetten, anders
+   verliest ze het van hen — zie de toelichting daar. */
+
+/* ---------- typografie ---------- */
+
+.doc h1,
+.doc h2,
+.doc h3 {
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin: 0;
+  text-wrap: balance;
+}
+
+.doc h1, .doc .title { font-size: clamp(28px, 4.4vw, 38px); font-weight: 660; }
+.doc h2 { font-size: 22px; font-weight: 620; }
+.doc h3 { font-size: 17px; font-weight: 620; }
+
+.eyebrow {
+  font-size: 12px;
+  font-weight: 640;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0;
+}
+
+.lede {
+  font-size: 19px;
+  line-height: 1.56;
+  color: var(--text);
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.muted { color: var(--text-muted); }
+.small { font-size: 13.5px; line-height: 1.55; }
+
+.doc p { margin: 0; text-wrap: pretty; }
+.doc strong { font-weight: 620; }
+.doc a { color: var(--accent); text-underline-offset: 2px; }
+
+/* ---------- afstand tussen broers ----------
+ *
+ * Alle verticale ruimte in een gegenereerde pagina wordt hier geregeld, en de
+ * plek in het bestand is geen ordekwestie maar de reden dat het werkt.
+ *
+ * De valkuil: `.doc > * + *` is maar (0,1,0), terwijl elke component hierboven
+ * zijn eigen `margin: 0` zet mét een typeselector erin — `.doc p` en
+ * `.doc h1, .doc h2, .doc h3` zijn (0,1,1) en wonnen dus altijd. Alleen
+ * elementen zónder eigen margeregel (`.grid`, `.callout`) kregen hun 30px; de
+ * lede plakte aan de titel en elke kop aan het blok erboven. Er stond ooit een
+ * `margin-bottom: -12px` op de koppen om dat te maskeren, en die lekte
+ * vervolgens in elke container met een kleinere eigen afstand: in een `.card`
+ * werd 8 − 12 = −4 en schoof de kop over zijn eigen alinea heen.
+ *
+ * Daarom staat elke regel hier met minstens één typeselector, zodat hij even
+ * zwaar weegt als de reset, en helemaal onderaan, zodat de gelijke stand op
+ * bronvolgorde in ons voordeel valt. Verplaats dit blok niet naar boven en
+ * gebruik hier nooit een negatieve marge: het eerste maakt het stil kapot, het
+ * tweede lekt in elke container.
+ *
+ * De volgorde binnen het blok telt ook: van ruim naar krap, want bij gelijke
+ * specificiteit wint de laatste. */
+.doc > * + * { margin-top: var(--doc-gap); }
+.doc > * + h1,
+.doc > * + h2,
+.doc > * + h3,
+.doc > * + p { margin-top: var(--doc-gap); }
+
+/* Uitzonderingen: wat bij elkaar hoort, staat dichter bij elkaar. */
+.doc > p + p { margin-top: 14px; }
+.doc > h2 + *,
+.doc > h3 + * { margin-top: 18px; }
+.doc > .eyebrow + * { margin-top: 12px; }
+.doc > .title + .lede { margin-top: 14px; }
+.doc > * + .divider { margin-top: var(--doc-gap); }
+
+.doc code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.doc pre {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  overflow-x: auto;
+  margin: 0;
+}
+.doc pre code { background: none; border: 0; padding: 0; font-size: 13.5px; line-height: 1.6; }
+
+/* ---------- ritme ---------- */
+
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.stack > * { margin: 0 !important; }
+
+.divider { border: 0; border-top: 1px solid var(--border); margin: 0; }
+
+/* ---------- lijsten ---------- */
+
+.doc ul, .doc ol { margin: 0; padding-left: 22px; }
+.doc li + li { margin-top: 7px; }
+.doc li::marker { color: var(--text-muted); }
+
+/* Genummerde stappen met een eigen cijferschijfje. */
+.doc .steps { list-style: none; padding: 0; counter-reset: step; display: flex; flex-direction: column; gap: 14px; }
+.doc .steps > li {
+  counter-increment: step;
+  position: relative;
+  padding-left: 42px;
+  margin: 0;
+}
+.steps > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 640;
+  display: grid;
+  place-items: center;
+}
+
+/* ---------- blokken ---------- */
+
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+/* `.doc` ervoor, om dezelfde reden als bij `.tags` verderop: zonder die extra
+   klasse is `.card > * + *` maar (0,1,0) en wint `.doc p { margin: 0 }` — dan
+   staat de tekst in de kaart strak tegen zijn eigen kopje aan. */
+.doc .card > * + * { margin-top: 10px; }
+.card h3 { font-size: 15.5px; }
+
+.callout {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--text-muted);
+  border-radius: 0 10px 10px 0;
+  background: var(--surface-2);
+  padding: 14px 16px;
+  font-size: 15px;
+}
+.doc .callout > * + * { margin-top: 10px; }
+.callout-info { border-left-color: var(--accent); }
+.callout-warn { border-left-color: #d98324; }
+.callout-ok { border-left-color: #2f9e5f; }
+
+.quote {
+  margin: 0;
+  padding-left: 18px;
+  border-left: 3px solid var(--border);
+  font-size: 17px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+/* Sleutel-waardetabel: definities, specificaties, opties. */
+.kv { width: 100%; border-collapse: collapse; font-size: 14.5px; display: block; overflow-x: auto; }
+.kv th, .kv td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.kv thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); font-weight: 620; }
+.kv tbody tr:last-child th, .kv tbody tr:last-child td { border-bottom: 0; }
+.kv tbody th { font-weight: 600; white-space: nowrap; padding-right: 20px; }
+
+/* `.doc ul` en `.doc li + li` hebben hogere specificiteit dan een kale
+   componentklasse en wonnen daarvan, ongeacht bronvolgorde: stappenlijsten
+   stonden 22px ingesprongen en tagchips 7px getrapt. Vandaar `.doc` ervoor. */
+.doc .tags { display: flex; flex-wrap: wrap; gap: 7px; padding: 0; list-style: none; }
+.doc .tags > li { margin: 0; }
+.doc .tag {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 11px;
+}
+
+/* Inline bronverwijzing: klein superscript-chipje achter een bewering. */
+.ref {
+  display: inline-block;
+  min-width: 16px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 640;
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 0 4px;
+  margin-left: 2px;
+  text-decoration: none;
+  vertical-align: 2px;
+}
+.ref:hover { background: var(--accent); color: #fff; }
+
+@media (max-width: 640px) {
+  .doc { --doc-gap: 24px; font-size: 16px; }
+  .lede { font-size: 17.5px; }
+}

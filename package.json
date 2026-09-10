@@ -1,0 +1,28 @@
+{
+  "name": "sitemind",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Give your static site a mind. Ontvangt inhoud via een upload-API, indexeert die lokaal en beantwoordt vragen met bronvermelding.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "dev": "tsx watch src/server.ts",
+    "upload": "node scripts/upload.js",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx tests/run.mts"
+  },
+  "dependencies": {
+    "@fastify/static": "^10.1.3",
+    "cheerio": "^1.2.0",
+    "domhandler": "^6.0.1",
+    "fastify": "^5.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2"
+  }
+}

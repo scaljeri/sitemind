@@ -1,0 +1,15 @@
+# De index hoort in een volume, niet in het image (zie Dockerfile). Een
+# meegekopieerde lokale data/ zou een index van een andere machine het image in
+# smokkelen, en die wordt bij het eerste volume alsnog onzichtbaar — je weet dan
+# niet meer wat je draait.
+data/
+# Het ingest-token staat hierin.
+.env
+node_modules/
+.git/
+.claude/
+*.md
+!skills/*.md
+Dockerfile
+.dockerignore
+tests/

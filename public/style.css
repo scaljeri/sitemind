@@ -1,0 +1,726 @@
+:root {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f6f7f9;
+  --text: #1f2328;
+  --text-muted: #6b7280;
+  --border: #e3e6ea;
+  --accent: #2f6df6;
+  --accent-soft: #eaf0fe;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 8px 24px rgba(16, 24, 40, 0.06);
+  --radius: 14px;
+  --max: 760px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115;
+    --surface: #161a20;
+    --surface-2: #1b2028;
+    --text: #e8eaed;
+    --text-muted: #9aa3af;
+    --border: #262b33;
+    --accent: #6f9bff;
+    --accent-soft: #1b2540;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+* { box-sizing: border-box; }
+
+/* Een eigen `display` wint van de UA-regel voor [hidden]; zonder dit blijft
+   bijvoorbeeld de offline-balk (display:flex) altijd in beeld staan. */
+[hidden] { display: none !important; }
+
+/* Alleen voor schermlezers: de statusregel bij het antwoord. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  min-height: 100vh;
+}
+
+/* ---------- topbar ---------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  z-index: 10;
+}
+
+body[data-view='home'] .topbar { border-bottom-color: transparent; }
+body[data-view='home'] .topbar .search--bar,
+body[data-view='home'] .brand { display: none; }
+
+/* Op het homescherm vallen de merknaam en de zoekbalk weg, en dan stond de
+   sitekeuze helemaal links — terwijl zijn menu met `right: 0` naar links
+   uitklapt en dus half buiten beeld viel. De `margin-left: auto` van
+   `.topbar-status` gaat hier uit, zodat `justify-content` allebei naar rechts
+   duwt en het menu weer naar binnen opent. */
+body[data-view='home'] .topbar { justify-content: flex-end; }
+body[data-view='home'] .topbar-status { margin-left: 0; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--accent), #9b6bff);
+}
+
+.topbar-status {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.pill {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+.ghost {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 11px;
+  cursor: pointer;
+}
+.ghost:hover { color: var(--text); border-color: var(--text-muted); }
+.ghost:disabled { opacity: 0.55; cursor: default; }
+
+/* Knoppen die hun eigen label vervangen ("Kopieer antwoord" → "Gekopieerd",
+   "Verbinden…") krompen mee, waardoor alles ernaast verschoof terwijl je erop
+   keek. Een ondergrens houdt de rij stil. */
+[data-action='copy'] { min-width: 13ch; }
+[data-action='reconnect'] { min-width: 11ch; }
+a.ghost { display: inline-block; text-decoration: none; }
+
+/* ---------- search ---------- */
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 6px 6px 18px;
+  box-shadow: var(--shadow);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.search:focus-within { border-color: var(--accent); }
+
+.search--bar { flex: 1; max-width: 560px; padding: 3px 3px 3px 16px; }
+.search--hero { width: min(100%, 620px); padding: 8px 8px 8px 22px; }
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  padding: 8px 0;
+}
+.search--hero .search-input { font-size: 17px; padding: 10px 0; }
+.search-input::-webkit-search-cancel-button { display: none; }
+
+.search-submit {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.search--bar .search-submit { width: 30px; height: 30px; font-size: 15px; }
+.search-submit:hover { filter: brightness(1.08); }
+
+/* ---------- taalkeuze ---------- */
+
+.langpick { position: relative; flex-shrink: 0; }
+
+/* Alleen de vlag. Een taalnaam erbij zou de kop in elke taal een andere breedte
+   geven, en de vlag is in de hoek het snelste herkenningspunt. */
+.langpick-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.langpick-button:hover { border-color: var(--accent); }
+
+.langpick-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 31;
+  min-width: 170px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+
+.langpick-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.langpick-item:hover { background: var(--surface-2); }
+.langpick-item[aria-checked='true'] { color: var(--accent); font-weight: 600; }
+.langpick-flag { font-size: 15px; line-height: 1; }
+
+/* ---------- sitekeuze ---------- */
+
+.sourcepick { position: relative; flex-shrink: 0; }
+
+.sourcepick-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+.sourcepick-button:hover { border-color: var(--accent); }
+.sourcepick-button > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sourcepick-caret { color: var(--text-muted); font-size: 10px; }
+
+.sourcepick-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  min-width: 240px;
+  max-width: 340px;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+
+.sourcepick-item {
+  display: flex;
+  /* Boven uitlijnen, niet centreren: een sitenaam die over drie regels loopt
+     zette het vinkje anders midden náást regel twee, los van de tekst waar het
+     bij hoort. De marge tikt hem op de hoogte van de eerste regel. */
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.sourcepick-item:hover { background: var(--surface-2); }
+.sourcepick-item input { accent-color: var(--accent); flex-shrink: 0; margin: 4px 0 0; }
+/* Zonder titel is de sleutel het enige houvast; die moet kunnen afbreken. */
+.sourcepick-item span { overflow-wrap: anywhere; }
+
+/* "Alle sites" staat los van de lijst: het is geen site maar een bediening. */
+.sourcepick-all { border-bottom: 1px solid var(--border); margin-bottom: 4px; padding-bottom: 8px; }
+
+/* ---------- home ---------- */
+
+main { padding: 0 20px 96px; }
+
+.home {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-top: min(18vh, 140px);
+}
+body[data-view='results'] .home { display: none; }
+body[data-view='home'] .results,
+body[data-view='home'] .page { display: none; }
+
+/* Twee weergaven van hetzelfde antwoord; er is er altijd precies één zichtbaar. */
+body[data-mode='page'] .results { display: none; }
+body[data-mode='refs'] .page { display: none; }
+
+/* ---------- pagina-modus ---------- */
+
+.page { max-width: 760px; margin: 0 auto; padding-top: 34px; }
+
+/* `tabindex="-1"` staat er zodat de focus niet op <body> valt als het
+   hero-formulier verdwijnt (zie ask() in app.js), maar maakt het paneel ook
+   klik-focusbaar: de browser trok een volledige ring om de hele sectie,
+   zowel meteen bij de eerste vraag als bij elke klik erin — terwijl klikken
+   niets doet. `:focus-visible` lost dat níét op: die heuristiek kijkt óók
+   naar het vorige element, en dat is het zoekveld, dat als tekstveld altijd
+   een ring verdient. De sectie erft die status dus, ook na een muisklik.
+   Zichtbaar hoeft de focus hier niet te zijn: dat de hele pagina verandert
+   is de melding voor wie kijkt, en `[data-field="page-status"]` met
+   role="status" is de melding voor wie luistert. */
+.page:focus,
+.question:focus { outline: none; }
+
+/* Zolang er nog niets binnen is, houdt een skelet de pagina op zijn plek. */
+body[data-busy='true'] .page-body:empty::before {
+  content: '';
+  display: block;
+  height: 3px;
+  width: 140px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), #9b6bff);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.page-foot {
+  max-width: 720px;
+  margin: 46px auto 0;
+  padding-top: 22px;
+  border-top: 1px solid var(--border);
+}
+
+.page-note { margin: 14px 0 0; }
+.page-note a { color: var(--accent); }
+
+.home-title {
+  font-size: clamp(34px, 6vw, 52px);
+  font-weight: 680;
+  letter-spacing: -0.03em;
+  margin: 0 0 6px;
+  background: linear-gradient(120deg, var(--text), var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.home-subtitle { color: var(--text-muted); margin: 0 0 28px; }
+.home-meta { color: var(--text-muted); font-size: 13px; margin: 18px 0 0; min-height: 1.2em; }
+
+.sources-list {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 0 0;
+  margin: 0;
+  max-width: var(--max);
+}
+
+/* ---------- results ---------- */
+
+.results { max-width: var(--max); margin: 0 auto; padding-top: 30px; }
+
+.question {
+  font-size: 21px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  margin: 0 0 18px;
+}
+
+.answer-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  box-shadow: var(--shadow);
+}
+
+.answer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 12px;
+}
+.answer-head .muted { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: auto; }
+
+.spark {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--accent), #9b6bff);
+}
+body[data-busy='true'] .spark { animation: pulse 1.1s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+
+.answer-actions { margin-top: 16px; display: flex; align-items: center; gap: 8px; }
+
+/* Zonder ondergrens is de antwoordkaart tijdens het wachten één knipperend
+   streepje hoog en schiet hij bij het eerste token open. Eén regelhoogte
+   reserveren scheelt die sprong; meer reserveren zou juist een gat geven. */
+body[data-busy='true'] .answer:empty { min-height: 1.6em; }
+
+body[data-busy='true'] .answer:empty::after {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 17px;
+  background: var(--text-muted);
+  animation: blink 1s steps(2) infinite;
+  vertical-align: -3px;
+}
+@keyframes blink { 0%, 50% { opacity: 1; } 50.01%, 100% { opacity: 0; } }
+
+/* ---------- prose ---------- */
+
+.prose > *:first-child { margin-top: 0; }
+.prose > *:last-child { margin-bottom: 0; }
+.prose h2, .prose h3, .prose h4 { font-size: 16px; margin: 20px 0 8px; letter-spacing: -0.01em; }
+.prose p, .prose ul, .prose ol { margin: 0 0 12px; }
+.prose ul, .prose ol { padding-left: 22px; }
+.prose li { margin: 4px 0; }
+.prose a { color: var(--accent); }
+.prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.prose pre {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 0 0 12px;
+}
+.prose pre code { background: none; border: 0; padding: 0; font-size: 0.86em; }
+.prose blockquote {
+  margin: 0 0 12px;
+  padding-left: 14px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+}
+.prose table { border-collapse: collapse; width: 100%; margin: 0 0 12px; font-size: 14px; display: block; overflow-x: auto; }
+.prose th, .prose td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+.prose th { background: var(--surface-2); }
+
+.cite {
+  display: inline-block;
+  min-width: 17px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 0 4px;
+  margin: 0 1px;
+  text-decoration: none;
+  vertical-align: 1px;
+}
+.cite:hover { background: var(--accent); color: #fff; }
+
+/* ---------- sources ---------- */
+
+.sources-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin: 28px 0 10px;
+}
+
+.sources { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+
+/* Eén regel per bronpagina: een link, geen kaart met fragmenttekst. */
+.source {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 9px 12px;
+  background: var(--surface);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.4s, background-color 0.4s;
+}
+.source:hover { border-color: var(--accent); transform: translateY(-1px); }
+.source:hover .source-title { text-decoration: underline; }
+.source:target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* Een klik op [5] springt naar beneden en landt "ergens in het midden" — in een
+   lijst van acht regels is dat niet genoeg om te zien wélke erbij hoort.
+   `:target` hierboven doet dat werk niet: de klik gebruikt bewust
+   `replaceState` in plaats van `location.hash`, anders levert de terug-knop een
+   popstate op en gaat de hele vraag opnieuw naar het model. Bovendien wijst
+   `#bron-3` naar een leeg ankertje ín de regel, niet naar de regel zelf.
+   Vandaar dat app.js deze klasse zet, en na een paar seconden weer weghaalt —
+   de overgang hierboven laat hem dan uitdoven. */
+.source.aangewezen {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--surface-2);
+}
+
+.source-n {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+/* Zonder titel staat hier een URL; die moet kunnen afbreken. */
+.source-title { font-weight: 580; font-size: 14.5px; overflow-wrap: anywhere; }
+
+/* Uit welke bron deze pagina komt. Rechts uitgelijnd zodat hij een kolom vormt
+   in plaats van achter elke titel van wisselende lengte aan te slingeren; hij
+   krimpt eerder dan de titel, want de titel is het antwoord en dit de context. */
+.source-origin {
+  margin-left: auto;
+  padding-left: 14px;
+  /* Niét laten krimpen: de titel wrapt toch al over meerdere regels, dus die
+     kan de ruimte missen. Kromp de bronnaam mee, dan bleef er "Handleiding
+     Han…" over — een label dat je nog steeds niet vertelt waar de bron vandaan
+     komt, en dat is de enige vraag die deze kolom beantwoordt. De bovengrens
+     voorkomt dat een absurd lange bronnaam de titel wegdrukt. */
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+/* Alleen een sprongdoel voor [2], [3]… naar dezelfde pagina. */
+.source-anchor { display: inline-block; width: 0; }
+
+.error {
+  border: 1px solid #e5484d;
+  background: color-mix(in srgb, #e5484d 8%, transparent);
+  color: #c62a2f;
+  border-radius: 11px;
+  padding: 12px 14px;
+  margin-top: 16px;
+  font-size: 14px;
+}
+@media (prefers-color-scheme: dark) { .error { color: #ff9ea1; } }
+
+/* ---------- offline-melding ---------- */
+
+.offline {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  width: min(640px, calc(100% - 36px));
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: var(--surface);
+  border: 1px solid #e5484d;
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 12px 15px;
+  z-index: 21;
+}
+.offline strong { font-size: 13.5px; }
+.offline p { margin: 3px 0 0; font-size: 12.5px; color: var(--text-muted); }
+.offline .ghost { margin-left: auto; flex-shrink: 0; }
+
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; }
+  .topbar-status { order: 3; margin-left: 0; }
+  .search--bar { max-width: none; }
+}
+
+/* ---------- minder beweging ---------- */
+
+/* Wie dit in zijn systeem heeft staan, heeft er last van of wordt er onrustig
+   van. De pulserende en knipperende indicatoren blijven zichtbaar — ze zeggen
+   "er gebeurt iets" — maar staan stil, en niets verschuift meer geanimeerd. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .source:hover { transform: none; }
+}
+
+/* ---------- statistieken ---------- */
+
+/* Eén stijl voor elke ronde pictogramknop in de balk; de taalkeuze gebruikt
+   dezelfde maat, zodat ze naast elkaar niet verspringen. */
+.iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+}
+.iconbtn:hover { color: var(--accent); border-color: var(--accent); }
+.iconbtn svg { fill: currentColor; }
+
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 64px 18px 24px;
+  background: rgba(0, 0, 0, 0.55);
+  overflow-y: auto;
+}
+.sheet-card {
+  width: min(860px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 20px 22px 24px;
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.sheet-head h2 { margin: 0; font-size: 17px; }
+.sheet-head .iconbtn { margin-left: auto; font-size: 13px; }
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 10px;
+  margin-bottom: 22px;
+}
+.stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.stats-label { font-size: 11.5px; color: var(--text-muted); }
+.stats-value { font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+
+.stats-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.stats-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+/* De getalkolommen rechts uitlijnen: zo staan de duizendtallen onder elkaar en
+   zie je in één blik welke bron de grootste is. */
+.stats-table th.num, .stats-table td.num { text-align: right; white-space: nowrap; }
+.stats-table td { padding: 11px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+.stats-table td:not(:first-child) { padding-left: 14px; }
+.stats-table tr:last-child td { border-bottom: 0; }
+
+.stats-bron { display: block; font-weight: 580; }
+.stats-table code { font-size: 11.5px; color: var(--text-muted); }
+.stats-note, .stats-warn { display: block; font-size: 11.5px; margin-top: 3px; }
+.stats-note { color: var(--text-muted); }
+.stats-warn { color: var(--let-op, #e5a03c); }
+
+@media (max-width: 640px) {
+  .sheet { padding: 12px; }
+  /* De laatste twee kolommen zijn context, geen antwoord; die mogen weg
+     voordat de tabel zichzelf onleesbaar wringt. */
+  .stats-table th:nth-child(n + 5), .stats-table td:nth-child(n + 5) { display: none; }
+}

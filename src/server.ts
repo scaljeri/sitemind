@@ -1,0 +1,670 @@
+import Fastify from 'fastify';
+import fastifyStatic from '@fastify/static';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { timingSafeEqual } from 'node:crypto';
+import { loadConfig, readEnv } from './config.js';
+import { Store } from './store.js';
+import { indexPage, isEmpty } from './indexer.js';
+import { leesItems, itemAlsDocument, itemHash, type UploadItem } from './upload.js';
+import { search, buildCitations } from './search.js';
+import { buildPrompt, emptyAnswer, isAnswerLanguage, parseMode, DEFAULT_MODE } from './answer.js';
+import { chatStream, connect, embedModelName, ModelError, type ProviderStatus } from './provider.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+// `.env` als die er is, zodat het token lokaal op één plek staat in plaats van
+// één keer voor de app en één keer voor de scripts. Een echte omgevingsvariabele
+// wint: `loadEnvFile` overschrijft niet wat al gezet is, en zo blijft een
+// container of k8s-secret leidend. Een ontbrekend bestand gooit ENOENT en mag
+// het opstarten niet breken.
+try {
+  process.loadEnvFile?.('.env');
+} catch {
+  /* geen .env; dan komt alles uit de omgeving */
+}
+
+const cfg = await loadConfig(readEnv('CONFIG') ?? 'sitemind.config.json');
+const store = new Store(cfg.dbPath);
+// Bij élke start opnieuw, vóór het eerste verzoek: een titel die je in de config
+// bijstelt hoort meteen te gelden.
+store.setSources(cfg.sources);
+
+// Bronnen die uit de config verdwenen zijn, gaan hier weg. Dit is de enige plek
+// die een hele bron wist, dus hij zegt wát er weg is — een aantal alleen is niet
+// te onderscheiden van een bron die je zelf net hebt weggehaald.
+for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)))) {
+  console.warn(
+    `  ⚠️  Bron "${source}" staat niet meer in sources[]; ${pages} pagina('s) verwijderd.`,
+  );
+}
+
+/**
+ * Zonder token bestaan de upload-routes niet. Uit, niet open: elk ander endpoint
+ * van deze app leest, dit is het eerste dat schrijft — en het schrijft in de
+ * index die alle bezoekers lezen. Wie mag pushen bepaalt wat het model straks
+ * mét bronvermelding citeert.
+ *
+ * Geen lege standaardwaarde: dan is "vergeten te zetten" niet te onderscheiden
+ * van "bewust uit".
+ */
+const ACCESS_TOKEN = readEnv('ACCESS_TOKEN')?.trim() || null;
+
+/** Status van de koppeling met de modelserver(s); wordt bij het opstarten gevuld. */
+let ollama: ProviderStatus = {
+  ok: false,
+  host: cfg.chat.host,
+  version: null,
+  chatModel: cfg.chat.model,
+  chatProtocol: cfg.chat.protocol,
+  embedModel: cfg.embed?.model ?? null,
+  embedProtocol: cfg.embed?.protocol ?? null,
+  searchMode: cfg.embed ? 'hybrid' : 'keyword',
+  message: 'Nog niet verbonden met de modelserver.',
+  hint: null,
+};
+
+const app = Fastify({
+  logger: { level: process.env.LOG_LEVEL ?? 'warn' },
+  // Zie `server.maxUploadBytes` in de config: Fastify's standaard van 1 MB is
+  // te weinig voor een lange pagina, en de juiste grens hangt van je inhoud af.
+  bodyLimit: cfg.server.maxUploadBytes,
+  // Zonder dit blijft `app.close()` wachten op de gehijackte SSE-sockets, en
+  // dan reageert Ctrl+C niet zolang er ergens een tabblad openstaat.
+  forceCloseConnections: true,
+});
+await app.register(fastifyStatic, { root: join(here, '..', 'public') });
+
+app.get('/api/config', async () => ({
+  title: cfg.title,
+  subtitle: cfg.subtitle,
+  // Uit de config, dus inclusief een bron waar nog niets in staat. Kwam deze
+  // lijst uit `pages`, dan ontbrak precies de bron waar je als eerste naartoe
+  // pusht — en dan kon je hem in de UI ook niet kiezen.
+  sources: store.stats().sources,
+  chatModel: cfg.chat.model,
+  embedModel: cfg.embed?.model ?? null,
+  // De UI mag laten zien dat er zónder vectoren gezocht wordt; anders lijkt een
+  // mager antwoord een modelprobleem terwijl het de zoekhelft is die ontbreekt.
+  searchMode: cfg.embed ? 'hybrid' : 'keyword',
+  defaultMode: DEFAULT_MODE,
+}));
+
+/**
+ * Wat er in de index zit, per bron. Een eigen endpoint en geen uitbreiding van
+ * `/api/status`: die wordt elke 15 seconden gepolld en deze telling loopt over
+ * de fragmenten. Iemand die de pagina opent betaalt dat; een open tabblad niet.
+ */
+app.get('/api/stats', async () => ({
+  index: store.stats(),
+  sources: store.detailedStats(),
+  chatModel: cfg.chat.model,
+  embedModel: cfg.embed?.model ?? null,
+  searchMode: cfg.embed ? 'hybrid' : 'keyword',
+}));
+
+app.get('/api/status', async () => ({
+  index: store.stats(),
+  ollama,
+}));
+
+/* ---------------- inhoud ontvangen ---------------- */
+
+/**
+ * Vergelijkt in constante tijd. Zonder dit verraadt de responstijd hoeveel
+ * tekens van het token kloppen.
+ */
+function tokenKlopt(meegestuurd: string): boolean {
+  if (!ACCESS_TOKEN) return false;
+  const a = Buffer.from(meegestuurd);
+  const b = Buffer.from(ACCESS_TOKEN);
+  // `timingSafeEqual` eist gelijke lengte; die vergelijking zelf lekt alleen de
+  // lengte, en die is geen geheim.
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Waarom dit item overgeslagen mag worden, of `null` als het verwerkt moet
+ * worden. Dit is het hele mechanisme achter hervatten én vervangen: een
+ * afgebroken upload opnieuw draaien slaat over wat al binnen is, en inhoud die
+ * écht veranderde wordt herkend.
+ *
+ * De hash gaat vóór `lastUpdated`, want een hash is een feit en `lastUpdated`
+ * een bewering van de bron. Maar de bewering telt wél mee: een export die zijn
+ * tekst elke run opnieuw opbouwt kan een andere hash geven zonder dat er iets
+ * veranderd is (een andere volgorde, een tijdstempel in de tekst), en dan
+ * behoedt de datum je voor duizenden nutteloze embeds.
+ *
+ * Wisselt het embedmodel, dan wordt er hoe dan ook opnieuw verwerkt: de oude
+ * vectoren vallen dan buiten `loadVectors` en de pagina zou onvindbaar worden
+ * terwijl hij er nog wel staat.
+ *
+ * Vergeleken wordt met de pagina die dezelfde `id` binnen deze bron heeft, en
+ * pas als die er niet is met dezelfde URL. Dat verschil telt zodra een bron zijn
+ * URL's kan veranderen: een hernoemde Confluence-pagina kreeg anders een nieuwe
+ * URL, kwam als nieuwe pagina binnen, en de oude bleef ernaast staan.
+ */
+function beoordeel(
+  item: UploadItem,
+  source: string,
+  hash: string,
+  embedModel: string,
+): { actie: 'new' | 'updated' } | { actie: 'skipped'; reason: string } {
+  const bekend = store.pageState({ source, url: item.url, externalId: item.id });
+  if (!bekend) return { actie: 'new' };
+  if (bekend.embedModel !== embedModel) return { actie: 'updated' };
+  if (bekend.hash !== null && bekend.hash === hash) {
+    return { actie: 'skipped', reason: 'unchanged: identical content' };
+  }
+  // Alleen als er nog geen hash staat: een pagina van vóór deze kolom. Anders
+  // zou een gewijzigde tekst met een niet-bijgewerkte datum blijven staan.
+  if (bekend.hash === null && item.lastUpdated !== null && bekend.sourceUpdated === item.lastUpdated) {
+    return { actie: 'skipped', reason: 'unchanged: same lastUpdated' };
+  }
+  return { actie: 'updated' };
+}
+
+function geautoriseerd(req: { headers: Record<string, unknown> }): boolean {
+  const raw = req.headers.authorization;
+  if (typeof raw !== 'string') return false;
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  return match ? tokenKlopt(match[1]!.trim()) : false;
+}
+
+if (ACCESS_TOKEN) {
+  /**
+   * Valideert het token én levert de bronnenlijst, in één aanroep. Daarom een
+   * eigen endpoint en niet `/api/config`: zo merkt de aanbieder een fout token
+   * voordat hij alles heeft ingevuld, in plaats van bij het eerste item.
+   */
+  app.get('/api/upload', async (req, reply) => {
+    if (!geautoriseerd(req as never)) return reply.code(401).send({ error: 'Invalid token.' });
+    return { sources: store.stats().sources };
+  });
+
+  app.post('/api/upload/:source', async (req, reply) => {
+    if (!geautoriseerd(req as never)) return reply.code(401).send({ error: 'Invalid token.' });
+
+    const { source } = req.params as { source: string };
+    if (!cfg.sources.some((s) => s.id === source)) {
+      // Mét de bekende id's erbij: "onbekende bron" alleen laat je zoeken naar
+      // een typefout zonder te tonen waar je uit kunt kiezen.
+      return reply.code(404).send({
+        error: `Unknown source "${source}". Add it to sources[] in the config.`,
+        sources: cfg.sources.map((s) => s.id),
+      });
+    }
+
+    const force = (req.query as { force?: string }).force === '1';
+    const { items, fouten } = leesItems(req.body);
+    // `new` en `updated` staan los van elkaar omdat het antwoord op "wat is er
+    // met mijn upload gebeurd?" anders halveert: bij een herhaalde run wil je
+    // zien wát er veranderde, niet alleen dát er iets veranderde.
+    const results: {
+      url?: string;
+      id?: string;
+      status: 'new' | 'updated' | 'skipped' | 'failed';
+      chunks?: number;
+      reason?: string;
+      /** Alleen gezet als `format` ontbrak en dus geraden is; zie `detecteerFormat`. */
+      detectedFormat?: string;
+    }[] = fouten.map((f) => ({ url: f.url, id: f.id, status: 'failed', reason: f.reason }));
+
+    const huidigEmbedModel = embedModelName(cfg) ?? '';
+
+    for (const item of items) {
+      try {
+        const hash = itemHash(item);
+        const oordeel = beoordeel(item, source, hash, huidigEmbedModel);
+        if (!force && oordeel.actie === 'skipped') {
+          results.push({
+            url: item.url,
+            id: item.id,
+            status: 'skipped',
+            reason: oordeel.reason,
+            // Óók bij overslaan: bij een hervatting is alles overgeslagen, en
+            // dan zou een verkeerde gok over het formaat nooit gemeld worden.
+            ...(item.detectedFormat ? { detectedFormat: item.format } : {}),
+          });
+          continue;
+        }
+
+        const uitkomst = await indexPage(
+          {
+            url: item.url,
+            html: itemAlsDocument(item),
+            sourceUpdated: item.lastUpdated,
+            contentHash: hash,
+            externalId: item.id,
+          },
+          source,
+          cfg,
+          store,
+        );
+        if (isEmpty(uitkomst)) {
+          results.push({
+            url: item.url,
+            id: item.id,
+            status: 'failed',
+            reason: 'no text left in "body" after extraction',
+            ...(item.detectedFormat ? { detectedFormat: item.format } : {}),
+          });
+        } else {
+          results.push({
+            url: item.url,
+            id: item.id,
+            // Bij `--force` is de oorspronkelijke beoordeling nog steeds het
+            // eerlijke antwoord: dit item bestónd al, het is bijgewerkt.
+            status: oordeel.actie === 'skipped' ? 'updated' : oordeel.actie,
+            chunks: uitkomst.chunks,
+            // Meesturen zodat een verkeerde gok niet stil blijft: de aanbieder
+            // ziet wát er van zijn body gemaakt is.
+            ...(item.detectedFormat ? { detectedFormat: item.format } : {}),
+          });
+        }
+      } catch (err) {
+        noteOllamaFailure(err);
+        results.push({ url: item.url, id: item.id, status: 'failed', reason: describe(err).message });
+      }
+    }
+
+    const tel = (status: string) => results.filter((r) => r.status === status).length;
+    return {
+      new: tel('new'),
+      updated: tel('updated'),
+      skipped: tel('skipped'),
+      failed: tel('failed'),
+      results,
+    };
+  });
+}
+
+/** Handmatig opnieuw koppelen, bijvoorbeeld nadat `ollama serve` alsnog is gestart. */
+app.post('/api/ollama/reconnect', async () => {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  return connectOllama();
+});
+
+app.get('/api/search', async (req, reply) => {
+  let q: string;
+  try {
+    q = question(req);
+  } catch (err) {
+    return reply.code(400).send(describe(err));
+  }
+  if (!q) return reply.code(400).send({ message: 'Parameter "q" is missing.', code: 'fout.geenvraag' });
+  try {
+    const hits = await search(q, cfg, store, sourceFilter(req));
+    return {
+      query: q,
+      hits: buildCitations(hits),
+      debug: hits.map((h) => ({ id: h.id, score: h.score, from: h.from })),
+    };
+  } catch (err) {
+    noteOllamaFailure(err);
+    return reply.code(502).send(describe(err));
+  }
+});
+
+/**
+ * "De index is leeg" is een doodlopend spoor: het zegt niet wát er moet
+ * gebeuren. Sinds de app zelf niets meer ophaalt, is dat antwoord kort — er is
+ * nog niets gepusht — maar het moet er wél staan, en het moet het commando
+ * noemen.
+ */
+function explainEmptyIndex(): string {
+  const leeg = cfg.sources.filter((s) => store.countPages(s.id) === 0).map((s) => s.id);
+  const bron = leeg[0] ?? cfg.sources[0]?.id ?? '<bron>';
+  return (
+    `Er staat nog niets in de index. De app haalt zelf geen inhoud op; die wordt aangeboden ` +
+    `via POST /api/upload/<bron>. ` +
+    (leeg.length
+      ? `Nog leeg: ${leeg.join(', ')}. `
+      : '') +
+    `Bijvoorbeeld: node scripts/upload.js --source ${bron} ./export` +
+    (ACCESS_TOKEN ? '' : ' — en zet eerst SITEMIND_ACCESS_TOKEN, anders bestaan die routes niet.')
+  );
+}
+
+/**
+ * De bronkeuze uit de querystring: `?sources=a,b`. Ontbreekt hij, dan is het
+ * alles — en dat is met opzet niet hetzelfde als een lege lijst. Een id die niet
+ * (meer) bestaat laten we vallen in plaats van er nul resultaten op te geven:
+ * bronnen komen en gaan, gedeelde links blijven.
+ */
+function sourceFilter(req: { query: unknown }): Set<string> | null {
+  const raw = (req.query as { sources?: unknown }).sources;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const bekend = new Set(cfg.sources.map((s) => s.id));
+  const gekozen = new Set(
+    value
+      .split(',')
+      .map((k) => k.trim())
+      .filter((k) => bekend.has(k)),
+  );
+  // Alles gekozen is hetzelfde als niets kiezen; dan hoeft er ook niet
+  // gefilterd te worden en profiteert een nieuwe bron meteen mee.
+  if (gekozen.size === 0 || gekozen.size === bekend.size) return null;
+  return gekozen;
+}
+
+/**
+ * De taal waarin het antwoord geschreven moet worden, uit `?lang=`. Een
+ * onbekende code negeren we in plaats van hem door te geven: dat zou vreemde
+ * tekst in de systeemprompt zetten, en die tekst komt van buiten.
+ */
+function answerLanguage(req: { query: unknown }): string | undefined {
+  const raw = (req.query as { lang?: unknown }).lang;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return isAnswerLanguage(value) ? value : undefined;
+}
+
+/** Een vraag van megabytes hoort niet ongefilterd de embedding en de prompt in. */
+const MAX_QUESTION_CHARS = 1000;
+
+/**
+ * Een melding die voor de bezoeker bedoeld is.
+ *
+ * De tekst is **Engels**, want de API is Engels — zie de taalgrens in
+ * `CLAUDE.md`. Maar de bezoeker leest de site in zijn eigen taal, en een Engelse
+ * foutregel onder een Spaanse interface is precies het soort halve vertaling
+ * waar de rest van dit project tegen beschermt. Daarom draagt elke melding een
+ * `code`: de UI zoekt die op in `i18n.js` en valt terug op de Engelse tekst als
+ * hij hem niet kent. Zo blijft de API zelfstandig leesbaar én de site meertalig.
+ *
+ * `waarden` vult de plaatshouders van de vertaalde variant; zonder dat zou een
+ * vertaling het aantal tekens niet kunnen noemen.
+ */
+class AppMelding extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly waarden: Record<string, string | number> = {},
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Te lang afkappen deed de app stilzwijgend: een vraag van 1500 tekens werd
+ * beantwoord als de eerste 1000, en de bezoeker zag alleen een antwoord op een
+ * halve vraag. Nu is te lang een fout, en die zegt hoeveel er past.
+ */
+class VraagTeLang extends AppMelding {
+  constructor(lengte: number) {
+    super(
+      'fout.telang',
+      `Your question is ${lengte} characters; ${MAX_QUESTION_CHARS} is the maximum.`,
+      { n: lengte, max: MAX_QUESTION_CHARS },
+    );
+  }
+}
+
+function question(req: { query: unknown }): string {
+  // Fastify maakt van een dubbele ?q= een array; en tellen op codepunten,
+  // anders telt een emoji voor twee.
+  const raw = (req.query as { q?: unknown }).q;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return '';
+  const tekens = [...value.trim()];
+  if (tekens.length > MAX_QUESTION_CHARS) throw new VraagTeLang(tekens.length);
+  return tekens.join('');
+}
+
+/** Het hoofdendpoint: bronnen eerst, daarna het antwoord token voor token. */
+app.get('/api/ask', (req, reply) => {
+  const mode = parseMode((req.query ?? {}) as Record<string, unknown>);
+  const stream = openSse(reply);
+  const abort = new AbortController();
+  req.raw.on('close', () => abort.abort());
+
+  // Een stille SSE-stroom is voor een tussenliggende proxy niet te
+  // onderscheiden van een dode verbinding, en voor de bezoeker niet van een
+  // vastloper. `/api/progress` had al een hartslag; deze route niet.
+  const hartslag = setInterval(() => stream.comment('keepalive'), 15_000);
+
+  void (async () => {
+    try {
+      stream.send('mode', { mode });
+      const q = question(req);
+      if (!q) throw new AppMelding('fout.geenvraag', 'Ask a question first.');
+      if (!ollama.ok) {
+        // Zonder code, dus onvertaald: deze melding noemt een host en soms een
+        // commando ("start `ollama serve`"). Dat is de vervolgstap voor wie de
+        // app draait; vertalen zou hem onherkenbaar maken.
+        throw new AppMelding('', ollama.hint ? `${ollama.message} — ${ollama.hint}` : ollama.message);
+      }
+      if (store.stats().chunks === 0) {
+        // De uitgebreide versie is voor wie de app draait en noemt het commando;
+        // die hoort in de log en niet in de browser van een bezoeker.
+        app.log.warn(explainEmptyIndex());
+        throw new AppMelding('fout.leeg', 'There is nothing in the index yet.');
+      }
+      const lang = answerLanguage(req);
+      const hits = await search(q, cfg, store, sourceFilter(req));
+      if (!hits.length) {
+        stream.send('sources', []);
+        stream.send('token', { text: emptyAnswer(mode, lang) });
+        stream.send('done', { ok: true });
+        return;
+      }
+
+      // Alleen de fragmenten die het model daadwerkelijk krijgt, worden als
+      // bron getoond — anders staat er een bron in de lijst waarvan het model
+      // zegt dat hij er niet is.
+      const { messages, used } = await buildPrompt(q, hits, cfg, mode, lang);
+      stream.send('sources', buildCitations(used));
+      for await (const token of chatStream(cfg, messages, abort.signal)) {
+        stream.send('token', { text: token });
+      }
+      stream.send('done', { ok: true });
+    } catch (err) {
+      noteOllamaFailure(err);
+      if (!abort.signal.aborted) stream.send('error', describe(err));
+    } finally {
+      clearInterval(hartslag);
+      stream.end();
+    }
+  })();
+});
+
+/**
+ * Wat de bezoeker te zien krijgt: een Engelse tekst plus een `code` waarmee de
+ * UI hem kan vertalen.
+ *
+ * Onze eigen meldingen zijn geschreven om gelezen te worden en noemen de
+ * vervolgstap; die mogen door. Alles wat er verder uit komt is een interne fout
+ * — een SQLite-melding, een TypeError uit een bug — en die hoort in de
+ * serverlog, niet in de browser: `server.host` is instelbaar en staat niet
+ * noodzakelijk op localhost.
+ *
+ * Een `ModelError` heeft geen code: die meldingen noemen hosts en commando's
+ * ("start `ollama serve`") en zijn voor wie de app draait, niet voor wie hem
+ * bezoekt. Vertalen zou de vervolgstap onherkenbaar maken.
+ */
+function describe(err: unknown): { message: string; code?: string; waarden?: Record<string, string | number> } {
+  if (err instanceof ModelError) {
+    return { message: err.hint ? `${err.message} — ${err.hint}` : err.message };
+  }
+  if (err instanceof AppMelding) {
+    return { message: err.message, code: err.code, waarden: err.waarden };
+  }
+  app.log.error({ err }, 'onverwachte fout naar de client');
+  return {
+    message: 'Something went wrong internally. The details are in the app\'s server log.',
+    code: 'fout.intern',
+  };
+}
+
+/**
+ * Ollama kan ná een geslaagde koppeling alsnog omvallen. Zonder dit blijft de
+ * status "verbonden" terwijl elke vraag faalt, en wordt er nooit opnieuw
+ * geprobeerd.
+ */
+function noteOllamaFailure(err: unknown): void {
+  if (!ollama.ok || !(err instanceof ModelError)) return;
+  ollama = { ...ollama, ok: false, version: null, message: err.message, hint: err.hint ?? null };
+  scheduleReconnect();
+}
+
+function openSse(reply: { raw: NodeJS.WritableStream & { writeHead: Function }; hijack: () => void }) {
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  let open = true;
+  return {
+    send(event: string, data: unknown) {
+      if (!open) return;
+      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
+    comment(text: string) {
+      if (open) reply.raw.write(`: ${text}\n\n`);
+    },
+    end() {
+      if (!open) return;
+      open = false;
+      reply.raw.end();
+    },
+  };
+}
+
+/**
+ * Zonder FTS5 mist de zoekfunctie zijn trefwoordhelft. Dat is te overleven,
+ * maar de gebruiker hoort te weten waaróm exacte termen minder goed werken.
+ */
+function warnIfNoFts(hasFts: boolean): void {
+  if (hasFts) return;
+  console.warn(
+    `  ⚠️  Deze Node (${process.version}) heeft geen FTS5 in zijn ingebouwde SQLite.\n` +
+      '      Zoeken draait daarom vector-only: parafrases werken, exacte termen\n' +
+      '      (foutcodes, API-namen) wegen minder zwaar mee.\n' +
+      '      Een nieuwere Node lost dit op; controleer met:\n' +
+      `      node -e "new (require('node:sqlite').DatabaseSync)(':memory:').exec('CREATE VIRTUAL TABLE t USING fts5(x)')"\n`,
+  );
+}
+
+/* ---------------- koppeling met de Ollama-server ---------------- */
+
+const RECONNECT_INTERVAL_MS = 15_000;
+let reconnectTimer: NodeJS.Timeout | null = null;
+let connecting: Promise<ProviderStatus> | null = null;
+
+/**
+ * Legt de verbinding en start daarna pas het indexeren: zonder embeddings valt
+ * er niets te indexeren, en zonder chatmodel niets te beantwoorden.
+ *
+ * `quiet` bewaart de regels tot het einde en drukt ze alleen af als de poging
+ * slaagt: een achtergrondretry hoeft elke 15 seconden niet dezelfde
+ * foutmelding te herhalen, maar het hérstel is wel nieuws.
+ */
+function connectOllama(opts: { quiet?: boolean } = {}): Promise<ProviderStatus> {
+  // Een handmatige /api/ollama/reconnect kan samenvallen met de achtergrond-
+  // poging; twee gelijktijdige warmups en door elkaar lopende logregels zijn
+  // niemand van dienst.
+  if (connecting) return connecting;
+  connecting = runConnect(opts).finally(() => {
+    connecting = null;
+  });
+  return connecting;
+}
+
+/** Ouderdom van de index in mensentaal; minuten zijn hier nauwkeurig genoeg. */
+function ageLabel(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours} uur` : `${Math.round(hours / 24)} dagen`;
+}
+
+async function runConnect({ quiet = false }: { quiet?: boolean }): Promise<ProviderStatus> {
+  const buffer: string[] = [];
+  const log = (line: string) => (quiet ? buffer.push(line) : console.log(line));
+  const flush = () => buffer.splice(0).forEach((line) => console.log(line));
+
+  ollama = await connect(cfg, (line) => log(`  ${line}`));
+
+  if (!ollama.ok) {
+    log(`\n  ⚠️  ${ollama.message}${ollama.hint ? `\n      ${ollama.hint}` : ''}`);
+    log(`      De site blijft bereikbaar; opnieuw proberen elke ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
+    buffer.length = 0;
+    scheduleReconnect();
+    return ollama;
+  }
+
+  // Vectoren uit en FTS5 ontbreekt: dan is er geen enkele manier meer om een
+  // fragment te vinden en beantwoordt de app elke vraag met "niets gevonden".
+  // Elk van de twee alleen is te overleven; samen is het een dood product, en
+  // dat mag niet als een gewone lege index in beeld komen.
+  if (!cfg.embed && !store.hasFts) {
+    log(
+      '\n  ⚠️  Zoeken is volledig uitgeschakeld: er is geen embed-endpoint ("embed": null)\n' +
+        `      én deze Node (${process.version}) heeft geen FTS5. Elke vraag levert nul bronnen op.\n` +
+        '      Zet een "embed"-sectie terug, of draai op een Node mét FTS5.\n',
+    );
+  } else if (!cfg.embed) {
+    log(
+      '  Zoeken gaat alleen op trefwoord: er is geen embed-endpoint, dus geen vectoren.\n' +
+        '      Een pagina waarvan de woorden niet in de vraag voorkomen, wordt niet gevonden.',
+    );
+  }
+
+  const stats = store.stats();
+  // Er begint hier niets meer op de achtergrond: de app haalt niets op. Zeg dat
+  // hardop, want een terminal die na het opstarten stil blijft is niet te
+  // onderscheiden van logging die stuk is.
+  const age = stats.lastIndexedAt === null ? '' : `, ${ageLabel(Date.now() - stats.lastIndexedAt)} oud`;
+  log(
+    `  Index: ${stats.pages} pagina's, ${stats.chunks} fragmenten${age}, ` +
+      `${stats.sources.length} bron(nen).\n` +
+      `      De app haalt zelf niets op; inhoud komt binnen via POST /api/upload/<bron>.`,
+  );
+  if (!ACCESS_TOKEN) {
+    log(
+      `      SITEMIND_ACCESS_TOKEN staat niet, dus die routes bestaan niet — de index kan nu\n` +
+        `      alleen gelezen worden.`,
+    );
+  }
+  for (const s of stats.sources) {
+    if (s.pages === 0) log(`      Bron "${s.id}" is nog leeg.`);
+  }
+  flush();
+  return ollama;
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectOllama({ quiet: true });
+  }, RECONNECT_INTERVAL_MS);
+  reconnectTimer.unref();
+}
+
+await app.listen({ port: cfg.server.port, host: cfg.server.host });
+console.log(`\n  ${cfg.title}  →  http://${cfg.server.host}:${cfg.server.port}\n`);
+warnIfNoFts(store.hasFts);
+
+// Vóór `connectOllama()`, niet erna. Die await duurt tot `chat.startupTimeoutMs`
+// (30s) plus de warmup, en een groot model warmdraaien kost minuten. Stonden de
+// handlers erachter, dan kreeg Ctrl+C in dat hele venster Nodes standaardgedrag:
+// `store.close()` draait niet, de WAL wordt niet ingecheckt, en alles wat nog
+// niet weggeschreven was is weg — zie de `data/`-regel in CLAUDE.md.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    void app.close().then(() => {
+      store.close();
+      process.exit(0);
+    });
+  });
+}
+
+await connectOllama();

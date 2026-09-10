@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:registry.npmjs.org)",
+      "Bash(npm test *)",
+      "Bash(perl -pi -e \"s/\\\\{ ollama: \\\\{ numCtx: '8k' \\\\} \\\\}, 'ollama\\\\.numCtx'/{ chat: { numCtx: '8k' } }, 'chat.numCtx'/; s/\\\\{ ollama: \\\\{ host: 'localhost:11434' \\\\} \\\\}, ''/{ chat: { host: 'localhost:11434' } }, ''/; s/sites: \\\\['https:\\\\/\\\\/x\\\\.test\\\\/'\\\\], ollama: \\\\{ host: 'localhost:11434' \\\\}/sites: ['https:\\\\/\\\\/x.test\\\\/'], chat: { host: 'localhost:11434' }/; s/cfg\\\\.ollama\\\\.host === 'http:\\\\/\\\\/localhost:11434', cfg\\\\.ollama\\\\.host/cfg.chat.host === 'http:\\\\/\\\\/localhost:11434', cfg.chat.host/\" /Users/luca/dev/ai-site/tests/run.mts)",
+      "Bash(xargs kill -9)",
+      "Bash(curl -s \"http://127.0.0.1:4180/api/status\")",
+      "Bash(curl -sN --max-time 45 \"http://127.0.0.1:4180/api/ask?q=Wat%20is%20een%20layout%3F\")",
+      "Bash(ls -d \"/Applications/Google Chrome.app\" \"/Applications/Chromium.app\" \"/Applications/Safari.app\" 2>&1 | head)",
+      "Read(//Applications/Google Chrome.app/**)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --force-device-scale-factor=2 --window-size=900,1100 --screenshot=/private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/na.png --allow-file-access-from-files /private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/fixture.html)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --force-device-scale-factor=2 --window-size=900,1100 --screenshot=/private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/na2.png --allow-file-access-from-files /private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/fixture.html)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --virtual-time-budget=2000 --dump-dom --allow-file-access-from-files /private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/klik.html)"
+    ]
+  }
+}

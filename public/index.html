@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="nl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SiteMind</title>
+    <meta name="description" content="Give your static site a mind. Stel een vraag over de geïndexeerde sites en krijg antwoord met bronnen." />
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/page.css" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🔎</text></svg>" />
+  </head>
+  <body data-view="home">
+    <header class="topbar">
+      <button class="brand" type="button" data-action="home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name" data-field="title">SiteMind</span>
+      </button>
+      <form class="search search--bar" data-form="top">
+        <input
+          class="search-input"
+          type="search"
+          name="q"
+          autocomplete="off"
+          spellcheck="false"
+          maxlength="1000"
+          placeholder="Stel je vraag…"
+          aria-label="Vraag"
+          data-i18n-attr="placeholder:zoek.plaatshouder,aria-label:zoek.label"
+        />
+        <button class="search-submit" type="submit" aria-label="Zoeken" data-i18n-attr="aria-label:zoek.knop">→</button>
+      </form>
+      <!-- Bronkeuze. Verborgen zolang er maar één bron is: een keuze uit één
+           is geen keuze en kost alleen ruimte. -->
+      <div class="sourcepick" data-field="sourcepick" hidden>
+        <button
+          class="sourcepick-button"
+          type="button"
+          data-action="sourcepick"
+          aria-expanded="false"
+          aria-haspopup="true"
+        >
+          <span data-field="sourcepick-label" data-i18n="sources.alle">Alle bronnen</span>
+          <span class="sourcepick-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="sourcepick-menu" data-field="sourcepick-menu" role="group" aria-label="Bronnen" data-i18n-attr="aria-label:sources.label" hidden></div>
+      </div>
+
+      <div class="topbar-status">
+        <span class="pill" data-field="index-pill" hidden></span>
+
+        <button
+          class="iconbtn"
+          type="button"
+          data-action="stats"
+          aria-label="Statistieken"
+          data-i18n-attr="aria-label:stats.titel"
+        >
+          <!-- Drie staafjes; geen bibliotheek voor één pictogram. -->
+          <svg viewBox="0 0 16 16" aria-hidden="true" width="15" height="15">
+            <rect x="1.5" y="9" width="3" height="5.5" rx="1" />
+            <rect x="6.5" y="5" width="3" height="9.5" rx="1" />
+            <rect x="11.5" y="1.5" width="3" height="13" rx="1" />
+          </svg>
+        </button>
+
+        <!-- Taalkeuze. Op de knop alleen de vlag; in de lijst vlag én naam. -->
+        <div class="langpick" data-field="langpick">
+          <button
+            class="langpick-button"
+            type="button"
+            data-action="langpick"
+            aria-expanded="false"
+            aria-haspopup="true"
+            aria-label="Taal"
+            data-i18n-attr="aria-label:taal.label"
+          >
+            <span data-field="langpick-flag">🇳🇱</span>
+          </button>
+          <div class="langpick-menu" data-field="langpick-menu" role="menu" hidden></div>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="home" data-panel="home">
+        <h1 class="home-title" data-field="title">SiteMind</h1>
+        <p class="home-subtitle" data-field="subtitle">Je site denkt met je mee</p>
+        <form class="search search--hero" data-form="hero">
+          <input
+            class="search-input"
+            type="search"
+            name="q"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="1000"
+            placeholder="Stel je vraag…"
+            aria-label="Vraag"
+            data-i18n-attr="placeholder:zoek.plaatshouder,aria-label:zoek.label"
+            autofocus
+          />
+          <button class="search-submit" type="submit" aria-label="Zoeken" data-i18n-attr="aria-label:zoek.knop">→</button>
+        </form>
+        <p class="home-meta" data-field="home-meta"></p>
+        <ul class="sources-list" data-field="source-list"></ul>
+      </section>
+
+      <!-- Pagina-modus (standaard): het model levert de opmaak zelf. -->
+      <section class="page" data-panel="page" tabindex="-1" aria-label="Antwoord" data-i18n-attr="aria-label:antwoord.label">
+        <div class="page-body" data-field="page"></div>
+        <p class="sr-only" role="status" data-field="page-status"></p>
+        <div class="page-foot" hidden data-field="page-foot">
+          <h2 class="sources-title" data-i18n="gebruikt">Gebruikte pagina's</h2>
+          <ol class="sources" role="list" data-field="page-sources"></ol>
+          <p class="page-note small muted">
+            <span data-i18n="gebruikt.voet">Deze pagina is samengesteld uit de pagina's hierboven.</span>
+            <a data-field="refs-link" href="?" data-i18n="bronnen.refs">Liever het kale antwoord met bronnen?</a>
+          </p>
+        </div>
+        <div class="error" data-field="page-error" hidden></div>
+      </section>
+
+      <!-- Referentiemodus (?refs=true): antwoord in Markdown plus bronkaarten. -->
+      <section class="results" data-panel="results">
+        <h2 class="question" data-field="question" tabindex="-1"></h2>
+
+        <div class="answer-card">
+          <div class="answer-head">
+            <span class="spark" aria-hidden="true"></span>
+            <span data-field="answer-label" data-i18n="antwoord.kop">Antwoord</span>
+            <span class="muted" data-field="model"></span>
+          </div>
+          <div class="answer prose" data-field="answer"></div>
+          <p class="sr-only" role="status" data-field="answer-status"></p>
+          <div class="answer-actions" hidden data-field="answer-actions">
+            <button class="ghost" type="button" data-action="copy" data-i18n="kopieer">Kopieer antwoord</button>
+            <a class="ghost" data-field="page-link" href="?" data-i18n="alspagina">Als pagina tonen</a>
+          </div>
+        </div>
+
+        <div class="error" data-field="error" hidden></div>
+
+        <h3 class="sources-title" data-field="sources-title" data-i18n="gebruikt" hidden>Gebruikte pagina's</h3>
+        <ol class="sources" role="list" data-field="sources"></ol>
+      </section>
+    </main>
+
+    <div class="offline" data-field="offline" hidden>
+      <div>
+        <strong data-field="offline-title">Geen verbinding met Ollama</strong>
+        <p data-field="offline-text"></p>
+      </div>
+      <button class="ghost" type="button" data-action="reconnect" data-i18n="opnieuw">Opnieuw verbinden</button>
+    </div>
+
+    <div class="sheet" data-field="stats" hidden>
+      <div class="sheet-card" role="dialog" aria-modal="true" aria-label="Statistieken" data-i18n-attr="aria-label:stats.titel" tabindex="-1">
+        <div class="sheet-head">
+          <h2 data-i18n="stats.titel">Statistieken</h2>
+          <button class="iconbtn" type="button" data-action="stats-close" aria-label="Sluiten" data-i18n-attr="aria-label:sluiten">✕</button>
+        </div>
+        <div class="sheet-body" data-field="stats-body"></div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
