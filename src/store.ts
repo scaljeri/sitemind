@@ -2,9 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { Chunk } from './chunk.js';
+import { embeddableText } from './chunk.js';
 
 export interface StoredChunk {
   id: number;
+  pageId?: number;
   url: string;
   anchorUrl: string;
   pageTitle: string;
@@ -67,7 +69,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS pages (
   id          INTEGER PRIMARY KEY,
-  url         TEXT NOT NULL UNIQUE,
+  url         TEXT NOT NULL,
   source      TEXT NOT NULL,
   title       TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
@@ -85,6 +87,7 @@ CREATE TABLE IF NOT EXISTS pages (
   -- zonder alles opnieuw te embedden, én wat een echte wijziging herkent ook
   -- als de bron zijn lastUpdated niet bijwerkt.
   content_hash TEXT,
+  input_hash TEXT,
   -- De id die de bron aan dit item geeft, uniek bínnen die bron. Hij is de
   -- identiteit, niet de URL: een Confluence-pagina hernoemen verandert de URL
   -- (de titel zit erin), en op de URL vergelijken gaf dan een tweede pagina met
@@ -112,6 +115,14 @@ CREATE INDEX IF NOT EXISTS chunks_page_idx ON chunks(page_id);
 -- opgevraagd. Zonder deze index is dat een volledige scan: op 800.000 pagina's
 -- 95 ms per aanroep, en dat bij elke bezoeker.
 CREATE INDEX IF NOT EXISTS pages_source_idx ON pages(source);
+CREATE INDEX IF NOT EXISTS pages_source_url_idx ON pages(source, url);
+CREATE INDEX IF NOT EXISTS pages_model_source_idx ON pages(embed_model, source);
+CREATE INDEX IF NOT EXISTS pages_fetched_idx ON pages(fetched_at);
+CREATE TABLE IF NOT EXISTS vector_changes (
+  page_id INTEGER PRIMARY KEY,
+  revision INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vector_changes_revision_idx ON vector_changes(revision);
 `;
 
 /**
@@ -162,29 +173,42 @@ export function toFtsQuery(question: string): string {
  */
 export interface PaginaSleutel {
   source: string;
-  url: string;
+  url?: string;
   externalId?: string | null;
 }
 
+type VectorBlock = { ids: Float64Array; matrix: Float32Array; dim: number; radius: number };
+type CachedVectors = { blocks: VectorBlock[]; bytes: number };
+
 export class Store {
   private readonly db: DatabaseSync;
-  /** In-memory kopie van alle vectoren; herladen zodra de index verandert. */
-  private vectorCache:
-    | {
-        ids: Int32Array;
-        matrix: Float32Array;
-        dim: number;
-        /** De bron van elk fragment, op dezelfde index als `ids`. */
-        sources: string[];
-        dataVersion: number;
-        model: string;
-      }
-    | null = null;
+  // Per pagina bewaren: één upload vervangt één matrix, ook bij een grote index.
+  private statements = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  private prepare(sql: string) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value!);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+  private vectorCache: {
+    pages: Map<number, CachedVectors>; bytes: number;
+    revision: number; dataVersion: number; model: string;
+  } | null = null;
+  private readonly maxVectorCacheBytes: number;
+  vectorCacheStats() {
+    return { pages: this.vectorCache?.pages.size ?? 0, bytes: this.vectorCache?.bytes ?? 0, maxBytes: this.maxVectorCacheBytes };
+  }
+  private statsCache: { version: number; value: IndexStats } | null = null;
 
   /** Of deze Node-build FTS5 heeft; zo niet, dan zoeken we vector-only. */
   readonly hasFts: boolean;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: { vectorCacheBytes?: number } = {}) {
+    this.maxVectorCacheBytes = options.vectorCacheBytes ?? 512 * 1024 * 1024;
+    if (!Number.isFinite(this.maxVectorCacheBytes) || this.maxVectorCacheBytes < 0) throw new Error('Invalid vector cache size.');
     const abs = resolve(process.cwd(), dbPath);
     mkdirSync(dirname(abs), { recursive: true });
     // Zonder busy-timeout gooit een schrijfactie meteen "database is locked"
@@ -197,10 +221,16 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA foreign_keys = ON');
+    // Controle vóór indexaanmaak: een oude site-kolom verdient de migratiemelding.
+    const oldColumns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
+    if (oldColumns.some((c) => c.name === 'site') && !oldColumns.some((c) => c.name === 'source')) {
+      this.db.close();
+      throw new Error('De index heeft nog een kolom "site". Push de inhoud opnieuw naar de geconfigureerde sources.');
+    }
     this.db.exec(SCHEMA);
     // Bestaande database van vóór deze kolom: toevoegen kan niet in SCHEMA,
     // want CREATE TABLE IF NOT EXISTS doet niets aan een tabel die er al is.
-    const kolommen = this.db.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
+    const kolommen = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
     const heeft = (naam: string) => kolommen.some((k) => k.name === naam);
     // Een index van vóór de bronnen-omzetting draagt `pages.site`: een sleutel
     // die uit een URL of een pad werd afgeleid, en die dus niet één-op-één op
@@ -223,9 +253,11 @@ export class Store {
     if (!heeft('content_hash')) {
       this.db.exec('ALTER TABLE pages ADD COLUMN content_hash TEXT');
     }
+    if (!heeft('input_hash')) this.db.exec('ALTER TABLE pages ADD COLUMN input_hash TEXT');
     if (!heeft('external_id')) {
       this.db.exec('ALTER TABLE pages ADD COLUMN external_id TEXT');
     }
+    this.migratePageIdentity();
     // Uniek per bron, niet globaal: "PROJ-123" in Jira en "PROJ-123" in een
     // wiki zijn twee dingen. Een partiële index, want NULL betekent "deze bron
     // stuurt geen id" en dat mag zo vaak voorkomen als het wil.
@@ -247,6 +279,43 @@ export class Store {
     if (this.hasFts) this.repairFtsIfStale();
   }
 
+  /** SQLite kan de oude UNIQUE(url) niet laten vallen zonder de tabel te herbouwen. */
+  private migratePageIdentity(): void {
+    const indexes = this.prepare('PRAGMA index_list(pages)').all() as { name: string; unique: number }[];
+    const globalUrl = indexes.some((index) => {
+      if (!index.unique) return false;
+      const columns = this.prepare('SELECT name FROM pragma_index_info(?)').all(index.name) as { name: string }[];
+      return columns.length === 1 && columns[0]?.name === 'url';
+    });
+    if (!globalUrl) return;
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.transaction(() => {
+        const definition = SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS pages ('), SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS chunks ('));
+        this.db.exec(definition.replace('IF NOT EXISTS pages', 'pages_new'));
+        this.db.exec(`INSERT INTO pages_new(id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model)
+          SELECT id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model FROM pages;
+          DROP TABLE pages;
+          ALTER TABLE pages_new RENAME TO pages;`);
+        this.db.exec(SCHEMA);
+        if (this.prepare('PRAGMA foreign_key_check').all().length) {
+          throw new Error('Migratie van pagina-identiteit brak een verwijzing; wijzigingen teruggedraaid.');
+        }
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  /** Eén duurzame wijzigingsmarkering per pagina; ook de zoekworker ziet die. */
+  private recordChange(pageId: number): void {
+    const revision = Number(this.getMeta('vectorRevision') ?? 0) + 1;
+    this.setMeta('vectorRevision', String(revision));
+    this.prepare(`INSERT INTO vector_changes(page_id, revision) VALUES(?, ?)
+      ON CONFLICT(page_id) DO UPDATE SET revision = excluded.revision`).run(pageId, revision);
+    this.statsCache = null;
+  }
+
   /**
    * Fragmenten die zijn geschreven door een Node zónder FTS5 hebben geen
    * trefwoordrijen, en verwijderingen zonder FTS5 laten juist wezen achter.
@@ -259,8 +328,8 @@ export class Store {
     // een volledige herbouw op grond van een verschil dat niet bestond.
     let hersteld: { chunks: number; indexed: number } | null = null;
     this.transaction(() => {
-      const chunks = (this.db.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
-      const indexed = (this.db.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n;
+      const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
+      const indexed = (this.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n;
       if (chunks === indexed) return;
 
       this.db.exec('DELETE FROM chunks_fts');
@@ -287,7 +356,7 @@ export class Store {
    * merken dat een ánder proces (bv. een gelijktijdige push) de index heeft aangepast.
    */
   private dataVersion(): number {
-    const row = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    const row = this.prepare('PRAGMA data_version').get() as { data_version: number };
     return row.data_version;
   }
 
@@ -307,38 +376,25 @@ export class Store {
   }
 
   close(): void {
+    this.statements.clear();
+    this.vectorCache = null;
+    this.statsCache = null;
     this.db.close();
   }
 
   getMeta(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as
+    const row = this.prepare('SELECT value FROM meta WHERE key = ?').get(key) as
       | { value: string }
       | undefined;
     return row?.value ?? null;
   }
 
   setMeta(key: string, value: string): void {
-    this.db
+    this
       .prepare(
         'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       )
       .run(key, value);
-  }
-
-  pageFetchedAt(url: string): number | null {
-    const row = this.db.prepare('SELECT fetched_at FROM pages WHERE url = ?').get(url) as
-      | { fetched_at: number }
-      | undefined;
-    return row?.fetched_at ?? null;
-  }
-
-  /**
-   * Wat er over deze pagina is opgeslagen als "laatst gewijzigd volgens de
-   * bron". `null` betekent óf onbekende pagina óf een bron zonder datum; de
-   * ingest maakt dat onderscheid zelf met `pageFetchedAt`.
-   */
-  pageSourceUpdated(url: string): number | null {
-    return this.pageState({ source: '', url })?.sourceUpdated ?? null;
   }
 
   /**
@@ -353,16 +409,22 @@ export class Store {
   pageState(sleutel: PaginaSleutel): {
     sourceUpdated: number | null;
     hash: string | null;
+    inputHash: string | null;
     embedModel: string;
     url: string;
+    title: string;
+    externalId: string | null;
   } | null {
     const row = this.vindPagina(sleutel);
     if (!row) return null;
     return {
       sourceUpdated: row.source_updated,
       hash: row.content_hash,
+      inputHash: row.input_hash,
       embedModel: row.embed_model,
       url: row.url,
+      title: row.title,
+      externalId: row.external_id,
     };
   }
 
@@ -375,19 +437,26 @@ export class Store {
     | {
         id: number;
         url: string;
+        title: string;
         source_updated: number | null;
         content_hash: string | null;
+        input_hash: string | null;
         embed_model: string;
+        external_id: string | null;
       }
     | undefined {
-    const kolommen = 'id, url, source_updated, content_hash, embed_model';
+    const kolommen = 'id, url, title, source_updated, content_hash, input_hash, embed_model, external_id';
     if (sleutel.externalId) {
-      const opId = this.db
+      const opId = this
         .prepare(`SELECT ${kolommen} FROM pages WHERE source = ? AND external_id = ?`)
         .get(sleutel.source, sleutel.externalId) as never;
       if (opId) return opId;
     }
-    return this.db.prepare(`SELECT ${kolommen} FROM pages WHERE url = ?`).get(sleutel.url) as never;
+    if (!sleutel.url) return undefined;
+    // Alleen een rij zonder id mag bij een eerste upload de oude URL-identiteit inruilen.
+    const legacy = sleutel.externalId ? ' AND external_id IS NULL' : '';
+    return this.prepare(`SELECT ${kolommen} FROM pages WHERE source = ? AND url = ?${legacy} ORDER BY id LIMIT 1`)
+      .get(sleutel.source, sleutel.url) as never;
   }
 
   /** Vervangt pagina + al haar fragmenten atomair. */
@@ -404,6 +473,7 @@ export class Store {
       sourceUpdated?: number | null;
       /** Zie de kolomtoelichting: hiermee wordt hervatten en vervangen beslist. */
       contentHash?: string | null;
+      inputHash?: string | null;
       /** De id die de bron aan dit item geeft; de identiteit binnen die bron. */
       externalId?: string | null;
     },
@@ -416,60 +486,25 @@ export class Store {
         url: page.url,
         externalId: page.externalId ?? null,
       });
+      if (existing) this.removeChunksOfPage(existing.id);
+      const values = [page.url, page.source, page.title, page.description, page.language,
+        Date.now(), page.embedModel ?? '', page.sourceUpdated ?? null,
+        page.contentHash ?? null, page.externalId ?? null, page.inputHash ?? null];
+      const pageId = existing?.id ?? Number(this.prepare(
+        `INSERT INTO pages(url, source, title, description, language, fetched_at, embed_model, source_updated, content_hash, external_id, input_hash)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`).get(...values)!.id);
       if (existing) {
-        this.removeChunksOfPage(existing.id);
-        // Hernoemd: zelfde id, andere URL. De rij verhuist mee, en een ándere
-        // rij die die nieuwe URL al bezet moet weg — anders botst hij op de
-        // UNIQUE-index en zou de upsert de verkeerde rij bijwerken.
-        if (existing.url !== page.url) {
-          const botsing = this.db.prepare('SELECT id FROM pages WHERE url = ? AND id != ?')
-            .get(page.url, existing.id) as { id: number } | undefined;
-          if (botsing) {
-            this.removeChunksOfPage(botsing.id);
-            this.db.prepare('DELETE FROM pages WHERE id = ?').run(botsing.id);
-          }
-          this.db.prepare('UPDATE pages SET url = ? WHERE id = ?').run(page.url, existing.id);
-        }
+        this.prepare(`UPDATE pages SET url=?, source=?, title=?, description=?, language=?,
+          fetched_at=?, embed_model=?, source_updated=?, content_hash=?, external_id=?, input_hash=? WHERE id=?`)
+          .run(...values, pageId);
       }
 
-      const pageId = Number(
-        (
-          this.db
-            .prepare(
-              `INSERT INTO pages(url, source, title, description, language, fetched_at, embed_model, source_updated, content_hash, external_id)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(url) DO UPDATE SET
-                 source = excluded.source, title = excluded.title,
-                 description = excluded.description, language = excluded.language,
-                 fetched_at = excluded.fetched_at, embed_model = excluded.embed_model,
-                 source_updated = excluded.source_updated,
-                 content_hash = excluded.content_hash,
-                 external_id = excluded.external_id
-               RETURNING id`,
-            )
-            .get(
-              page.url,
-              page.source,
-              page.title,
-              page.description,
-              page.language,
-              Date.now(),
-              page.embedModel ?? '',
-              page.sourceUpdated ?? null,
-              page.contentHash ?? null,
-              page.externalId ?? null,
-            ) as {
-            id: number;
-          }
-        ).id,
-      );
-
-      const insertChunk = this.db.prepare(
+      const insertChunk = this.prepare(
         `INSERT INTO chunks(page_id, ordinal, heading, anchor_url, text, embedding)
          VALUES(?, ?, ?, ?, ?, ?)`,
       );
       const insertFts = this.hasFts
-        ? this.db.prepare('INSERT INTO chunks_fts(rowid, text, heading, title) VALUES(?, ?, ?, ?)')
+        ? this.prepare('INSERT INTO chunks_fts(rowid, text, heading, title) VALUES(?, ?, ?, ?)')
         : null;
 
       chunks.forEach((chunk, i) => {
@@ -489,67 +524,86 @@ export class Store {
         );
         insertFts?.run(Number(info.lastInsertRowid), chunk.text, chunk.heading, page.title);
       });
+      this.recordChange(pageId);
     });
-    this.vectorCache = null;
   }
 
   private removeChunksOfPage(pageId: number): void {
     if (this.hasFts) {
-      const ids = this.db.prepare('SELECT id FROM chunks WHERE page_id = ?').all(pageId) as {
+      const ids = this.prepare('SELECT id FROM chunks WHERE page_id = ?').all(pageId) as {
         id: number;
       }[];
-      const delFts = this.db.prepare('DELETE FROM chunks_fts WHERE rowid = ?');
+      const delFts = this.prepare('DELETE FROM chunks_fts WHERE rowid = ?');
       for (const { id } of ids) delFts.run(id);
     }
-    this.db.prepare('DELETE FROM chunks WHERE page_id = ?').run(pageId);
+    this.prepare('DELETE FROM chunks WHERE page_id = ?').run(pageId);
   }
 
   /** Hoeveel pagina's er onder deze bron in de index staan. */
   countPages(source: string): number {
     return (
-      this.db.prepare('SELECT COUNT(*) n FROM pages WHERE source = ?').get(source) as { n: number }
+      this.prepare('SELECT COUNT(*) n FROM pages WHERE source = ?').get(source) as { n: number }
     ).n;
   }
 
-  /**
-   * Gooit alles van één bron weg. Dit is het enige verwijdermechanisme dat er
-   * is: er is geen `DELETE` per item, want de aanbieder stuurt losse items en
-   * kan dus niet zeggen "en de rest bestaat niet meer". Een bron uit
-   * `sources[]` halen is de manier om inhoud kwijt te raken.
-   */
+  /** Verwijdert expliciet een hele bron; een onvolledige upload is nooit een verwijderopdracht. */
   removeSource(source: string): number {
-    const removed = this.transaction(() => {
-      const rows = this.db.prepare('SELECT id FROM pages WHERE source = ?').all(source) as {
-        id: number;
-      }[];
-      for (const row of rows) {
-        this.removeChunksOfPage(row.id);
-        this.db.prepare('DELETE FROM pages WHERE id = ?').run(row.id);
-      }
+    return this.transaction(() => {
+      const rows = this.prepare('SELECT id FROM pages WHERE source = ?').all(source) as { id: number }[];
+      for (const { id } of rows) this.deletePage(id);
       return rows.length;
     });
-    if (removed) this.vectorCache = null;
-    return removed;
   }
 
-  /**
-   * Haalt één pagina volledig weg. Nodig voor een pagina die zijn tekst is
-   * kwijtgeraakt: die werd niet ge-upsert (geen fragmenten) én niet opgeruimd
-   * (de URL was "gezien"), dus bleef zijn oude inhoud staan — het model citeerde
-   * dan tekst die niet meer op de bron stond, met een bron die hem niet bevat.
-   */
-  removePage(url: string): boolean {
-    const weg = this.transaction(() => {
-      const row = this.db.prepare('SELECT id FROM pages WHERE url = ?').get(url) as
-        | { id: number }
-        | undefined;
+  private deletePage(id: number): void {
+    this.removeChunksOfPage(id);
+    this.prepare('DELETE FROM pages WHERE id = ?').run(id);
+    this.recordChange(id);
+  }
+
+  removePage(key: PaginaSleutel): boolean {
+    return this.transaction(() => {
+      const row = this.vindPagina(key);
       if (!row) return false;
-      this.removeChunksOfPage(row.id);
-      this.db.prepare('DELETE FROM pages WHERE id = ?').run(row.id);
+      this.deletePage(row.id);
       return true;
     });
-    if (weg) this.vectorCache = null;
-    return weg;
+  }
+
+  /** Een verhuizing of nieuwe datum verandert geen embedding. */
+  updatePageMetadata(key: PaginaSleutel, url: string, updated: number | null, inputHash?: string): boolean {
+    return this.transaction(() => {
+      const row = this.vindPagina(key);
+      if (!row) return false;
+      const changed = row.url !== url || row.source_updated !== updated || row.external_id !== key.externalId;
+      if (!changed) {
+        if (inputHash && row.input_hash !== inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
+        return false;
+      }
+      if (row.url !== url) {
+        const chunks = this.prepare('SELECT id, anchor_url FROM chunks WHERE page_id=?').all(row.id) as { id: number; anchor_url: string }[];
+        const update = this.prepare('UPDATE chunks SET anchor_url=? WHERE id=?');
+        for (const chunk of chunks) {
+          const suffix = chunk.anchor_url.startsWith(row.url) ? chunk.anchor_url.slice(row.url.length) : '';
+          update.run(url + suffix, chunk.id);
+        }
+      }
+      this.prepare('UPDATE pages SET url=?, source_updated=?, external_id=?, fetched_at=? WHERE id=?')
+        .run(url, updated, key.externalId ?? row.external_id, Date.now(), row.id);
+      if (inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
+      this.recordChange(row.id);
+      return true;
+    });
+  }
+
+  /** Alleen vectoren van dit item en dit model; een gewijzigde titel verandert de sleutel. */
+  reusableEmbeddings(key: PaginaSleutel, model: string): Map<string, Float32Array> {
+    const page = this.vindPagina(key);
+    if (!page || page.embed_model !== model) return new Map();
+    const rows = this.prepare('SELECT heading,text,embedding FROM chunks WHERE page_id=? AND embedding IS NOT NULL')
+      .all(page.id) as { heading: string; text: string; embedding: Uint8Array }[];
+    return new Map(rows.map((row) => [embeddableText({ pageTitle: page.title, heading: row.heading, text: row.text }),
+      new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset, row.embedding.byteOffset + row.embedding.byteLength))]));
   }
 
   /**
@@ -566,6 +620,7 @@ export class Store {
 
   setSources(sources: { id: string; title: string }[]): void {
     this.declared = sources.map((s) => ({ ...s }));
+    this.statsCache = null;
   }
 
   /** Wat de bezoeker leest. Een onbekende id valt terug op de id zelf. */
@@ -576,7 +631,7 @@ export class Store {
   /** Welke bron-id's er daadwerkelijk pagina's in de index hebben. */
   sourceIds(): string[] {
     return (
-      this.db.prepare('SELECT DISTINCT source FROM pages ORDER BY source').all() as {
+      this.prepare('SELECT DISTINCT source FROM pages ORDER BY source').all() as {
         source: string;
       }[]
     ).map((r) => r.source);
@@ -602,14 +657,14 @@ export class Store {
    * om vraagt, niet als achtergrondgeruis.
    */
   detailedStats(): SourceStats[] {
-    const rijen = this.db
+    const rijen = this
       .prepare(
         `SELECT p.source,
                 COUNT(DISTINCT p.id)   AS pages,
                 COUNT(c.id)            AS chunks,
                 MIN(p.source_updated)  AS oudste,
                 MAX(p.source_updated)  AS nieuwste,
-                SUM(CASE WHEN p.source_updated IS NULL THEN 1 ELSE 0 END) AS zonderDatum,
+                COUNT(DISTINCT CASE WHEN p.source_updated IS NULL THEN p.id END) AS zonderDatum,
                 MAX(p.fetched_at)      AS laatstGeupload
          FROM pages p LEFT JOIN chunks c ON c.page_id = p.id
          GROUP BY p.source`,
@@ -663,11 +718,13 @@ export class Store {
   }
 
   stats(): IndexStats {
-    const pages = (this.db.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
-    const chunks = (this.db.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
+    const version = this.dataVersion();
+    if (this.statsCache?.version === version) return this.statsCache.value;
+    const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
+    const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
     const perBron = new Map(
       (
-        this.db.prepare('SELECT source, COUNT(*) n FROM pages GROUP BY source').all() as {
+        this.prepare('SELECT source, COUNT(*) n FROM pages GROUP BY source').all() as {
           source: string;
           n: number;
         }[]
@@ -681,15 +738,18 @@ export class Store {
       title: s.title,
       pages: perBron.get(s.id) ?? 0,
     }));
-    const last = this.getMeta('lastIndexedAt');
-    return {
+    const last = this.prepare('SELECT MAX(fetched_at) AS last FROM pages').get()!.last;
+    const models = this.prepare("SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != ''").all() as { model: string }[];
+    const value: IndexStats = {
       pages,
       chunks,
       sources,
       lastIndexedAt: last ? Number(last) : null,
-      embedModel: this.getMeta('embedModel'),
+      embedModel: models.length === 1 ? models[0]!.model : null,
       keywordSearch: this.hasFts,
     };
+    this.statsCache = { version, value };
+    return value;
   }
 
   /** BM25-kandidaten; lagere score = betere match, dus we draaien het teken om. */
@@ -719,7 +779,7 @@ export class Store {
         : `SELECT f.rowid AS id, bm25(chunks_fts, 1.0, 2.0, 1.5) AS score
            FROM chunks_fts f
            WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?`;
-      const rows = this.db.prepare(sql).all(query, ...(sources ? [...sources] : []), limit) as {
+      const rows = this.prepare(sql).all(query, ...(sources ? [...sources] : []), limit) as {
         id: number;
         score: number;
       }[];
@@ -732,137 +792,166 @@ export class Store {
     }
   }
 
-  /**
-   * `model` filtert op de herkomst van de vectoren. Dat is preciezer dan de
-   * oude meerderheidsheuristiek op dimensie: die zag twee modellen mét dezelfde
-   * dimensie (bge-m3 → mxbai, allebei 1024) niet eens, en vergeleek ze dan
-   * gewoon met elkaar. Leeg model = alles meenemen, voor een index van vóór de
-   * `embed_model`-kolom.
-   */
-  private loadVectors(model = ''): {
-    ids: Int32Array;
-    matrix: Float32Array;
-    dim: number;
-    /** De bron van elk fragment, op dezelfde index als `ids`. */
-    sources: string[];
-  } {
-    const version = this.dataVersion();
-    if (this.vectorCache && this.vectorCache.dataVersion === version && this.vectorCache.model === model) {
-      return this.vectorCache;
+  /** Bronfilter vóór vector-I/O; LRU begrenst de matrices, grote pagina's streamen. */
+  private *loadVectors(model: string, sources: Set<string> | null, cancelled: () => boolean): Generator<VectorBlock> {
+    const check = () => { if (cancelled()) throw new DOMException('Search cancelled', 'AbortError'); };
+    check();
+    if (sources && !sources.size) return;
+    const dataVersion = this.dataVersion();
+    const revision = Number(this.getMeta('vectorRevision') ?? 0);
+    let cache = this.vectorCache;
+    if (!cache || cache.model !== model || revision < cache.revision ||
+      (cache.dataVersion !== dataVersion && cache.revision === revision)) {
+      cache = this.vectorCache = { model, revision, dataVersion, pages: new Map(), bytes: 0 };
+    } else if (revision !== cache.revision) {
+      for (const row of this.prepare('SELECT page_id FROM vector_changes WHERE revision > ?').iterate(cache.revision)) {
+        check();
+        const id = Number(row.page_id);
+        const old = cache.pages.get(id);
+        if (old) { cache.bytes -= old.bytes; cache.pages.delete(id); }
+      }
+      cache.revision = revision;
+      cache.dataVersion = dataVersion;
     }
-
-    const rows = (
-      model
-        ? this.db
-            .prepare(
-              `SELECT c.id, c.embedding, p.source FROM chunks c JOIN pages p ON p.id = c.page_id
-               WHERE c.embedding IS NOT NULL AND (p.embed_model = ? OR p.embed_model = '')
-               ORDER BY c.id`,
-            )
-            .all(model)
-        : this.db
-            .prepare(
-              `SELECT c.id, c.embedding, p.source FROM chunks c JOIN pages p ON p.id = c.page_id
-               WHERE c.embedding IS NOT NULL ORDER BY c.id`,
-            )
-            .all()
-    ) as { id: number; embedding: Uint8Array; source: string }[];
-
-    // Ook binnen één model kan de dimensie nog uiteenlopen (een index van vóór
-    // de kolom); de meest voorkomende wint, de rest doet niet mee in plaats van
-    // als nulvector mee te scoren.
-    const counts = new Map<number, number>();
-    for (const row of rows) {
-      const d = row.embedding.byteLength / 4;
-      counts.set(d, (counts.get(d) ?? 0) + 1);
+    const save = (id: number, blocks: VectorBlock[], bytes: number) => {
+      while (cache!.bytes + bytes > this.maxVectorCacheBytes && cache!.pages.size) {
+        const oldest = cache!.pages.keys().next().value!;
+        cache!.bytes -= cache!.pages.get(oldest)!.bytes;
+        cache!.pages.delete(oldest);
+      }
+      if (bytes && bytes <= this.maxVectorCacheBytes) {
+        cache!.pages.set(id, { blocks, bytes }); cache!.bytes += bytes;
+      }
+    };
+    const read = function* (this: Store, ids: number[]): Generator<VectorBlock> {
+      const sql = `SELECT id,page_id,embedding FROM chunks WHERE page_id IN (${ids.map(() => '?').join(',')})
+        AND embedding IS NOT NULL ORDER BY page_id,id`;
+      let pageId = -1, dim = 0, rows: { id: number; embedding: Uint8Array }[] = [];
+      let blocks: VectorBlock[] = [], bytes = 0, retain = true;
+      const pageBudget = Math.min(this.maxVectorCacheBytes, 8 * 1024 * 1024);
+      const block = (): VectorBlock => {
+        const matrix = new Float32Array(rows.length * dim);
+        const chunkIds = new Float64Array(rows.length);
+        let radiusSquared = 0;
+        rows.forEach((row, i) => {
+          check();
+          const vec = new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset, row.embedding.byteOffset + row.embedding.byteLength));
+          matrix.set(vec, i * dim); chunkIds[i] = row.id;
+          let distance = 0;
+          for (let d = 0; d < dim; d++) distance += (vec[d]! - matrix[d]!) ** 2;
+          radiusSquared = Math.max(radiusSquared, distance);
+        });
+        const value = { ids: chunkIds, matrix, dim, radius: Math.sqrt(radiusSquared) };
+        bytes += matrix.byteLength + chunkIds.byteLength;
+        if (bytes > pageBudget) { retain = false; blocks = []; }
+        if (retain) blocks.push(value);
+        rows = [];
+        return value;
+      };
+      for (const raw of this.prepare(sql).iterate(...ids)) {
+        check();
+        const row = raw as unknown as { id: number; page_id: number; embedding: Uint8Array };
+        const nextDim = row.embedding.byteLength / 4;
+        if (!Number.isInteger(nextDim) || nextDim <= 0) continue;
+        if (rows.length && (row.page_id !== pageId || dim !== nextDim || rows.length >= 128 || (rows.length + 1) * dim * 4 > 1024 * 1024)) yield block();
+        if (row.page_id !== pageId) {
+          if (retain && pageId !== -1) save(pageId, blocks, bytes);
+          pageId = row.page_id; blocks = []; bytes = 0; retain = true;
+        }
+        dim = nextDim; rows.push(row);
+      }
+      if (rows.length) yield block();
+      if (retain && pageId !== -1) save(pageId, blocks, bytes);
+    }.bind(this);
+    const selected = sources?.size ? [...sources] : null;
+    const sql = `SELECT id FROM pages WHERE embed_model=?${selected ? ` AND source IN (${selected.map(() => '?').join(',')})` : ''} ORDER BY id`;
+    const pending: number[] = [];
+    for (const row of this.prepare(sql).iterate(model, ...(selected ?? []))) {
+      check();
+      const id = Number(row.id);
+      const hit = cache.pages.get(id);
+      if (hit) {
+        // Eerst eerdere ID's afhandelen: gelijke scores houden een stabiele volgorde.
+        if (pending.length) { yield* read(pending); pending.length = 0; }
+        if (cache.pages.has(id)) { cache.pages.delete(id); cache.pages.set(id, hit); }
+        yield* hit.blocks;
+      } else {
+        pending.push(id);
+        if (pending.length >= 128) { yield* read(pending); pending.length = 0; }
+      }
     }
-    let dim = 0;
-    let best = 0;
-    for (const [d, n] of counts) if (n > best) [dim, best] = [d, n];
-
-    const usable = rows.filter((row) => row.embedding.byteLength / 4 === dim);
-    const ids = new Int32Array(usable.length);
-    const matrix = new Float32Array(usable.length * dim);
-    const sources: string[] = new Array(usable.length);
-    usable.forEach((row, i) => {
-      ids[i] = row.id;
-      sources[i] = row.source;
-      const { buffer, byteOffset, byteLength } = row.embedding;
-      matrix.set(new Float32Array(buffer.slice(byteOffset, byteOffset + byteLength)), i * dim);
-    });
-
-    this.vectorCache = { ids, matrix, dim, sources, dataVersion: version, model };
-    return this.vectorCache;
+    if (pending.length) yield* read(pending);
   }
 
-  /**
-   * Brute-force cosine over alle fragmenten — snel zat tot ~100k chunks.
-   *
-   * `sources` beperkt tot een selectie; `null` betekent alles. Het filter zit
-   * in de lus en niet erachter: eerst alles scoren en dan pas wegstrepen zou de
-   * top-K vullen met fragmenten die je niet gevraagd hebt, waarna er minder
-   * resultaten overblijven dan er goede kandidaten waren.
-   */
-  vectorSearch(
-    query: Float32Array,
-    limit: number,
-    model = '',
-    sources: Set<string> | null = null,
-  ): { id: number; score: number }[] {
-    const { ids, matrix, dim, sources: perChunk } = this.loadVectors(model);
-    if (!dim || query.length !== dim) return [];
-
-    // Alleen de beste `limit` bijhouden, in twee vlakke arrays.
-    //
-    // Hiervóór werd élk fragment een object in een lijst die daarna volledig
-    // gesorteerd werd: op 800.000 fragmenten zijn dat 800.000 allocaties en een
-    // sortering van 800.000 elementen om er 60 over te houden. Dat kostte meer
-    // dan de cosine zelf. Een lineaire invoeging is bij een top-60 sneller dan
-    // een heap en houdt de code leesbaar.
-    const besteIds = new Int32Array(limit);
-    const besteScores = new Float64Array(limit);
-    besteScores.fill(-Infinity);
-    let gevuld = 0;
-    let drempel = -Infinity;
-
-    for (let i = 0; i < ids.length; i++) {
-      if (sources && !sources.has(perChunk[i]!)) continue;
-      let dot = 0;
-      const offset = i * dim;
-      for (let d = 0; d < dim; d++) dot += matrix[offset + d]! * query[d]!;
-      // Verreweg de meeste fragmenten halen de lijst niet; die kosten nu één
-      // vergelijking in plaats van een allocatie.
-      if (gevuld === limit && dot <= drempel) continue;
-
-      let p = Math.min(gevuld, limit - 1);
-      while (p > 0 && besteScores[p - 1]! < dot) {
-        besteScores[p] = besteScores[p - 1]!;
-        besteIds[p] = besteIds[p - 1]!;
-        p--;
+  /** Top-K zonder volledige sortering. De server voert dit in zijn zoekworker uit. */
+  vectorSearch(query: Float32Array, limit: number, model = '', sources: Set<string> | null = null,
+    cancelled: () => boolean = () => false): { id: number; score: number }[] {
+    if (limit <= 0) return [];
+    const pages = this.loadVectors(model, sources, cancelled);
+    let queryNormSquared = 0;
+    for (const value of query) queryNormSquared += value * value;
+    const queryNorm = Math.sqrt(queryNormSquared);
+    const ids = new Float64Array(limit);
+    const scores = new Float64Array(limit).fill(-Infinity);
+    let filled = 0;
+    for (const page of pages) {
+      if (cancelled()) throw new DOMException('Search cancelled', 'AbortError');
+      if (page.dim !== query.length) continue;
+      if (filled === limit) {
+        let centerDot = 0;
+        for (let d = 0; d < page.dim; d++) centerDot += page.matrix[d]! * query[d]!;
+        const reach = page.radius * queryNorm;
+        // Cauchy-Schwarz geeft een bovengrens op iedere vector in dit blok.
+        // Marge voor afronding, behalve bij exact identieke vectoren (radius=0).
+        const upper = centerDot + reach + (page.radius === 0 ? 0 : 1e-6 * (1 + Math.abs(centerDot) + reach));
+        if (upper <= scores[filled - 1]!) continue;
       }
-      besteScores[p] = dot;
-      besteIds[p] = ids[i]!;
-      if (gevuld < limit) gevuld++;
-      drempel = besteScores[gevuld - 1]!;
+      for (let i = 0; i < page.ids.length; i++) {
+        let dot = 0;
+        const offset = i * page.dim;
+        for (let d = 0; d < page.dim; d++) dot += page.matrix[offset + d]! * query[d]!;
+        if (filled === limit && dot <= scores[filled - 1]!) continue;
+        let pos = Math.min(filled, limit - 1);
+        while (pos > 0 && scores[pos - 1]! < dot) {
+          scores[pos] = scores[pos - 1]!;
+          ids[pos] = ids[pos - 1]!;
+          pos--;
+        }
+        scores[pos] = dot;
+        ids[pos] = page.ids[i]!;
+        if (filled < limit) filled++;
+      }
     }
+    return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
+  }
 
-    const uit: { id: number; score: number }[] = [];
-    for (let i = 0; i < gevuld; i++) uit.push({ id: besteIds[i]!, score: besteScores[i]! });
-    return uit;
+  /** Eén SQLite-snapshot voorkomt dat een upload kandidaat-id's tussendoor vervangt. */
+  searchCandidates(question: string, vector: Float32Array | null, limit: number, model: string,
+    sources: Set<string> | null, signal?: AbortSignal, cancelled?: () => boolean) {
+    this.db.exec('BEGIN');
+    try {
+      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, cancelled ?? (() => signal?.aborted ?? false)) : [];
+      const keywordHits = this.keywordSearch(question, limit, sources);
+      const chunks = this.getChunks([...new Set([...vectorHits, ...keywordHits].map((h) => h.id))]);
+      return { vectorHits, keywordHits, chunks };
+    } finally {
+      this.db.exec('COMMIT');
+    }
   }
 
   getChunks(ids: number[]): Map<number, StoredChunk> {
     const out = new Map<number, StoredChunk>();
     if (!ids.length) return out;
     const placeholders = ids.map(() => '?').join(',');
-    const rows = this.db
+    const rows = this
       .prepare(
-        `SELECT c.id, p.url, c.anchor_url, p.title, c.heading, c.text, p.source, p.source_updated
+        `SELECT c.id, p.id AS page_id, p.url, c.anchor_url, p.title, c.heading, c.text, p.source, p.source_updated
          FROM chunks c JOIN pages p ON p.id = c.page_id
          WHERE c.id IN (${placeholders})`,
       )
       .all(...ids) as {
       id: number;
+      page_id: number;
       url: string;
       anchor_url: string;
       title: string;
@@ -875,6 +964,7 @@ export class Store {
     for (const r of rows) {
       out.set(r.id, {
         id: r.id,
+        pageId: r.page_id,
         source: r.source,
         sourceTitle: this.sourceTitle(r.source),
         sourceUpdated: r.source_updated,

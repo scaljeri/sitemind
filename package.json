@@ -12,7 +12,10 @@
     "dev": "tsx watch src/server.ts",
     "upload": "node scripts/upload.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx tests/run.mts"
+    "test": "tsx tests/run.mts",
+    "benchmark": "tsx scripts/benchmark.mts",
+    "benchmark:upload": "tsx scripts/benchmark-upload.mts",
+    "evaluate": "node scripts/evaluate.js"
   },
   "dependencies": {
     "@fastify/static": "^10.1.3",

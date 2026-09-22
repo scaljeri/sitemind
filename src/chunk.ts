@@ -1,5 +1,5 @@
 import type { AppConfig } from './config.js';
-import type { Block, ExtractedPage } from './extract.js';
+import { fenceCode, type Block, type ExtractedPage } from './extract.js';
 
 export interface Chunk {
   url: string;
@@ -25,6 +25,24 @@ const NOISE_FLOOR_CHARS = 40;
  */
 function splitOversized(block: Block, limit: number): Block[] {
   if (block.text.length <= limit) return [block];
+  if (block.code) {
+    const match = /^(`+)\n([\s\S]*)\n\1$/.exec(block.text)!;
+    const raw = match[2]!;
+    const size = Math.max(2, limit - match[1]!.length * 2 - 2);
+    const parts: Block[] = [];
+    let start = 0;
+    while (start < raw.length) {
+      let end = Math.min(raw.length, start + size);
+      if (end < raw.length) {
+        const newline = raw.lastIndexOf('\n', end - 1);
+        if (newline >= start) end = newline + 1;
+        else if (/[\uD800-\uDBFF]/.test(raw[end - 1]!)) end--;
+      }
+      parts.push({ ...block, text: fenceCode(raw.slice(start, end)) });
+      start = end;
+    }
+    return parts;
+  }
 
   const pieces: string[] = [];
   let current = '';
@@ -103,7 +121,7 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
       // geheel herhaald worden: gemeten leverde één blok van 1300 tekens een
       // volgend fragment op dat voor 176% uit duplicaat bestond. Twee bijna
       // identieke fragmenten bezetten dan twee plekken in de top-K.
-      if (block.text.length > overlapChars * 2) break;
+      if (block.code || block.text.length > overlapChars * 2) break;
       tail.unshift(block);
       size += block.text.length;
     }
@@ -120,7 +138,7 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
   for (const raw of page.blocks) {
     // Sommige sites renderen dezelfde regel twee keer (een zichtbare en een
     // schermlezer-variant); één keer in de index is genoeg.
-    if (raw.text === previousText) continue;
+    if (!raw.code && raw.text === previousText) continue;
     previousText = raw.text;
 
     for (const block of splitOversized(raw, targetChars)) {
@@ -175,7 +193,7 @@ function mergeTinyChunks(chunks: Chunk[], minChars: number): Chunk[] {
 }
 
 /** Wat er daadwerkelijk geëmbed wordt: kopcontext helpt de retrieval flink. */
-export function embeddableText(chunk: Chunk): string {
+export function embeddableText(chunk: Pick<Chunk, 'pageTitle' | 'heading' | 'text'>): string {
   const context = [chunk.pageTitle, chunk.heading].filter(Boolean).join(' › ');
   return context ? `${context}\n\n${chunk.text}` : chunk.text;
 }

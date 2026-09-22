@@ -12,5 +12,5 @@
     "allowJs": true,
     "types": ["node"]
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "scripts/benchmark.mts", "scripts/benchmark-upload.mts"]
 }

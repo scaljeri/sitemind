@@ -19,9 +19,11 @@
  * speaks. What the application says in its own terminal and UI stays Dutch.
  */
 
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { createHash } from 'node:crypto';
 
 // `.env` is optional: everything can also come from a flag or the environment.
 // The `?.` only covers an old Node without this function — a missing file throws
@@ -47,13 +49,18 @@ Usage: node scripts/upload.js [--source <id>] [path] [options]
                    whole-batch check: a normal run reads a file at a time, so
                    it finds a broken item 3000 at item 3000.
   --force          Reprocess everything, including unchanged items.
-  --timeout <s>    Seconds one item may take before it is given up on
+  --batch-size <n> Items per request (default 50, maximum 1000).
+  --concurrency <n> Concurrent requests (default 4, maximum 32).
+  --batch-bytes <n> Target maximum JSON bytes per request (default 1048576).
+                   A larger individual item is sent alone.
+  --no-check       Send bodies even when fingerprint checks are supported.
+  --timeout <s>    Seconds one request may take before it is given up on
                    (default 120). A failed item is retried by the next run.
   --format <f>     Default "format" for items that do not carry one themselves:
                    text, markdown or html. An item's own "format" always wins,
                    so a mixed batch still works. Without this and without a
                    format in the item, the app guesses and says what it guessed.
-  --verbose        Print one line per item instead of only the changes.
+  --verbose        Print per-item details above the progress display.
   --quiet          Only the final summary.
   --yes            Do not ask for confirmation.
 
@@ -68,7 +75,7 @@ From .env or the environment: SITEMIND_URL, SITEMIND_ACCESS_TOKEN.
 `.trim();
 
 function parseArgs(argv) {
-  const args = { paths: [], dryRun: false, force: false, yes: false, verbose: false, quiet: false };
+  const args = { paths: [], dryRun: false, force: false, yes: false, verbose: false, quiet: false, batchSize: 50, concurrency: 4, batchBytes: 1048576, check: true };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => {
@@ -81,6 +88,13 @@ function parseArgs(argv) {
     else if (arg === '--token') args.token = next();
     else if (arg === '--dry-run') args.dryRun = true;
     else if (arg === '--force') args.force = true;
+    else if (arg === '--no-check') args.check = false;
+    else if (['--batch-size', '--concurrency', '--batch-bytes'].includes(arg)) {
+      const value = Number(next());
+      const maximum = arg === '--batch-size' ? 1000 : arg === '--concurrency' ? 32 : Number.MAX_SAFE_INTEGER;
+      if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${arg} expects an integer from 1 to ${maximum}.`);
+      args[arg === '--batch-size' ? 'batchSize' : arg === '--concurrency' ? 'concurrency' : 'batchBytes'] = value;
+    }
     else if (arg === '--timeout') {
       args.timeoutMs = Number(next()) * 1000;
       if (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0) {
@@ -154,14 +168,17 @@ async function askSecret(text, fallback) {
 
 /* ---------------- reading items ---------------- */
 
-async function jsonFiles(dir, out) {
+async function jsonFiles(dir, out, countable) {
   const entries = await readdir(dir, { withFileTypes: true });
   // Sorted by name so two runs process items in the same order.
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.')) continue;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) await jsonFiles(path, out);
-    else if (entry.name.toLowerCase().endsWith('.json')) out.push(path);
+    if (entry.isDirectory()) await jsonFiles(path, out, countable);
+    else if (entry.name.toLowerCase().endsWith('.json')) {
+      out.push(path);
+      if (entry.isFile()) countable.add(path);
+    }
   }
 }
 
@@ -169,15 +186,8 @@ async function jsonFiles(dir, out) {
  * Finds the files, and does not open one of them. A folder is walked
  * recursively; a single file is the whole list.
  *
- * This is deliberately all that happens before the first request. Reading and
- * parsing every file up front made a folder of 200.000 items sit silently for
- * minutes after you pointed at it, and held every body in memory at once.
- * `readdir` is cheap, so the denominator is still exact from line one — it is
- * a count of files instead of items, and it never shifts along the way.
- *
- * The price: a typo in item 3000 now surfaces at item 3000 instead of before
- * anything was sent. That is what `--dry-run` is for — it reads and validates
- * everything and sends nothing, so the whole-batch check is one flag away.
+ * Regular files can be counted before uploading. Streams/FIFOs must only be
+ * read once during the upload itself; opening one here could block forever.
  */
 async function collectFiles(path) {
   const abs = resolve(process.cwd(), path);
@@ -189,75 +199,137 @@ async function collectFiles(path) {
   }
 
   const files = [];
-  if (info.isDirectory()) await jsonFiles(abs, files);
-  else files.push(abs);
-  return { abs, files };
+  const countable = new Set();
+  if (info.isDirectory()) await jsonFiles(abs, files, countable);
+  else { files.push(abs); if (info.isFile()) countable.add(abs); }
+  return { abs, files, countable };
 }
 
 /**
- * Two maps, because there are two identities and losing either one is silent.
- * `id` is what the app matches on, so two items sharing one collapse into a
- * single page — the first simply disappears, and the run still reports success.
- * `url` is unique per page in the database, so two items sharing one do the same
- * thing by a different route.
+ * Frame one JSON value at a time. JSON.parse validates each complete value;
+ * this scanner only tracks strings, nesting and top-level array separators.
+ * Input chunks are decoded by Node's stream, including split UTF-8 characters.
+ */
+async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
+  let state = 'start', array = false, index = 0;
+  let depth = 0, quoted = false, escaped = false, primitive = false;
+  let pieces = [], bytes = 0, oversized = false;
+  const whitespace = c => c === ' ' || c === '\n' || c === '\r' || c === '\t';
+  const append = text => {
+    bytes += Buffer.byteLength(text);
+    if (bytes > maxItemBytes) { oversized = true; pieces = []; }
+    if (!oversized) pieces.push(text);
+  };
+  const finish = () => {
+    const value = oversized ? undefined : JSON.parse(pieces.join(''));
+    const error = oversized ? `item exceeds ${maxItemBytes} bytes of JSON; split this item` : null;
+    pieces = []; bytes = 0; oversized = false;
+    state = array ? 'after-item' : 'end';
+    return { value, error, index: index++, array };
+  };
+  for await (const chunk of chunks) {
+    let start = state === 'value' ? 0 : -1;
+    for (let i = 0; i < chunk.length; i++) {
+      const c = chunk[i];
+      if (state !== 'value') {
+        if (whitespace(c)) continue;
+        if (state === 'end') throw new SyntaxError('unexpected content after JSON document');
+        if (state === 'start' && c === '[') { array = true; state = 'first-item'; continue; }
+        if (state === 'first-item' && c === ']') { state = 'end'; continue; }
+        if (state === 'after-item') {
+          if (c === ',') { state = 'required-item'; continue; }
+          if (c === ']') { state = 'end'; continue; }
+          throw new SyntaxError('expected comma or closing bracket');
+        }
+        if (c === ',' || c === ']') throw new SyntaxError('missing JSON value');
+        state = 'value'; start = i; depth = 0; quoted = false; escaped = false;
+        primitive = c !== '{' && c !== '[' && c !== '"';
+      }
+      if (primitive && depth === 0 && !quoted && (whitespace(c) || c === ',' || c === ']')) {
+        append(chunk.slice(start, i)); start = -1;
+        yield finish(); i--; continue;
+      }
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') quoted = false;
+      } else {
+        if (c === '"') quoted = true;
+        else if (c === '{' || c === '[') depth++;
+        else if (c === '}' || c === ']') depth--;
+      }
+      if (!primitive && !quoted && depth === 0) {
+        append(chunk.slice(start, i + 1)); start = -1;
+        yield finish();
+      }
+    }
+    if (start !== -1) append(chunk.slice(start));
+  }
+  if (state === 'value' && primitive) yield finish();
+  if (state !== 'end') throw new SyntaxError('incomplete JSON document');
+}
+
+async function* jsonItems(file) {
+  const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  try { yield* parseJsonItems(stream); } finally { stream.destroy(); }
+}
+
+/** Count entries, not files; discard each document immediately after counting. */
+async function countItems(files, countable, onProgress, errors = new Map()) {
+  const sizes = new Map();
+  let next = 0, scanned = 0;
+  onProgress(0, files.length);
+  await Promise.all(Array.from({ length: Math.min(4, files.length) }, async () => {
+    while (next < files.length) {
+      const file = files[next++];
+      if (countable.has(file)) {
+        try {
+          let count = 0;
+          for await (const _item of jsonItems(file)) count++;
+          sizes.set(file, count);
+        } catch (err) { sizes.set(file, 1); errors.set(file, `cannot read JSON: ${err.message}`); } // An unreadable/malformed file is one failed input.
+      }
+      onProgress(++scanned, files.length);
+    }
+  }));
+  return sizes;
+}
+
+/**
+ * Reject duplicate IDs throughout an import, just like the API does within
+ * a request. Different IDs may share a URL: URLs are metadata.
  *
  * They live for the whole run and not per file: the two halves of a duplicate
  * are usually in two different files. Only the keys are kept, never a body, so
  * this stays a few tens of megabytes at 200.000 items.
  */
 function newSeen() {
-  return { id: new Map(), url: new Map() };
+  return { id: new Map() };
 }
 
 /**
- * Reads one file. It may hold one object or an array of objects. Returns the
- * items that survived and the ones that did not, so the caller can send the
- * first group and print the second.
+ * Streams one object or array, yielding a validated item or rejection at a time.
+ * Malformed regular files found during counting are rejected before any upload.
  */
-async function readOneFile(file, abs, seen) {
+async function* readOneFile(file, abs, seen, priorError) {
   const name = file.startsWith(abs) ? file.slice(abs.length + 1) || file.split(sep).pop() : file;
-  const items = [];
-  const rejected = [];
-
-  let raw;
+  if (priorError) { yield { where: name, reason: priorError }; return; }
   try {
-    raw = await readFile(file, 'utf8');
-  } catch (err) {
-    return { items, rejected: [{ where: name, reason: `unreadable: ${err.message}` }] };
-  }
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch (err) {
-    return { items, rejected: [{ where: name, reason: `not valid JSON (${err.message})` }] };
-  }
-
-  const list = Array.isArray(data) ? data : [data];
-  list.forEach((item, i) => {
-    // Include the index for arrays: without it you cannot tell which of a
-    // thousand items was broken.
-    const where = Array.isArray(data) ? `${name}#${i}` : name;
-    const reason = validate(item);
-    if (reason) {
-      rejected.push({ where, reason });
-      return;
+    for await (const frame of jsonItems(file)) {
+      const where = frame.array ? `${name}#${frame.index}` : name;
+      const item = frame.value;
+      const reason = frame.error ?? validate(item);
+      if (reason) { yield { where, reason }; continue; }
+      item.id = item.id.trim();
+      const sameId = seen.id.get(item.id);
+      if (sameId !== undefined) {
+        yield { where, reason: `duplicate id "${item.id}", already seen in ${sameId}` };
+        continue;
+      }
+      seen.id.set(item.id, where);
+      yield { where, item };
     }
-    const sameId = seen.id.get(item.id);
-    if (sameId !== undefined) {
-      rejected.push({ where, reason: `duplicate id "${item.id}", already seen in ${sameId}` });
-      return;
-    }
-    const sameUrl = seen.url.get(item.url);
-    if (sameUrl !== undefined) {
-      rejected.push({ where, reason: `duplicate url, already seen in ${sameUrl}: ${item.url}` });
-      return;
-    }
-    seen.id.set(item.id, where);
-    seen.url.set(item.url, where);
-    items.push({ where, item });
-  });
-
-  return { items, rejected };
+  } catch (err) { yield { where: name, reason: `cannot read JSON: ${err.message}` }; }
 }
 
 /**
@@ -289,6 +361,7 @@ function validate(item) {
     return 'field "html" no longer exists; use "body" with "format": "html"';
   }
   if (typeof item.body !== 'string' || !item.body.trim()) return 'field "body" is missing or empty';
+  if (item.title !== undefined && typeof item.title !== 'string') return '"title" must be a string';
   if (item.format !== undefined && !['text', 'markdown', 'html'].includes(item.format)) {
     return `"format" must be "text", "markdown" or "html" (got: ${JSON.stringify(item.format)})`;
   }
@@ -302,58 +375,110 @@ function validate(item) {
 
 /* ---------------- sending ---------------- */
 
-const BACKOFF = [1000, 3000];
-
-/**
- * How long one item may take. Generous, because the app embeds synchronously
- * and a long page is several batches — but not unbounded: without a deadline a
- * cron job against a stalled model server waits for ever, which is worse than
- * failing.
- */
+const BACKOFF = [1000, 3000, 8000];
 const DEFAULT_TIMEOUT_MS = 120_000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Retries on 5xx and network errors, never on 4xx: repeating a 400 gives the
- * same 400, and you only wait longer for the same answer.
- */
-async function send(base, source, token, item, force, timeoutMs) {
+function retryDelay(res, attempt) {
+  const value = res?.headers.get('retry-after');
+  const seconds = value === null || value === undefined ? NaN : Number(value);
+  const specified = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value ?? '') - Date.now();
+  return Math.min(60_000, Math.max(0, Number.isFinite(specified) ? specified : BACKOFF[attempt])) + Math.random() * 100;
+}
+
+function fingerprint(item) {
+  return createHash('sha256').update(JSON.stringify([1, item.title ?? null, item.format ?? null, item.body])).digest('hex');
+}
+
+async function sendBatch(base, source, token, entries, force, timeoutMs, metrics) {
   const url = `${base}/api/upload/${encodeURIComponent(source)}${force ? '?force=1' : ''}`;
+  const failed = (reason) => entries.map(({ item }) => ({ id: item.id, status: 'failed', reason }));
+  const payload = JSON.stringify(entries.length === 1 ? entries[0].item : entries.map((e) => e.item));
   for (let attempt = 0; ; attempt++) {
-    let res;
+    let res, body;
     try {
+      metrics.requests++; metrics.bytes += Buffer.byteLength(payload);
       res = await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify(item),
-        signal: AbortSignal.timeout(timeoutMs),
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: payload, signal: AbortSignal.timeout(timeoutMs),
       });
+      // The deadline also covers a response that sends headers and then stalls.
+      const raw = await res.text();
+      try { body = JSON.parse(raw); } catch { body = null; }
     } catch (err) {
-      // A timeout is not retried. Three attempts at two minutes each is six
-      // minutes spent on one item that is probably not coming back, and there
-      // is no need: a failed item was never stored, so the next run picks it up
-      // for free while everything around it is skipped as unchanged.
       if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-        return { status: 'failed', reason: `timed out after ${Math.round(timeoutMs / 1000)}s` };
+        return failed(`timed out after ${Math.round(timeoutMs / 1000)}s; rerun to resume completed items`);
       }
-      if (attempt >= BACKOFF.length) return { status: 'failed', reason: `network error: ${err.message}` };
-      await new Promise((r) => setTimeout(r, BACKOFF[attempt]));
-      continue;
+      if (attempt >= BACKOFF.length) return failed(`network or response error: ${err.message}`);
+      metrics.retries++; await sleep(retryDelay(null, attempt)); continue;
     }
-    const body = await res.json().catch(() => null);
-    if (res.status >= 500 && attempt < BACKOFF.length) {
-      await new Promise((r) => setTimeout(r, BACKOFF[attempt]));
-      continue;
+    if ((res.status === 429 || res.status >= 500) && attempt < BACKOFF.length) {
+      metrics.retries++; await sleep(retryDelay(res, attempt)); continue;
     }
     if (res.status === 413) {
-      return {
-        status: 'failed',
-        reason: `item is larger than the app accepts (HTTP 413). Split it, or raise bodyLimit in the app.`,
-      };
+      if (entries.length > 1) {
+        const half = Math.ceil(entries.length / 2);
+        return [...await sendBatch(base, source, token, entries.slice(0, half), force, timeoutMs, metrics),
+          ...await sendBatch(base, source, token, entries.slice(half), force, timeoutMs, metrics)];
+      }
+      return failed('item is larger than the app accepts (HTTP 413). Split it, or raise server.maxUploadBytes (bodyLimit) in the app.');
     }
-    if (!res.ok) {
-      return { status: 'failed', reason: `HTTP ${res.status}: ${body?.error ?? '(no message)'}` };
+    if (!res.ok) return failed(`HTTP ${res.status}: ${body?.error ?? '(no message)'}`);
+    metrics.queueMs += body?.timings?.queueMs ?? 0;
+    const results = new Map((body?.results ?? []).filter((r) => typeof r.id === 'string').map((r) => [r.id, r]));
+    return entries.map(({ item }) => results.get(item.id) ??
+      (entries.length === 1 && body?.results?.length === 1 ? body.results[0] :
+        { id: item.id, status: 'failed', reason: 'the app returned no outcome for this ID' }));
+  }
+}
+
+async function checkBatch(base, source, token, entries, timeoutMs, metrics) {
+  const payload = JSON.stringify(entries.map(({ item }) => ({ id: item.id, url: item.url,
+    hash: fingerprint(item), lastUpdated: item.lastUpdated == null ? null : new Date(item.lastUpdated).getTime() })));
+  try {
+    metrics.requests++; metrics.bytes += Buffer.byteLength(payload);
+    const response = await fetch(`${base}/api/upload/${encodeURIComponent(source)}/check`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: payload, signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body = await response.json();
+    if (!response.ok || !Array.isArray(body.results)) return new Set();
+    return new Set(body.results.filter((r) => r.needed === false).map((r) => r.id));
+  } catch { return new Set(); } // Optional optimization: a full upload remains authoritative.
+}
+
+/** At most concurrency active batches plus one bounded buffer; never collect all bodies. */
+class BatchUploader {
+  buffer = [];
+  bytes = 2;
+  running = new Set();
+  timer = null;
+  constructor(options, processBatch) { this.options = options; this.processBatch = processBatch; }
+  async add(entry) {
+    const bytes = Buffer.byteLength(JSON.stringify(entry.item));
+    while (this.buffer.length && (this.buffer.length >= this.options.batchSize || this.bytes + bytes + 1 > this.options.batchBytes)) {
+      if (!this.flush()) await Promise.race(this.running);
     }
-    return body?.results?.[0] ?? { status: 'failed', reason: 'the app returned no outcome' };
+    this.buffer.push(entry); this.bytes += bytes + 1;
+    if (this.buffer.length >= this.options.batchSize || this.bytes >= this.options.batchBytes) this.flush();
+    // Flush partial batches even while the next file is slow (or a FIFO).
+    if (!this.timer && this.buffer.length) this.timer = setTimeout(() => { this.timer = null; this.flush(); }, 25);
+  }
+  flush() {
+    if (!this.buffer.length) return true;
+    if (this.running.size >= this.options.concurrency) return false;
+    clearTimeout(this.timer); this.timer = null;
+    const batch = this.buffer; this.buffer = []; this.bytes = 2;
+    const work = this.processBatch(batch).finally(() => { this.running.delete(work); this.flush(); });
+    this.running.add(work);
+    return true;
+  }
+  async finish() {
+    clearTimeout(this.timer); this.timer = null;
+    while (this.buffer.length || this.running.size) {
+      this.flush();
+      if (this.running.size) await Promise.race(this.running);
+    }
   }
 }
 
@@ -364,46 +489,82 @@ const STATUSES = ['new', 'updated', 'skipped', 'failed'];
 /** One glyph per outcome, so a long run stays scannable. */
 const MARK = { new: '+', updated: '~', skipped: '=', failed: '✗' };
 
-/**
- * Two channels, like the app itself: on a TTY one line that overwrites itself,
- * without a TTY a line every 50 items. A single stream pretending to be both
- * gives you either an unreadable terminal or an unusable log.
- */
-function progress(total, quiet) {
-  let last = 0;
-  return (n, counts) => {
-    if (quiet) return;
-    // Counted in files, not items: the file count is known before the first
-    // request and the item count is not. A denominator that shifts along the
-    // way is worse than one that counts something slightly coarser.
-    const line =
-      `  ${n}/${total} file(s) · ${counts.new} new · ${counts.updated} updated · ` +
-      `${counts.skipped} skipped · ${counts.failed} failed`;
-    if (interactive) process.stdout.write(`\r${line.padEnd(84)}`);
-    else if (n - last >= 50 || n === total) {
-      last = n;
-      console.log(line);
+function formatDuration(seconds) {
+  let remaining = seconds;
+  let result = '';
+  for (const [unit, size] of [['d', 86400], ['h', 3600], ['m', 60]]) {
+    const value = Math.floor(remaining / size);
+    if (value) result += `${value}${unit}`;
+    remaining %= size;
+  }
+  return `${result}${remaining}s`;
+}
+
+/** Fixed terminal area; redirected output gets occasional plain-text snapshots. */
+function progress(quiet, stream = process.stdout, now = Date.now) {
+  const terminal = Boolean(stream.isTTY) && process.env.TERM !== 'dumb';
+  let previous = [], state = null, last = -Infinity, started = null;
+  const clear = () => {
+    if (!terminal || !previous.length) return;
+    const width = Math.max(1, stream.columns || 80);
+    const rows = previous.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / width)), 0);
+    stream.write('\r\x1b[2K' + '\x1b[1A\r\x1b[2K'.repeat(rows - 1));
+    previous = [];
+  };
+  const wrap = (tokens, width) => {
+    const lines = []; let line = '';
+    for (const token of tokens) {
+      if (line && line.length + token.length + 3 > width) { lines.push(line); line = ''; }
+      line += (line ? '   ' : '') + token;
     }
+    if (line) lines.push(line);
+    // Very narrow terminals still must not wrap invisibly and break cursor movement.
+    return lines.flatMap((text) => Array.from({ length: Math.ceil(text.length / width) }, (_, i) => text.slice(i * width, (i + 1) * width)));
+  };
+  const render = (force = false) => {
+    if (quiet || !state || (!force && now() - last < (terminal ? 100 : 1000))) return;
+    last = now();
+    const width = Math.max(1, (stream.columns || 80) - 1);
+    const { completed, total, counts, counting } = state;
+    const known = total !== null;
+    const percent = known ? (total ? Math.min(100, completed * 100 / total) : 100) : null;
+    // Never round an unfinished upload up to 100%.
+    const label = percent === null ? '--%' : `${Math.floor(percent)}%`;
+    const suffix = ` ${label} (${completed} out of ${known ? total : '?'}${counting ? ' files' : ''})`;
+    const size = Math.max(1, Math.min(36, width - suffix.length - 2));
+    const filled = percent === null ? 0 : Math.floor(size * percent / 100);
+    const bar = `[${'#'.repeat(filled)}${'-'.repeat(size - filled)}]`;
+    const lines = counting ? wrap(['Counting items...'], width) : [];
+    lines.push(...wrap([bar + suffix], width));
+    if (counts) {
+      const digits = String(total ?? completed).length;
+      const number = (n) => String(n).padStart(digits);
+      lines.push(...wrap([`Skipped: ${number(counts.skipped)}`, `Failed: ${number(counts.failed)}`, `Updated: ${number(counts.updated)}`, `New: ${number(counts.new)}`], width));
+      const rate = completed / Math.max(0.001, (now() - started) / 1000);
+      const eta = known && rate ? Math.ceil(Math.max(0, total - completed) / rate) : null;
+      lines.push(...wrap([`${rate.toFixed(1)} items/s`, `ETA: ${eta === null ? '--' : `~${formatDuration(eta)}`}`], width));
+    }
+    clear();
+    stream.write(lines.join('\n') + (terminal ? '' : '\n'));
+    if (terminal) previous = lines;
+  };
+  return {
+    counting(completed, total) { state = { completed, total, counting: true }; render(); },
+    update(completed, total, counts) {
+      const first = started === null;
+      if (first) started = now();
+      state = { completed, total, counts: { ...counts }, counting: false };
+      render(first);
+    },
+    log(line) { if (!quiet) { clear(); stream.write(line + '\n'); render(true); } },
+    finish() { render(true); if (!quiet && terminal) stream.write('\n'); previous = []; },
   };
 }
 
-/**
- * What happened to one item. On a TTY the progress line owns the cursor, so
- * clear it before writing a normal line — otherwise the two overwrite each other
- * and you get half a counter glued to half a URL.
- */
 function report(status, where, item, detail) {
-  const line = `   ${MARK[status] ?? '?'} ${status.padEnd(7)} ${item.id ? `${item.id}  ` : ''}${item.url}` +
+  return `   ${MARK[status] ?? '?'} ${status.padEnd(7)} ${item.id ? `${item.id}  ` : ''}${item.url}` +
     (detail ? `\n       ${detail}` : '') +
     (where && status === 'failed' ? `\n       in ${where}` : '');
-  if (interactive) process.stdout.write(`\r${' '.repeat(84)}\r`);
-  console.log(line);
-}
-
-/** Same trick for a line that is not about one item, such as a rejection. */
-function note(line) {
-  if (interactive) process.stdout.write(`\r${' '.repeat(84)}\r`);
-  console.log(line);
 }
 
 /* ---------------- main ---------------- */
@@ -433,9 +594,9 @@ async function main() {
 
   // Validates the token and returns the sources in one call. That way a wrong
   // token surfaces before you have filled everything in, instead of at item 1.
-  let sources;
+  let sources, capabilities;
   try {
-    const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` } });
+    const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(args.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
     if (res.status === 401) throw new Error('the token is not accepted');
     if (res.status === 404) {
       throw new Error(
@@ -444,7 +605,9 @@ async function main() {
       );
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    sources = (await res.json()).sources ?? [];
+    const info = await res.json();
+    sources = info.sources ?? [];
+    capabilities = info.upload;
   } catch (err) {
     throw new Error(`Cannot reach ${base}: ${err.message}`);
   }
@@ -481,9 +644,7 @@ async function main() {
     if (!path) throw new Error('No path given.');
   }
 
-  // Only the file list, and no file is opened yet. Pointing at a folder of
-  // 200.000 items has to come back immediately.
-  const { abs, files } = await collectFiles(path);
+  const { abs, files, countable } = await collectFiles(path);
 
   if (!files.length) {
     console.log(`\n  No .json files in ${abs}.\n`);
@@ -515,52 +676,70 @@ async function main() {
   const guessed = {};
   const failures = [];
   const seen = newSeen();
-  const tick = progress(files.length, args.quiet);
+  const display = progress(args.quiet);
+  const fileErrors = new Map();
+  const sizes = await countItems(files, countable, (done, total) => display.counting(done, total), fileErrors);
+  let totalItems = sizes.size === files.length ? [...sizes.values()].reduce((sum, n) => sum + n, 0) : null;
   let read = 0;
   let rejectedCount = 0;
   let defaulted = 0;
   let ownFormat = 0;
 
-  for (const [f, file] of files.entries()) {
-    const { items, rejected } = await readOneFile(file, abs, seen);
-    read += items.length;
-    rejectedCount += rejected.length;
-    for (const r of rejected) note(`   ✗ ${r.where}: ${r.reason}`);
-
-    for (const { where, item } of items) {
-      // --format is a default, not an override. An upload is usually all one
-      // shape, so setting it once beats repeating it in every file — but an
-      // item that states its own format knows better than the command line
-      // does, and a mixed batch has to keep working.
-      if (item.format === undefined) {
-        if (args.format) {
-          item.format = args.format;
-          defaulted += 1;
-        }
-      } else if (args.format) ownFormat += 1;
-
-      if (args.dryRun) continue;
-
-      const outcome = await send(base, source, token, item, args.force, timeoutMs);
-      const status = STATUSES.includes(outcome.status) ? outcome.status : 'failed';
-      counts[status] += 1;
-      if (status === 'failed') {
-        failures.push({ where, url: item.url, reason: outcome.reason ?? '(no reason given)' });
+  const tick = () => display.update(args.dryRun ? read + rejectedCount : STATUSES.reduce((sum, key) => sum + counts[key], 0), totalItems, counts);
+  tick();
+  const metrics = { requests: 0, bytes: 0, retries: 0, queueMs: 0, extractMs: 0, embedMs: 0, storeMs: 0, embeddedChunks: 0, reusedChunks: 0 };
+  const record = ({ where, item }, outcome) => {
+    const status = STATUSES.includes(outcome.status) ? outcome.status : 'failed';
+    counts[status]++;
+    if (status === 'failed') failures.push({ where, url: item.url, reason: outcome.reason ?? '(no reason given)' });
+    if (outcome.detectedFormat) guessed[outcome.detectedFormat] = (guessed[outcome.detectedFormat] ?? 0) + 1;
+    for (const key of ['extractMs', 'embedMs', 'storeMs']) metrics[key] += outcome.timings?.[key] ?? 0;
+    for (const key of ['embeddedChunks', 'reusedChunks']) metrics[key] += outcome[key] ?? 0;
+    tick();
+    if (args.verbose) display.log(report(status, where, item, outcome.reason));
+  };
+  const uploader = new BatchUploader({ ...args,
+    batchSize: Math.min(args.batchSize, capabilities?.maxItems ?? 1000),
+    batchBytes: Math.min(args.batchBytes, capabilities?.maxBytes ?? args.batchBytes),
+  }, async (batch) => {
+    const unfinished = new Set(batch);
+    const complete = (entry, outcome) => { record(entry, outcome); unfinished.delete(entry); };
+    try {
+      const skipped = args.check && !args.force && capabilities?.fingerprintVersion === 1 && sources.find((s) => s.id === source)?.pages > 0
+        ? await checkBatch(base, source, token, batch, timeoutMs, metrics) : new Set();
+      const needed = batch.filter((e) => !skipped.has(e.item.id));
+      batch.filter((e) => skipped.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
+      if (needed.length) {
+        const outcomes = await sendBatch(base, source, token, needed, args.force, timeoutMs, metrics);
+        needed.forEach((e, i) => complete(e, outcomes[i]));
       }
-      if (outcome.detectedFormat) {
-        guessed[outcome.detectedFormat] = (guessed[outcome.detectedFormat] ?? 0) + 1;
+    } catch (error) { unfinished.forEach((e) => complete(e, { status: 'failed', reason: error.message })); }
+  });
+  for (const file of files) {
+    let actual = 0;
+    for await (const entry of readOneFile(file, abs, seen, fileErrors.get(file))) {
+      actual++;
+      if (entry.reason) {
+        rejectedCount++; counts.failed++;
+        failures.push({ where: entry.where, reason: entry.reason });
+        if (args.verbose) display.log(`   ✗ ${entry.where}: ${entry.reason}`);
+      } else {
+        read++;
+        if (entry.item.format === undefined) {
+          if (args.format) { entry.item.format = args.format; defaulted++; }
+        } else if (args.format) ownFormat++;
+        if (!args.dryRun) await uploader.add(entry);
       }
-
-      // What gets a line of its own. Everything with --verbose; otherwise only
-      // what changed on this run. Listing every skip would bury the two updates
-      // you actually want to see under four thousand lines of "unchanged".
-      if (!args.quiet && (args.verbose || status === 'updated' || status === 'failed')) {
-        report(status, where, item, outcome.reason);
-      }
+      tick();
     }
-    tick(f + 1, counts);
+    if (totalItems !== null) totalItems += actual - sizes.get(file);
+    sizes.set(file, actual);
+    if (totalItems === null && sizes.size === files.length) totalItems = [...sizes.values()].reduce((sum, n) => sum + n, 0);
+    tick();
   }
-  if (interactive && !args.quiet) process.stdout.write('\n');
+  await uploader.finish();
+  tick();
+  display.finish();
 
   if (!args.quiet && defaulted) {
     console.log(
@@ -570,11 +749,13 @@ async function main() {
   }
 
   if (!read) {
+    for (const f of failures) console.log(`   ✗ ${f.where}: ${f.reason}`);
     console.log(`\n  Nothing to send: ${files.length} file(s) held no usable item.\n`);
     return 1;
   }
 
   if (args.dryRun) {
+    for (const f of failures) console.log(`   ✗ ${f.where}: ${f.reason}`);
     console.log(
       `\n  --dry-run: ${read} item(s) read and validated` +
         (rejectedCount ? `, ${rejectedCount} rejected` : '') +
@@ -583,13 +764,19 @@ async function main() {
     return rejectedCount ? 1 : 0;
   }
 
-  const seconds = Math.round((Date.now() - started) / 1000);
+  const elapsed = Math.max(0.001, (Date.now() - started) / 1000);
+  const seconds = Math.round(elapsed);
   console.log(
     `\n  Done in ${seconds}s: ${counts.new} new, ${counts.updated} updated, ` +
       `${counts.skipped} skipped, ${counts.failed} failed` +
-      (rejectedCount ? `, ${rejectedCount} rejected before sending` : '') +
+      (rejectedCount ? ` (${rejectedCount} rejected before sending)` : '') +
       '.',
   );
+  console.log(`  ${(STATUSES.reduce((sum, key) => sum + counts[key], 0) / elapsed).toFixed(1)} items/s · ${metrics.requests} requests · ${(metrics.bytes / 1048576).toFixed(2)} MiB sent · ${metrics.retries} retries`);
+  if (metrics.embeddedChunks || metrics.reusedChunks) {
+    console.log(`  Chunks: ${metrics.embeddedChunks} embedded, ${metrics.reusedChunks} reused`);
+    console.log(`  Cumulative server time: queue ${metrics.queueMs}ms · extract ${metrics.extractMs}ms · embed/wait ${metrics.embedMs}ms · store ${metrics.storeMs}ms (parallel work overlaps)`);
+  }
   // Nothing new and nothing failed means this source was already complete. That
   // is not the same as "nothing happened", and the difference has to be visible
   // — otherwise a successful resume looks like an upload that does not work.
@@ -606,7 +793,7 @@ async function main() {
         `Set it explicitly if that is wrong.`,
     );
   }
-  for (const f of failures) console.log(`   ✗ ${f.where} (${f.url}): ${f.reason}`);
+  for (const f of failures) console.log(`   ✗ ${f.where}${f.url ? ` (${f.url})` : ''}: ${f.reason}`);
   console.log('');
 
   return counts.failed || rejectedCount ? 1 : 0;

@@ -25,8 +25,14 @@ import { TALEN, browsertaal, isTaal, t } from '../public/i18n.js';
 import { Store, toFtsQuery } from '../src/store.js';
 import { indexPage, isEmpty } from '../src/indexer.js';
 import { leesItems, itemAlsDocument, itemHash, tekstAlsHtml, detecteerFormat } from '../src/upload.js';
+import { testUploadPerformance } from './upload-performance.mjs';
+import { testUploadProgress } from './upload-progress.mjs';
+import { testContext } from './context.mjs';
 import { buildPrompt, emptyAnswer, isAnswerLanguage } from '../src/answer.js';
 import { recencyFactor } from '../src/search.js';
+import { testReview } from './review.mjs';
+import { testEdgeCases } from './edgecases.mjs';
+import { testDeepFixes } from './deep-fixes.mjs';
 
 /** Het uploadscript, als pad: het is niet te importeren, want het draait bij het laden. */
 const SCRIPT = new URL('../scripts/upload.js', import.meta.url).pathname;
@@ -436,6 +442,32 @@ async function testKeepAlive(): Promise<void> {
 function testPaginaOogst(): void {
   suite('Wat er van een pagina overblijft');
 
+  const linkedPage = extractPage('https://example.com/yolo', `<main>
+    <h1>Handleiding</h1><h2 id="links">Meer informatie</h2>
+    <p>Lees de <a href="https://example.com/barfoo"><strong>installatiehandleiding</strong></a>.</p>
+    <ul><li>Bekijk <a href="https://example.com/start?a=1&amp;b=2">de stappen</a>.</li></ul>
+    <table><tr><th>Document</th></tr><tr><td><a href="https://example.com/ref(v2)?a=1|2">Referentie</a></td></tr></table>
+    <p><a href="/relative">Relatief</a> <a href="javascript:alert(1)">Onveilig</a></p>
+    <pre><a href="https://example.com/code">Voorbeeldcode</a></pre>
+    <nav><a href="https://example.com/menu">Menu</a></nav>
+  </main>`);
+  const linkedChunks = chunkPage(linkedPage, {
+    chunk: { targetChars: 1400, overlapChars: 0, minChars: 1 },
+  } as unknown as AppConfig);
+  const linkedText = linkedChunks.map(c => c.text).join('\n');
+  check('HTML-linkbestemming blijft in de geïndexeerde tekst',
+    linkedText.includes('Lees de [installatiehandleiding](https://example.com/barfoo).'), linkedText);
+  check('links in lijsten behouden queryparameters',
+    linkedText.includes('[de stappen](https://example.com/start?a=1&b=2)'), linkedText);
+  check('links in tabellen behouden haakjes en pipes in de URL',
+    linkedText.includes('[Referentie](https://example.com/ref%28v2%29?a=1%7C2)'), linkedText);
+  check('relatieve links worden tegen de pagina-URL opgelost',
+    linkedText.includes('[Relatief](https://example.com/relative)') && !linkedText.includes('javascript:'), linkedText);
+  check('links voegen geen URL toe aan code of verwijderde navigatie',
+    linkedText.includes('Voorbeeldcode') && !linkedText.includes('https://example.com/code') && !linkedText.includes('https://example.com/menu'), linkedText);
+  check('bronverwijzingen blijven naar de pagina met de link wijzen',
+    linkedChunks.every(c => c.anchorUrl === 'https://example.com/yolo#links'), JSON.stringify(linkedChunks));
+
   const menu = Array.from(
     { length: 12 },
     (_, i) => `<li><a href="/p${i}">Menu-item ${i} plugins</a></li>`,
@@ -768,7 +800,7 @@ function testVertalingen(): void {
     // De server stuurt Engels mét een code; deze vier vertaalt de UI. Een gat
     // hier betekent dat een bezoeker een Engelse foutregel onder een
     // anderstalige interface krijgt.
-    'fout.geenvraag', 'fout.telang', 'fout.leeg', 'fout.intern',
+    'fout.geenvraag', 'fout.telang', 'fout.leeg', 'fout.intern', 'fout.druk', 'fout.onvolledig', 'fout.context',
     // De statistiekpagina wordt volledig in JS opgebouwd, dus élk woord erop
     // komt uit deze tabel.
     'stats.titel', 'sluiten', 'stats.totaal', 'stats.bronnen', 'stats.pagina',
@@ -1305,15 +1337,15 @@ function testIngestItems(): void {
     'geen object',
   ]);
 
-  check('een geldig item komt erdoor', items.length === 2, String(items.length));
+  check('geldige items komen erdoor', items.length === 3, String(items.length));
   check(
     'een relatieve url is een fout die "absolute" noemt',
     fouten.some((f) => f.index === 1 && f.reason.includes('not absolute')),
     fouten.map((f) => f.reason).join(' | '),
   );
   check(
-    'een dubbele url wordt overgeslagen in plaats van stil overschreven',
-    fouten.some((f) => f.index === 2 && f.reason.includes('duplicate url')),
+    'verschillende IDs met dezelfde URL blijven onafhankelijke items',
+    items.some((i) => i.id === '10003') && !fouten.some((f) => f.index === 2),
     fouten.map((f) => f.reason).join(' | '),
   );
   check(
@@ -1380,8 +1412,8 @@ function testIngestItems(): void {
   );
   check(
     'lastUpdated wordt een tijdstip in ms',
-    items[1]!.lastUpdated === Date.parse('2026-09-07T10:03:00Z'),
-    String(items[1]!.lastUpdated),
+    items.find((i) => i.id === '10007')!.lastUpdated === Date.parse('2026-09-07T10:03:00Z'),
+    String(items.find((i) => i.id === '10007')!.lastUpdated),
   );
 
   // De bug die dit afdekt: cheerio's `.text()` kent geen blokgrenzen, dus
@@ -1575,10 +1607,8 @@ function testHervatten(): void {
       JSON.stringify(staat),
     );
 
-    // Een pagina van vóór deze kolom draagt geen hash. Die mag niet als
-    // "gewijzigd" gelden op grond van een ontbrekende waarde, maar hij mag ook
-    // niet zomaar overgeslagen worden — dat is precies waarvoor de datum als
-    // terugval bestaat.
+    // Een pagina van vóór deze kolom draagt geen hash en moet bij de volgende
+    // upload eenmalig verwerkt worden, ongeacht zijn wijzigingsdatum.
     const oud = 'https://x.test/oud';
     store.upsertPage(
       {
@@ -1794,10 +1824,12 @@ async function testUploadScript(): Promise<void> {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
-        const item = JSON.parse(body);
-        ontvangen.push(item);
+        const payload = JSON.parse(body);
+        const items = Array.isArray(payload) ? payload : [payload];
+        ontvangen.push(...items);
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ new: 1, updated: 0, skipped: 0, failed: 0, results: [{ status: 'new' }] }));
+        res.end(JSON.stringify({ new: items.length, updated: 0, skipped: 0, failed: 0,
+          results: items.map((item) => ({ id: item.id, status: 'new' })) }));
       });
       return;
     }
@@ -1910,13 +1942,13 @@ async function testUploadScript(): Promise<void> {
       dubbel.uit,
     );
     check(
-      'en een tweede item met dezelfde url ook',
-      dubbel.uit.includes('duplicate url'),
+      'een andere ID met dezelfde URL wordt geaccepteerd',
+      !dubbel.uit.includes('duplicate url') && ontvangen.some((i) => i.id === 'ANDER'),
       dubbel.uit,
     );
     check(
-      'er gaat er precies één de deur uit',
-      ontvangen.length === 1 && ontvangen[0]!.id === 'DUP',
+      'alleen de twee onafhankelijke items gaan de deur uit',
+      ontvangen.length === 2 && ontvangen.some((i) => i.id === 'DUP'),
       JSON.stringify(ontvangen.map((i) => i.id)),
     );
 
@@ -1961,8 +1993,7 @@ async function testUploadScript(): Promise<void> {
       zonderId.uit,
     );
 
-    // De teller telt bestanden en geen items: het aantal bestanden staat vast
-    // vóór het eerste verzoek, het aantal items niet.
+    // De telfase bepaalt het itemtotaal vóór uploaden, ook over bestandsgrenzen.
     writeFileSync(
       join(dir, 'items.json'),
       JSON.stringify([{ id: 'A', url: 'https://x.test/a', body: 'Eerste.' }]),
@@ -1974,8 +2005,8 @@ async function testUploadScript(): Promise<void> {
     ontvangen.length = 0;
     const tellen = await draai(['--source', 'jira', dir, '--yes']);
     check(
-      'de voortgang telt bestanden, met een noemer die vaststaat',
-      tellen.uit.includes('2 file(s) found') && tellen.uit.includes('2/2 file(s)'),
+      'de voortgang toont het exacte aantal afgehandelde items',
+      tellen.uit.includes('2 file(s) found') && tellen.uit.includes('100% (2 out of 2)'),
       tellen.uit,
     );
     check(
@@ -2062,6 +2093,12 @@ testSourceFilter();
 testVertalingen();
 await testAntwoordtaal();
 testFtsQuery();
+await testReview(check);
+await testUploadPerformance(check);
+await testUploadProgress(check);
+await testContext(check);
+await testEdgeCases(check);
+await testDeepFixes(check);
 
 console.log(`\n${passed} geslaagd, ${failed} gefaald${skipped ? `, ${skipped} overgeslagen` : ''}`);
 process.exit(failed === 0 ? 0 : 1);

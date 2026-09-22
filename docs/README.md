@@ -30,7 +30,7 @@ array of items.
 | `url` | yes | Where a reader is sent when they click the citation. Must be absolute, and may use any scheme (`https://`, `obsidian://`) except ones a browser would execute. |
 | `body` | yes | The content. |
 | `title` | no, but do set it | Shown on every citation, **and prefixed to every chunk before embedding**. It is not a label; it steers retrieval. |
-| `lastUpdated` | no, but do set it | ISO-8601. Feeds the recency weighting in search, and lets an unchanged item be skipped on the next upload. |
+| `lastUpdated` | no, but do set it | ISO-8601. Feeds recency weighting. A date-only change updates metadata without re-embedding. |
 | `format` | no | `markdown`, `html` or `text`. Left out, it is guessed from the body and the guess is reported back. Set it when you know. |
 
 If a whole batch is one shape — which it usually is — pass it once on the
@@ -58,7 +58,7 @@ app does.
 
 ## The embedding endpoint
 
-Everything above assumes the app can reach a model that turns text into vectors.
+With an embedding endpoint, the app turns chunks into vectors. With `"embed": null`, uploads still work and search uses FTS5 keywords only.
 Running that endpoint — which model, how to download it, Ollama versus an
 OpenAI-compatible server, and why changing the model later means re-uploading —
 is covered in [../embedding/README.md](../embedding/README.md).
@@ -90,8 +90,13 @@ chunks.
 
 ## Size limits
 
-One item per request, so the app's `server.maxUploadBytes` is also the largest
-single item it will take. The default is 8 MB; Fastify's own default of 1 MB was
+The upload script defaults to 50 items per batch and four concurrent requests,
+with a target of 1 MiB JSON per batch (`--batch-size`, `--concurrency`,
+`--batch-bytes`). Both the counting and upload passes stream JSON arrays one
+item at a time; large files are not retained in full. Each individual item is
+limited to 64 MiB of JSON input; oversized items fail locally and later items
+continue. The API accepts objects or arrays of at most 1000 items;
+`server.maxUploadBytes` limits the entire request body. The default is 8 MB; Fastify's own default of 1 MB was
 too small for a long Confluence page. Raise it in `sitemind.config.json`:
 
 ```json
@@ -100,15 +105,97 @@ too small for a long Confluence page. Raise it in `sitemind.config.json`:
 }
 ```
 
-An item over the limit comes back as a failure naming the cause, not a bare
-`Payload Too Large`.
+HTTP 413 splits a batch automatically. An individual item over the limit is
+reported as a failure. HTTP 429 and 5xx receive bounded retries, respecting
+`Retry-After` up to 60 seconds per wait. `--timeout` is a deadline per request
+(default 120 seconds); a timed-out batch may contain already committed items.
+Rerun to resume. Results are matched by `id`, not response order.
+
+## Progress display
+
+Before uploading, a counting pass determines the exact number of items across
+files and JSON arrays. It reads at most four files concurrently and discards
+each body after counting; this adds one read pass without retaining the export.
+
+During upload the terminal shows a fixed progress bar, followed by percentage
+and `(processed out of total)`. The next line contains aligned `Skipped`,
+`Failed`, `Updated` and `New` counters; speed and ETA appear below. Only completed
+outcomes advance the bar, including locally rejected items. A malformed or
+unreadable file counts as one failed input. Keep the export unchanged during the
+run; a changed file's count is corrected when read for upload.
+
+Malformed regular files are rejected during counting, before uploading any of
+their items. A file changed after counting, or a malformed FIFO, can fail after
+earlier items were processed; files are not transactions. FIFOs are never read
+during counting and keep an unknown total until the stream is consumed.
+
+Per-item details appear only with `--verbose`. Failure details are retained in
+the final output. Redirected output contains periodic plain-text snapshots;
+`--quiet` suppresses the progress display. Streams/FIFOs are never pre-read and
+show an unknown total until their contents are known.
 
 ## Re-running is safe
 
 Upload the same folder again and nothing is reprocessed unless it changed. The
 app stores a hash of each item; identical content is skipped, changed content
 replaces the old version, and an interrupted upload picks up where it stopped.
-There is no `--resume` flag because none is needed.
+There is no `--resume` flag because none is needed. The script first compares
+fingerprints on supported servers and uploads only documents that need work.
+Use `--no-check` to skip this optimization. Older indexes acquire fingerprints
+on their first normal re-upload; unchanged documents keep their embeddings.
+Small content edits also reuse unchanged chunk vectors within the same item
+and model, including the title and heading context.
 
 Use `--force` to reprocess everything anyway — after switching embedding models,
 for example.
+
+
+## Fingerprint protocol
+
+`GET /api/upload` advertises `upload.fingerprintVersion: 1`, `maxBytes` and
+`maxItems`. Without that capability, send normal uploads. For an empty source,
+the script skips checks because no item can match yet.
+
+`POST /api/upload/:source/check` accepts up to 1000 entries containing `id`,
+`url`, `hash` and `lastUpdated` (epoch milliseconds or null). Version 1 hashes
+the UTF-8 JSON encoding of `[1, title ?? null, format ?? null, body]` with SHA-256.
+An omitted format stays null in this fingerprint, even when the app detects it.
+The app computes and stores this hash from the actual uploaded body; it never
+accepts a client hash as proof for storing a document.
+
+The response contains `results` with `id` and `needed`. A false value means
+fingerprint, source, ID, URL, date and embedding model all match at check time.
+The check is read-only and requires the same Bearer token as upload. Metadata
+changes still require a normal upload. There is no snapshot across concurrent
+imports or deletes; coordinate independent imports of the same source if order
+matters. `--force` always sends documents and regenerates their embeddings.
+
+Upload results include chunk reuse counts and `timings` for extraction,
+embedding/waiting and storage. Request-level `timings` give queue and total
+milliseconds. Parallel per-item durations overlap; they are not wall-clock totals.
+
+
+## Identity and metadata
+
+The key is `(source, id)`. A new upload with that key replaces the same item.
+Different sources or IDs remain independent even if their URLs match. When only
+the URL or `lastUpdated` changes, the response says `updated` and embeddings are
+reused. Duplicate IDs within one request are reported as failed items; different
+IDs may share a URL. The upload script checks duplicate IDs across the entire run.
+Legacy records without a content hash are processed even if their date matches.
+
+## Deleting an item
+
+Missing from an upload does not mean deleted. Explicitly remove an item with
+`DELETE /api/upload/:source/:id`, using the same Bearer token as for uploads.
+The response contains `status: "deleted"` or `"not_found"`; repeat requests are
+safe. URL-encode each path segment. The source declaration is not removed.
+
+An upload with no extractable text fails and preserves the existing item.
+Oversized tables also fail per item: extraction allows at most 256 columns,
+10,000 rows, 100,000 expanded cells (including the Markdown separator row), and
+2 million characters per table; total extracted text is limited to 8 million
+characters per document. Split such items into smaller documents and retry.
+
+Uploads and deletions for the same item are serialized. Queues are bounded;
+HTTP 429 means the server is busy. See the main README for concurrency settings.

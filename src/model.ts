@@ -7,6 +7,11 @@ import { describeFetchError } from './netfout.js';
  */
 export type Protocol = 'ollama' | 'openai';
 
+export class IncompleteAnswerError extends Error {
+  readonly code = 'fout.onvolledig';
+  constructor(reason: string) { super(`The answer is incomplete (${reason}). Please try again or ask a shorter question.`); }
+}
+
 export class ModelError extends Error {
   /**
    * De HTTP-status als de server er één gaf, anders `null` (verbindingsfout of
@@ -43,9 +48,21 @@ export function metDeadline(signal: AbortSignal | undefined, ms: number): AbortS
  * Dat verschil bepaalt of de app de modelserver als offline markeert, dus het
  * mag niet verloren gaan in één generieke catch.
  */
-export function isKlantAbort(signal: AbortSignal | undefined, err: unknown): boolean {
-  if (signal?.aborted) return true;
-  return (err as Error)?.name === 'AbortError';
+export function isKlantAbort(signal: AbortSignal | undefined): boolean {
+  // Ook onze eigen fetch-deadline kan tijdens het uitlezen AbortError geven.
+  // Alleen het oorspronkelijke afnemerssignaal bewijst een annulering.
+  return signal?.aborted === true;
+}
+
+/** Ook na de HTTP-headers kunnen een verbinding, deadline of JSON-body falen. */
+export async function readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+  try {
+    signal?.throwIfAborted();
+    return await response.json();
+  } catch (err) {
+    if (isKlantAbort(signal)) throw signal!.reason;
+    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`);
+  }
 }
 
 /** Ollama verpakt zijn melding in JSON; die kale string leest een stuk beter. */
@@ -110,7 +127,7 @@ export async function post(
   } catch (err) {
     // Een afgebroken verzoek is geen storing bij het model — de bezoeker klikte
     // weg. Inpakken als ModelError zou de hele app als "offline" markeren.
-    if (isKlantAbort(signal, err)) throw err;
+    if (isKlantAbort(signal)) throw err;
     if ((err as Error).name === 'TimeoutError') {
       throw new ModelError(
         `${host} antwoordde niet binnen ${REQUEST_TIMEOUT_MS / 1000}s op ${path}.`,
@@ -125,7 +142,14 @@ export async function post(
     );
   }
   if (!res.ok) {
-    const detail = (await res.text()).slice(0, 400);
+    let detail: string;
+    try { detail = (await res.text()).slice(0, 400); }
+    catch (err) {
+      if (isKlantAbort(signal)) throw signal!.reason;
+      // De ontvangen HTTP-status blijft leidend voor retry/splitsen, ook als
+      // de foutbody onderweg afbreekt.
+      detail = `Could not read the error response: ${describeFetchError(err as Error)}`;
+    }
     throw new ModelError(
       `${host}${path} gaf HTTP ${res.status}: ${uitpakken(detail)}`,
       hintBijStatus(res.status, protocol),
@@ -141,10 +165,8 @@ export async function get(
   protocol: Protocol | null,
   timeoutMs = 5000,
 ): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(new URL(path, host), { signal: ctrl.signal });
+    const res = await fetch(new URL(path, host), { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) {
       throw new ModelError(
         `${host}${path} gaf HTTP ${res.status}`,
@@ -159,8 +181,6 @@ export async function get(
       `Kan de modelserver niet bereiken op ${host}: ${describeFetchError(err as Error)}`,
       nietBereikbaarHint(protocol),
     );
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -250,7 +270,7 @@ export async function* leesRegels(
       } catch (err) {
         // Alleen een abort van de bezoeker mag ongewijzigd door; al het andere
         // is een storing en moet als zodanig herkenbaar zijn.
-        if (err instanceof ModelError || isKlantAbort(signal, err)) throw err;
+        if (err instanceof ModelError || isKlantAbort(signal)) throw err;
         throw new ModelError(`De stroom van de modelserver brak af: ${describeFetchError(err as Error)}`);
       }
       const { done, value } = stukje;

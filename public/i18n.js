@@ -36,6 +36,9 @@ export const PROMPTTAAL = {
 
 const TEKSTEN = {
   nl: {
+    "fout.druk": "De server is druk. Probeer het zo opnieuw.",
+    "fout.onvolledig": "Het antwoord is onvolledig. Probeer opnieuw of stel een kortere vraag.",
+    "fout.context": "Het contextvenster is te klein. Verhoog chat.numCtx of verlaag chat.maxTokens in de configuratie.",
     'zoek.plaatshouder': 'Stel je vraag…',
     'zoek.label': 'Vraag',
     'zoek.knop': 'Zoeken',
@@ -95,6 +98,9 @@ const TEKSTEN = {
     'index.pil': '{pagina’s} pagina’s · {fragmenten} fragmenten',
   },
   en: {
+    "fout.druk": "The server is busy. Please try again shortly.",
+    "fout.onvolledig": "The answer is incomplete. Try again or ask a shorter question.",
+    "fout.context": "The context window is too small. Increase chat.numCtx or reduce chat.maxTokens in the configuration.",
     'zoek.plaatshouder': 'Ask your question…',
     'zoek.label': 'Question',
     'zoek.knop': 'Search',
@@ -154,6 +160,9 @@ const TEKSTEN = {
     'index.pil': '{pagina’s} pages · {fragmenten} fragments',
   },
   de: {
+    "fout.druk": "Der Server ist ausgelastet. Bitte versuchen Sie es gleich erneut.",
+    "fout.onvolledig": "Die Antwort ist unvollständig. Versuchen Sie es erneut oder stellen Sie eine kürzere Frage.",
+    "fout.context": "Das Kontextfenster ist zu klein. Erhöhen Sie chat.numCtx oder reduzieren Sie chat.maxTokens in der Konfiguration.",
     'zoek.plaatshouder': 'Stell deine Frage…',
     'zoek.label': 'Frage',
     'zoek.knop': 'Suchen',
@@ -213,6 +222,9 @@ const TEKSTEN = {
     'index.pil': '{pagina’s} Seiten · {fragmenten} Fragmente',
   },
   fr: {
+    "fout.druk": "Le serveur est occupé. Veuillez réessayer dans un instant.",
+    "fout.onvolledig": "La réponse est incomplète. Réessayez ou posez une question plus courte.",
+    "fout.context": "La fenêtre de contexte est trop petite. Augmentez chat.numCtx ou réduisez chat.maxTokens dans la configuration.",
     'zoek.plaatshouder': 'Posez votre question…',
     'zoek.label': 'Question',
     'zoek.knop': 'Rechercher',
@@ -272,6 +284,9 @@ const TEKSTEN = {
     'index.pil': '{pagina’s} pages · {fragmenten} fragments',
   },
   es: {
+    "fout.druk": "El servidor está ocupado. Vuelve a intentarlo en un momento.",
+    "fout.onvolledig": "La respuesta está incompleta. Inténtalo de nuevo o haz una pregunta más corta.",
+    "fout.context": "La ventana de contexto es demasiado pequeña. Aumenta chat.numCtx o reduce chat.maxTokens en la configuración.",
     'zoek.plaatshouder': 'Haz tu pregunta…',
     'zoek.label': 'Pregunta',
     'zoek.knop': 'Buscar',

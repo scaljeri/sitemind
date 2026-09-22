@@ -10,19 +10,19 @@
  * van de server.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, get, leesRegels, normalize, post } from './model.js';
+import { ModelError, IncompleteAnswerError, get, leesRegels, normalize, post, readJson } from './model.js';
 
 /** De modellen die deze server serveert. Bij vLLM is dat er precies één. */
 export async function listModels(host: string): Promise<string[]> {
-  const data = (await (await get(host, '/v1/models', 'openai')).json()) as {
+  const data = (await readJson(await get(host, '/v1/models', 'openai'))) as {
     data?: { id?: string }[];
   };
   return (data.data ?? []).map((m) => m.id).filter((id): id is string => !!id);
 }
 
-export async function embed(host: string, model: string, input: string[]): Promise<Float32Array[]> {
-  const res = await post(host, '/v1/embeddings', { model, input }, 'openai');
-  const data = (await res.json()) as { data?: { embedding?: number[]; index?: number }[] };
+export async function embed(host: string, model: string, input: string[], signal?: AbortSignal): Promise<Float32Array[]> {
+  const res = await post(host, '/v1/embeddings', { model, input }, 'openai', signal);
+  const data = (await readJson(res, signal)) as { data?: { embedding?: number[]; index?: number }[] };
   const rows = data.data ?? [];
   if (rows.length !== input.length) {
     throw new ModelError(
@@ -36,7 +36,9 @@ export async function embed(host: string, model: string, input: string[]): Promi
   const vectors: Float32Array[] = new Array(input.length);
   rows.forEach((row, i) => {
     const at = row.index ?? i;
-    if (!row.embedding) throw new ModelError(`Embedding ${at} kwam zonder vector terug.`);
+    if (!Number.isInteger(at) || at < 0 || at >= input.length || vectors[at] || !row.embedding?.length || !row.embedding.every(Number.isFinite)) {
+      throw new ModelError(`Embedding ${at} kwam zonder geldige, unieke vector terug.`);
+    }
     vectors[at] = normalize(Float32Array.from(row.embedding));
   });
   return vectors;
@@ -119,7 +121,10 @@ export async function* chatStream(
     if (!trimmed || trimmed.startsWith(':')) continue;
     if (!trimmed.startsWith('data:')) continue;
     const payload = trimmed.slice(5).trim();
-    if (payload === '[DONE]') return;
+    if (payload === '[DONE]') {
+      if (!slot.reden) throw new IncompleteAnswerError('missing finish_reason');
+      return;
+    }
 
     let parsed: StreamChunk;
     try {
@@ -141,4 +146,5 @@ export async function* chatStream(
     const token = choice?.delta?.content;
     if (token) yield token;
   }
+  throw new IncompleteAnswerError('stream ended before [DONE]');
 }

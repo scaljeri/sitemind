@@ -1,3 +1,4 @@
+import { sameSources, questionUrl } from './route-state.js';
 import { renderMarkdown } from './markdown.js';
 import { groupByPage } from './citations.js';
 import { sanitizeHtml } from './sanitize.js';
@@ -66,6 +67,7 @@ const state = {
    * beslissen of er opnieuw gevraagd moet worden.
    */
   antwoordTaal: null,
+  antwoordSources: null,
   /** Het laatst opgehaalde antwoord van `/api/stats`; `null` = ophalen mislukt. */
   statsData: null,
 };
@@ -106,24 +108,18 @@ function currentSources() {
 }
 
 function navigate(question, { replace = false, mode = currentMode(), sources = state.sources } = {}) {
-  let url = location.pathname;
-  if (question) {
-    const params = new URLSearchParams({ q: question });
-    if (mode === 'refs') params.set('refs', 'true');
-    // Wél altijd in de URL, anders in tegenstelling tot `sources`: het antwoord
-    // is in deze taal geschreven, dus een gedeelde link zonder taal levert een
-    // ander antwoord op dan de link belooft.
-    params.set('lang', state.taal);
-    // Alleen als er écht iets beperkt is: "alles" hoort niet in de URL, anders
-    // bevriest een gedeelde link de bronnenlijst van vandaag.
-    if (sources && sources.size) params.set('sources', [...sources].join(','));
-    url += `?${params}`;
-  }
+  const url = questionUrl(location.pathname, question, mode, state.taal, sources);
   history[replace ? 'replaceState' : 'pushState']({ q: question }, '', url);
   route();
 }
 
 function route() {
+  const language = new URLSearchParams(location.search).get('lang');
+  if (isTaal(language) && language !== state.taal) {
+    state.taal = language;
+    renderLangPick();
+    pasTaalToe();
+  }
   const q = currentQuery();
   // Dezelfde vraag die al in beeld staat niet opnieuw stellen. Een
   // fragmentnavigatie (een `#anker` uit de pagina, of de terug-knop erna) vuurt
@@ -137,7 +133,7 @@ function route() {
     q &&
     q === state.question &&
     state.mode === currentMode() &&
-    sameSources(state.sources, currentSources()) &&
+    sameSources(state.antwoordSources, currentSources()) &&
     state.antwoordTaal === state.taal &&
     els.body.dataset.view === 'results'
   ) {
@@ -160,11 +156,13 @@ function ask(question) {
   state.stream?.close();
   state.question = question;
   state.sources = currentSources();
+  state.antwoordSources = state.sources ? new Set(state.sources) : null;
   // Vastleggen wélke taal dit antwoord krijgt; `route()` vergelijkt daarop.
   state.antwoordTaal = state.taal;
   state.raw = '';
   state.citations = [];
   state.mode = currentMode();
+  if (state.config?.sources) syncSourcePick(state.config.sources);
 
   els.body.dataset.view = 'results';
   els.body.dataset.mode = state.mode;
@@ -187,8 +185,8 @@ function ask(question) {
   els.pageSources.innerHTML = '';
   els.pageFoot.hidden = true;
   els.pageError.hidden = true;
-  els.refsLink.href = `?q=${encodeURIComponent(question)}&refs=true&lang=${state.taal}`;
-  els.pageLink.href = `?q=${encodeURIComponent(question)}&lang=${state.taal}`;
+  els.refsLink.href = questionUrl(location.pathname, question, 'refs', state.taal, state.sources);
+  els.pageLink.href = questionUrl(location.pathname, question, 'page', state.taal, state.sources);
 
   $$('.search-input').forEach((el) => (el.value = question));
   window.scrollTo({ top: 0 });
@@ -205,11 +203,13 @@ function ask(question) {
 
   // De server bevestigt in welke modus hij antwoordt; die is leidend.
   stream.addEventListener('mode', (event) => {
+    if (state.stream !== stream) return;
     state.mode = JSON.parse(event.data).mode;
     els.body.dataset.mode = state.mode;
   });
 
   stream.addEventListener('sources', (event) => {
+    if (state.stream !== stream) return;
     // Alleen onthouden, nog niet tonen. De bronnen komen vóór het eerste token
     // binnen, maar ze staan ónder het antwoord: neerzetten betekent dat ze de
     // hele stream lang naar beneden geduwd worden, regel voor regel. Ze
@@ -220,6 +220,7 @@ function ask(question) {
   });
 
   stream.addEventListener('token', (event) => {
+    if (state.stream !== stream) return;
     state.raw += JSON.parse(event.data).text;
     scheduleRender();
   });
@@ -227,6 +228,7 @@ function ask(question) {
   stream.addEventListener('done', () => finish(stream));
 
   stream.addEventListener('error', (event) => {
+    if (state.stream !== stream) return;
     // Een SSE-'error' zonder data is een verbroken verbinding, geen serverfout.
     if (event.data) {
       showError(JSON.parse(event.data));
@@ -239,7 +241,7 @@ function ask(question) {
           : vert('stream.weg'),
       );
     }
-    finish(stream);
+    finish(stream, false);
   });
 }
 
@@ -273,21 +275,23 @@ function stripCodeFence(text) {
  * Elk token de volledige uitvoer opnieuw parsen en de DOM vervangen wordt bij
  * lange antwoorden merkbaar; één render per frame is ruim genoeg.
  */
-let renderQueued = false;
+let renderTimer = null;
 function scheduleRender() {
-  if (renderQueued) return;
-  renderQueued = true;
-  requestAnimationFrame(() => {
-    renderQueued = false;
+  if (renderTimer !== null) return;
+  // Maximaal tien volledige parses per seconde, ook bij snelle modelservers.
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
     renderAnswer();
-  });
+  }, 100);
 }
 
-function finish(stream) {
+function finish(stream, complete = true) {
   stream.close();
-  if (state.stream === stream) state.stream = null;
+  if (state.stream !== stream) return;
+  state.stream = null;
   els.body.dataset.busy = 'false';
-  renderQueued = false;
+  clearTimeout(renderTimer);
+  renderTimer = null;
   renderAnswer();
   // Nu pas: het antwoord groeit niet meer, dus wat hieronder komt blijft staan
   // waar het neergezet wordt.
@@ -295,15 +299,11 @@ function finish(stream) {
 
   const count = state.citations.length;
   els.answer.setAttribute('aria-busy', 'false');
-  els.answerStatus.textContent = state.raw
-    ? vert('antwoord.klaar', { n: count })
-    : vert('antwoord.geen');
+  els.answerStatus.textContent = vert(!complete ? 'stream.afgebroken' : state.raw ? 'antwoord.klaar' : 'antwoord.geen', { n: count });
   els.answerActions.hidden = !state.raw;
 
   els.page.setAttribute('aria-busy', 'false');
-  els.pageStatus.textContent = state.raw
-    ? vert('pagina.klaar', { n: count })
-    : vert('pagina.geen');
+  els.pageStatus.textContent = vert(!complete ? 'stream.afgebroken' : state.raw ? 'pagina.klaar' : 'pagina.geen', { n: count });
   els.pageFoot.hidden = !state.raw || count === 0;
 }
 
@@ -833,13 +833,6 @@ document.addEventListener('click', (event) => {
 /* ---------------- bronkeuze ---------------- */
 
 /** Twee selecties zijn gelijk als ze dezelfde sleutels bevatten. `null` = alles. */
-function sameSources(a, b) {
-  if (a === null || b === null) return a === b;
-  if (a.size !== b.size) return false;
-  for (const k of a) if (!b.has(k)) return false;
-  return true;
-}
-
 /**
  * Het label op de knop. Drie gevallen, en het middelste is de reden dat dit
  * geen gewone `<select multiple>` is: bij precies één site wil je zién welke,

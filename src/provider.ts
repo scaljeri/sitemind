@@ -13,6 +13,8 @@ import type { ChatMessage, Protocol, StreamSlot } from './model.js';
 import { ModelError, nietBereikbaarHint, waarschuwOverContext } from './model.js';
 import * as ollama from './ollama.js';
 import * as openai from './openai.js';
+import { WorkQueue } from './work-queue.js';
+import { IncompleteAnswerError } from './model.js';
 
 export type { ChatMessage } from './model.js';
 export { ModelError } from './model.js';
@@ -168,6 +170,7 @@ async function wachtOpServer(
  * hangt die naam onder `pages.embed_model`, en dat moet één vaste waarde zijn.
  */
 const beslecht = new WeakSet<object>();
+const beslechting = new WeakMap<object, Promise<Protocol>>();
 
 async function beslechten(
   endpoint: ChatEndpoint | EmbedEndpoint,
@@ -203,9 +206,13 @@ async function zorgVoorEndpoint(
   endpoint: ChatEndpoint | EmbedEndpoint,
   doel: 'chat' | 'embed',
 ): Promise<Protocol> {
-  return beslechten(endpoint, doel, (line) => {
+  const pending = beslechting.get(endpoint);
+  if (pending) return pending;
+  const work = beslechten(endpoint, doel, (line) => {
     if (!beslecht.has(endpoint)) console.warn(`  ℹ️  ${line}`);
-  });
+  }).finally(() => beslechting.delete(endpoint));
+  beslechting.set(endpoint, work);
+  return work;
 }
 
 /* ---------------- embeddings ---------------- */
@@ -223,7 +230,16 @@ export function embedModelName(cfg: AppConfig): string | null {
   return cfg.embed ? cfg.embed.model : null;
 }
 
-export async function embed(cfg: AppConfig, input: string[]): Promise<Float32Array[]> {
+export async function resolveEmbedModel(cfg: AppConfig): Promise<string> {
+  if (!cfg.embed) return '';
+  await zorgVoorEndpoint(cfg.embed, 'embed');
+  return cfg.embed.model;
+}
+
+const embedQueues = new WeakMap<AppConfig, WorkQueue>();
+
+export async function embed(cfg: AppConfig, input: string[], signal?: AbortSignal, priority = 0): Promise<Float32Array[]> {
+  signal?.throwIfAborted();
   if (!input.length) return [];
   const ep = cfg.embed;
   if (!ep) {
@@ -233,9 +249,14 @@ export async function embed(cfg: AppConfig, input: string[]): Promise<Float32Arr
     );
   }
   const protocol = await zorgVoorEndpoint(ep, 'embed');
-  return protocol === 'ollama'
-    ? ollama.embed(ep.host, ep.model, input, ep.keepAlive)
-    : openai.embed(ep.host, ep.model, input);
+  let queue = embedQueues.get(cfg);
+  if (!queue) {
+    queue = new WorkQueue(cfg.server.embedConcurrency, cfg.server.maxQueuedRequests);
+    embedQueues.set(cfg, queue);
+  }
+  return queue.run(() => protocol === 'ollama'
+    ? ollama.embed(ep.host, ep.model, input, ep.keepAlive, signal)
+    : openai.embed(ep.host, ep.model, input, signal), signal, priority);
 }
 
 /* ---------------- chatten ---------------- */
@@ -327,6 +348,7 @@ export async function* chatStream(
   } finally {
     waarschuwOverContext(slot, ep.numCtx);
   }
+  if (slot.reden !== 'stop') throw new IncompleteAnswerError(slot.reden ?? 'missing completion');
 }
 
 /* ---------------- opstarten ---------------- */

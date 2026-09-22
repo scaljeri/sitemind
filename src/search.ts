@@ -1,11 +1,20 @@
 import type { AppConfig } from './config.js';
-import { embed, embedModelName, hasEmbedProvider } from './provider.js';
+import { embed, resolveEmbedModel, hasEmbedProvider } from './provider.js';
 import type { Store, StoredChunk } from './store.js';
+import { QueryCache } from './query-cache.js';
+import type { SearchWorker } from './search-worker-client.js';
+
+const queryCache = new QueryCache<Float32Array>();
 
 export interface Hit extends StoredChunk {
   score: number;
   /** Waar de treffer vandaan komt — handig om retrieval te debuggen. */
   from: { keyword: number | null; vector: number | null };
+}
+
+/** Alleen identieke passages van dezelfde pagina én kop zijn redundant. */
+export function passageKey(hit: StoredChunk): string {
+  return JSON.stringify([hit.source, hit.pageId ?? hit.url, hit.heading, hit.text.trim()]);
 }
 
 /** Reciprocal Rank Fusion: rangnummers fuseren, niet scores op verschillende schalen. */
@@ -21,8 +30,9 @@ const RRF_K = 60;
  * datum draagt.
  *
  * Het is bewust een herweging van wat al gevonden is en geen derde
- * kandidatenlijst. Een gloednieuw maar irrelevant item kan de top-K daarmee
- * niet binnenkomen, alleen erbinnen stijgen.
+ * kandidatenlijst. De datum voegt geen kandidaat toe, maar verandert wel de
+ * volgorde vóór de top-K wordt gekozen. Relevantie hangt dus ook af van de
+ * kwaliteit van de oorspronkelijke trefwoord- en vectorkandidaten.
  */
 export function recencyFactor(
   sourceUpdated: number | null,
@@ -45,8 +55,9 @@ export function recencyFactor(
 export async function search(
   question: string,
   cfg: AppConfig,
-  store: Store,
+  store: Store | SearchWorker,
   sources: Set<string> | null = null,
+  signal?: AbortSignal,
 ): Promise<Hit[]> {
   const trimmed = question.trim();
   if (!trimmed) return [];
@@ -56,65 +67,90 @@ export async function search(
   // bij een kant-en-klare index is hier een embed-endpoint nodig. Ontbreekt het,
   // dan blijft alleen de trefwoordhelft over — dat werkt, maar het is niet meer
   // hetzelfde product, en `connect()` zegt dat bij het opstarten hardop.
-  const embedModel = embedModelName(cfg);
-  const [queryVec] = hasEmbedProvider(cfg) ? await embed(cfg, [trimmed]) : [];
-  // Alleen vectoren van hét model waarmee we nu embedden: anders worden na een
-  // halve modelwissel twee verschillende vectorruimtes met elkaar vergeleken.
-  const vectorHits =
-    queryVec && embedModel ? store.vectorSearch(queryVec, candidates, embedModel, sources) : [];
-  const keywordHits = store.keywordSearch(trimmed, candidates, sources);
+  signal?.throwIfAborted();
+  const embedModel = await resolveEmbedModel(cfg);
+  signal?.throwIfAborted();
+  const key = JSON.stringify([cfg.embed?.host, cfg.embed?.protocol, embedModel, trimmed]);
+  const queryVec = hasEmbedProvider(cfg) ? await queryCache.get(key, async (sharedSignal) => {
+    const [vec] = await embed(cfg, [trimmed], sharedSignal);
+    return vec!;
+  }, signal) : null;
+  signal?.throwIfAborted();
+  // Alleen bij te weinig unieke passages bijhalen, met een harde bovengrens.
+  // Vraagvector wordt één keer gemaakt; iedere ronde gebruikt één DB-snapshot.
+  const ceiling = Math.max(candidates, Math.min(4096, candidates * 8));
+  for (let limit = candidates; ; limit = Math.min(ceiling, limit * 2)) {
+    const result = await store.searchCandidates(trimmed, queryVec, limit, embedModel, sources,
+      signal);
+    signal?.throwIfAborted();
+    const vectorHits = result.vectorHits.filter((hit) => hit.score >= cfg.search.minVectorScore);
+    const keywordHits = result.keywordHits;
 
-  const fused = new Map<number, { score: number; keyword: number | null; vector: number | null }>();
-  const add = (
-    hits: { id: number; score: number }[],
-    field: 'keyword' | 'vector',
-    weight: number,
-  ) => {
-    hits.forEach((hit, rank) => {
-      const entry = fused.get(hit.id) ?? { score: 0, keyword: null, vector: null };
-      entry.score += weight / (RRF_K + rank + 1);
-      entry[field] = rank + 1;
-      fused.set(hit.id, entry);
-    });
-  };
-  // Beide op 1,0 — de standaardvorm van RRF. Met 0,7 voor trefwoorden kon een
-  // fragment dat alléén door BM25 gevonden werd de top-8 nooit halen: zijn
-  // maximum was 0,7/61 = 0,01148, terwijl een vectortreffer op plek 8 al
-  // 1/68 = 0,01471 scoort. Een exacte match op een foutcode of API-naam die de
-  // embedding niet herkent, was daarmee onzichtbaar — precies het geval waar
-  // de trefwoordhelft voor bestaat.
-  add(vectorHits, 'vector', 1.0);
-  add(keywordHits, 'keyword', 1.0);
+    const chunks = result.chunks;
+    const representatives = new Map<string, number>();
+    const fused = new Map<number, { score: number; keyword: number | null; vector: number | null }>();
+    const add = (
+      hits: { id: number; score: number }[],
+      field: 'keyword' | 'vector',
+      weight: number,
+    ) => {
+      const seen = new Set<string>();
+      let rank = 0;
+      for (const hit of hits) {
+        const chunk = chunks.get(hit.id);
+        if (!chunk) continue;
+        const key = passageKey(chunk);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const id = representatives.get(key) ?? hit.id;
+        representatives.set(key, id);
+        const entry = fused.get(id) ?? { score: 0, keyword: null, vector: null };
+        entry.score += weight / (RRF_K + ++rank);
+        entry[field] = rank;
+        fused.set(id, entry);
+      }
+    };
+    // Beide op 1,0 — de standaardvorm van RRF. Met 0,7 voor trefwoorden kon een
+    // fragment dat alléén door BM25 gevonden werd de top-8 nooit halen: zijn
+    // maximum was 0,7/61 = 0,01148, terwijl een vectortreffer op plek 8 al
+    // 1/68 = 0,01471 scoort. Een exacte match op een foutcode of API-naam die de
+    // embedding niet herkent, was daarmee onzichtbaar — precies het geval waar
+    // de trefwoordhelft voor bestaat.
+    add(vectorHits, 'vector', 1.0);
+    add(keywordHits, 'keyword', 1.0);
 
-  const ranked = [...fused.entries()];
+    const ranked = [...fused.entries()];
 
-  // Eerst ophalen, dán wegen, dán afkappen. Twee redenen om in deze volgorde te
-  // werken. Een id dat inmiddels weg is (een push tussendoor) zou anders een
-  // plek in de top-K bezetten en daarna verdwijnen, waardoor er minder
-  // resultaten overblijven dan er goede kandidaten waren. En de leeftijd zit in
-  // de fragmentrij, dus vóór `getChunks` valt er niets te wegen.
-  const chunks = store.getChunks(ranked.map(([id]) => id));
-  const { recencyBoost, recencyHalfLifeDays, minScore, topK } = cfg.search;
-  const nu = Date.now();
+    // Eerst ophalen, dán wegen, dán afkappen. Twee redenen om in deze volgorde te
+    // werken. Een id dat inmiddels weg is (een push tussendoor) zou anders een
+    // plek in de top-K bezetten en daarna verdwijnen, waardoor er minder
+    // resultaten overblijven dan er goede kandidaten waren. En de leeftijd zit in
+    // de fragmentrij, dus vóór `getChunks` valt er niets te wegen.
+    const { recencyBoost, recencyHalfLifeDays, minScore, topK } = cfg.search;
+    const nu = Date.now();
 
-  const gewogen: Hit[] = [];
-  for (const [id, meta] of ranked) {
-    const chunk = chunks.get(id);
-    if (!chunk) continue;
-    // De ondergrens geldt op de gefuseerde score, vóór de weging: anders
-    // verschuift hij mee met de leeftijd en betekent dezelfde `minScore` per
-    // fragment iets anders.
-    if (meta.score < minScore) continue;
-    const factor = recencyFactor(chunk.sourceUpdated, recencyBoost, recencyHalfLifeDays, nu);
-    gewogen.push({
-      ...chunk,
-      score: meta.score * factor,
-      from: { keyword: meta.keyword, vector: meta.vector },
-    });
+    const gewogen: Hit[] = [];
+    for (const [id, meta] of ranked) {
+      const chunk = chunks.get(id);
+      if (!chunk) continue;
+      // De ondergrens geldt op de gefuseerde score, vóór de weging: anders
+      // verschuift hij mee met de leeftijd en betekent dezelfde `minScore` per
+      // fragment iets anders.
+      if (meta.score < minScore) continue;
+      const factor = recencyFactor(chunk.sourceUpdated, recencyBoost, recencyHalfLifeDays, nu);
+      gewogen.push({
+        ...chunk,
+        score: meta.score * factor,
+        from: { keyword: meta.keyword, vector: meta.vector },
+      });
+    }
+
+    gewogen.sort((a, b) => b.score - a.score);
+    const hits = gewogen.slice(0, topK);
+    const exhausted = keywordHits.length < limit &&
+      (result.vectorHits.length < limit || vectorHits.length < result.vectorHits.length);
+    if (hits.length >= topK || exhausted || limit >= ceiling) return hits;
   }
-
-  gewogen.sort((a, b) => b.score - a.score);
-  return gewogen.slice(0, topK);
 }
 
 /**
@@ -125,6 +161,8 @@ export async function search(
  */
 export interface Citation {
   n: number;
+  pageId?: number;
+  sourceId?: string;
   /** Met `#kopje` erachter: springt naar de passage waar het fragment stond. */
   url: string;
   /**
@@ -148,6 +186,8 @@ export interface Citation {
 export function buildCitations(hits: Hit[]): Citation[] {
   return hits.map((hit, i) => ({
     n: i + 1,
+    pageId: hit.pageId,
+    sourceId: hit.source,
     url: hit.anchorUrl,
     pageUrl: hit.url,
     title: hit.pageTitle,

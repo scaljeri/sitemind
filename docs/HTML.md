@@ -49,6 +49,25 @@ that each know only the page title.
 `…/getting-started#installation` instead of to the top of the page. If your
 source already emits heading ids — Confluence does — keep them.
 
+## Links
+
+Absolute HTTP and HTTPS links in the content are preserved as
+`[link text](https://example.com/destination)`, so the model can include them in
+an answer. Convert relative URLs to absolute URLs in your download script,
+using the original page URL as the base, before uploading. For example,
+`href="/barfoo"` on `https://example.com/yolo` becomes
+`href="https://example.com/barfoo"`.
+
+Relative links are resolved against the item's `url` as a fallback, so the
+download script may either do that conversion up front or leave it to the app.
+Links with other schemes retain only their visible text.
+Links are not followed during indexing or answering; upload destination pages
+separately to make their contents searchable. Links inside code examples are
+left as code.
+
+Previously indexed items need to be uploaded again with `--force` to preserve
+their links, even if their HTML has not changed.
+
 ## Tables and lists
 
 Tables are converted to a markdown-like text form, so a row stays one line

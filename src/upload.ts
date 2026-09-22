@@ -16,7 +16,7 @@ import { renderMarkdown } from '../public/markdown.js';
 
 export interface UploadItem {
   /**
-   * Absoluut. Dit wordt `pages.url`: de identiteit waarop ontdubbeld wordt, de
+   * Absoluut. Dit wordt `pages.url`: metadata voor de
    * link in de verwijzingenlijst, en de basis voor het `#anchor`-deeplink. Een
    * relatief pad zou de lezer naar SiteMind zelf sturen in plaats van naar de
    * bron, en dat is aan de klik niet te zien.
@@ -194,8 +194,15 @@ export function itemAlsDocument(item: UploadItem): string {
  * Dit is de basis onder hervatten en vervangen. Een hash is een feit; het
  * `lastUpdated` van de bron is een bewering, en niet elke export werkt die bij.
  */
-export function itemHash(item: UploadItem): string {
-  return createHash('sha256').update(itemAlsDocument(item)).digest('hex');
+export function itemHash(item: UploadItem, document = itemAlsDocument(item)): string {
+  return createHash('sha256').update(document).digest('hex');
+}
+
+/** Versie 1 van de transportvingerafdruk; ook door het zelfstandige script berekend. */
+export function inputHash(item: UploadItem): string {
+  return createHash('sha256').update(JSON.stringify([
+    1, item.title ?? null, item.detectedFormat ? null : item.format, item.body,
+  ])).digest('hex');
 }
 
 /** Leest één item en geeft de reden terug als het niet deugt. */
@@ -248,7 +255,7 @@ function leesItem(waarde: unknown, index: number): UploadItem | UploadFout {
   if (typeof obj.body !== 'string') return fout('field "body" is missing', { id, url: obj.url });
   if (!obj.body.trim()) return fout('field "body" is empty', { id, url: obj.url });
 
-let format: UploadItem['format'];
+  let format: UploadItem['format'];
   let geraden = false;
   if (obj.format === undefined) {
     format = detecteerFormat(obj.body);
@@ -304,7 +311,7 @@ export function leesItems(body: unknown): { items: UploadItem[]; fouten: UploadF
   const ruw = Array.isArray(body) ? body : [body];
   const items: UploadItem[] = [];
   const fouten: UploadFout[] = [];
-  const gezien = new Map<string, number>();
+  const ids = new Map<string, number>();
 
   ruw.forEach((waarde, i) => {
     const uitkomst = leesItem(waarde, i);
@@ -312,20 +319,13 @@ export function leesItems(body: unknown): { items: UploadItem[]; fouten: UploadF
       fouten.push(uitkomst);
       return;
     }
-    // Twee items met dezelfde URL in één verzoek zouden elkaar overschrijven,
-    // en dan is het aantal opgeslagen pagina's lager dan het aantal items
-    // zonder dat iets dat meldt.
-    const eerder = gezien.get(uitkomst.url);
-    if (eerder !== undefined) {
-      fouten.push({
-        index: i,
-        id: uitkomst.id,
-        url: uitkomst.url,
-        reason: `duplicate url, already seen in item ${eerder} of this request`,
-      });
+    const dubbelId = ids.get(uitkomst.id);
+    if (dubbelId !== undefined) {
+      fouten.push({ index: i, id: uitkomst.id, url: uitkomst.url,
+        reason: `duplicate id, already seen in item ${dubbelId} of this request` });
       return;
     }
-    gezien.set(uitkomst.url, i);
+    ids.set(uitkomst.id, i);
     items.push(uitkomst);
   });
 

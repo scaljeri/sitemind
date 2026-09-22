@@ -1,7 +1,8 @@
 import type { AppConfig } from './config.js';
 import { extractPage } from './extract.js';
 import { chunkPage, embeddableText } from './chunk.js';
-import { embed, embedModelName, ModelError } from './provider.js';
+import { embedModelName, ModelError } from './provider.js';
+import { embedDocuments } from './embed-batcher.js';
 import type { Store } from './store.js';
 
 /**
@@ -15,10 +16,6 @@ import type { Store } from './store.js';
  * opslaan, en dat is precies wat elke bron gemeen heeft.
  */
 
-const EMBED_BATCH = 16;
-/** Pauzes tussen herkansingen van een embed-verzoek. */
-const EMBED_PAUZES = [1000, 3000];
-
 export interface IndexedPage {
   url: string;
   title: string;
@@ -27,6 +24,10 @@ export interface IndexedPage {
   ms: number;
   /** Daarvan besteed aan het embedden; meestal het leeuwendeel. */
   embedMs: number;
+  extractMs: number;
+  storeMs: number;
+  embeddedChunks: number;
+  reusedChunks: number;
 }
 
 /**
@@ -45,31 +46,6 @@ export function isEmpty(result: IndexResult): result is EmptyPage {
 }
 
 /**
- * Herkansen alleen bij een verbindingsfout of een 5xx. Een 4xx herhalen geeft
- * dezelfde 4xx — zie `ModelError.status`.
- */
-async function embedMetHerkansing(
-  cfg: AppConfig,
-  texts: string[],
-  onStatus?: (bericht: string) => void,
-): Promise<Float32Array[]> {
-  for (let poging = 0; ; poging++) {
-    try {
-      return await embed(cfg, texts);
-    } catch (err) {
-      const herkansbaar = err instanceof ModelError && (err.status === null || err.status >= 500);
-      if (!herkansbaar || poging >= EMBED_PAUZES.length) throw err;
-      onStatus?.(
-        `Embedden mislukte (${(err as Error).message}); nieuwe poging over ${
-          EMBED_PAUZES[poging]! / 1000
-        }s.`,
-      );
-      await new Promise((r) => setTimeout(r, EMBED_PAUZES[poging]!));
-    }
-  }
-}
-
-/**
  * Extractie → chunking → embedden → opslaan, voor één pagina.
  *
  * `sourceUpdated` is wat de bron zelf zegt over de laatste wijziging, of `null`
@@ -83,6 +59,8 @@ export async function indexPage(
     sourceUpdated?: number | null;
     /** Vingerafdruk van de inhoud; hierop wordt een volgende upload overgeslagen. */
     contentHash?: string | null;
+    inputHash?: string | null;
+    force?: boolean;
     /** De id die de bron aan dit item geeft; de identiteit binnen die bron. */
     externalId?: string | null;
   },
@@ -90,28 +68,53 @@ export async function indexPage(
   cfg: AppConfig,
   store: Store,
   onStatus?: (bericht: string) => void,
+  signal?: AbortSignal,
 ): Promise<IndexResult> {
+  signal?.throwIfAborted();
   const start = Date.now();
   const extracted = extractPage(page.url, page.html);
   const chunks = chunkPage(extracted, cfg);
 
   if (!chunks.length) {
-    // Stond er nog een oude versie in de index, dan moet die weg: hij wordt niet
-    // ge-upsert (geen fragmenten), en zonder deze regel bleef hij eeuwig staan.
-    // Het model citeerde dan tekst die niet meer op de bron staat, mét een
-    // bronlink die hem niet bevat.
-    store.removePage(page.url);
+    // Een mislukte extractie is geen verwijderopdracht. Behoud de bestaande
+    // versie; alleen een geslaagde indexering of expliciete DELETE vervangt die.
     return { empty: true, url: page.url };
   }
 
+  const extractMs = Date.now() - start;
   const embedStart = Date.now();
+  const model = embedModelName(cfg) ?? '';
+  const reusable = cfg.embed && !page.force
+    ? store.reusableEmbeddings({ source, externalId: page.externalId, url: page.url }, model)
+    : new Map<string, Float32Array>();
   const vectors: Float32Array[] = [];
-  for (let i = 0; i < chunks.length; i += EMBED_BATCH) {
-    const batch = chunks.slice(i, i + EMBED_BATCH);
-    vectors.push(...(await embedMetHerkansing(cfg, batch.map(embeddableText), onStatus)));
+  const missing: { index: number; text: string }[] = [];
+  if (cfg.embed) chunks.forEach((chunk, index) => {
+    const text = embeddableText(chunk);
+    const existing = reusable.get(text);
+    if (existing) vectors[index] = existing;
+    else missing.push({ index, text });
+  });
+  for (let i = 0; i < missing.length; i += cfg.server.embedBatchSize) {
+    const batch = missing.slice(i, i + cfg.server.embedBatchSize);
+    onStatus?.(`Fragmenten embedden (${Math.min(i + batch.length, missing.length)}/${missing.length})`);
+    const generated = await embedDocuments(cfg, batch.map((c) => c.text), signal);
+    batch.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
   }
+  // Bij een modelwijziging onder dezelfde naam kunnen dimensies veranderen.
+  // Meng dan nooit hergebruikte oude vectoren met nieuwe.
+  if (missing.length && vectors.some((v) => v.length !== vectors[missing[0]!.index]!.length)) {
+    for (let i = 0; i < chunks.length; i += cfg.server.embedBatchSize) {
+      const generated = await embedDocuments(cfg, chunks.slice(i, i + cfg.server.embedBatchSize).map(embeddableText), signal);
+      generated.forEach((v, j) => { vectors[i + j] = v; });
+    }
+    reusable.clear();
+  }
+  if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelError('Embedding dimensions differ within one document.');
   const embedMs = Date.now() - embedStart;
+  const storeStart = Date.now();
 
+  signal?.throwIfAborted();
   store.upsertPage(
     {
       url: extracted.url,
@@ -124,6 +127,7 @@ export async function indexPage(
       embedModel: embedModelName(cfg) ?? '',
       sourceUpdated: page.sourceUpdated ?? null,
       contentHash: page.contentHash ?? null,
+      inputHash: page.inputHash ?? null,
       externalId: page.externalId ?? null,
     },
     chunks,
@@ -136,5 +140,9 @@ export async function indexPage(
     chunks: chunks.length,
     ms: Date.now() - start,
     embedMs,
+    extractMs,
+    storeMs: Date.now() - storeStart,
+    embeddedChunks: cfg.embed ? (reusable.size ? missing.length : chunks.length) : 0,
+    reusedChunks: cfg.embed && reusable.size ? chunks.length - missing.length : 0,
   };
 }

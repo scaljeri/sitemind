@@ -20,7 +20,9 @@ export function groupByPage(citations) {
     // `pageUrl` ontbreekt bij een antwoord van vóór deze wijziging; dan is de
     // ankerurl het beste dat er is.
     const url = citation.pageUrl || citation.url;
-    const found = pages.get(url);
+    const key = citation.pageId !== undefined ? `id:${citation.pageId}`
+      : JSON.stringify([citation.sourceId ?? citation.source ?? '', url]);
+    const found = pages.get(key);
     if (found) {
       found.numbers.push(citation.n);
       // Eén fragment zonder paginatitel mag de titel niet wegnemen die een
@@ -28,7 +30,7 @@ export function groupByPage(citations) {
       if (!found.title && citation.title) found.title = citation.title;
       if (!found.source && citation.source) found.source = citation.source;
     } else {
-      pages.set(url, {
+      pages.set(key, {
         url,
         title: citation.title ?? '',
         // Alle fragmenten van één pagina komen per definitie uit dezelfde bron.

@@ -111,8 +111,12 @@ export interface AppConfig {
   chunk: { targetChars: number; overlapChars: number; minChars: number };
   search: {
     candidates: number;
+    /** Bovengrens voor gecachete vectormatrices; 0 schakelt caching uit. */
+    vectorCacheMiB: number;
     topK: number;
     minScore: number;
+    /** Ondergrens voor cosine, vóór RRF. Stem af met eigen evaluatievragen. */
+    minVectorScore: number;
     /**
      * Hoe zwaar de leeftijd van een pagina meeweegt, als factor op de
      * RRF-score: `1 + boost` voor iets van nu, `1` op de halfwaardetijd,
@@ -136,15 +140,21 @@ export interface AppConfig {
     port: number;
     host: string;
     /**
-     * Hoe groot één upload-item mag zijn, in bytes.
+     * Hoe groot het hele uploadverzoek mag zijn, in bytes.
      *
      * Fastify staat standaard 1 MB toe, en dat is voor een lange
      * Confluence-pagina te weinig — die kreeg dan een kale `Payload Too Large`
      * terug. Instelbaar omdat de grens van je inhoud afhangt en niet van de
-     * app: de aanbieder stuurt één item per verzoek, dus dit is tevens het
-     * geheugen dat één verzoek maximaal kost.
+     * app. Ook bij een array geldt deze grens voor het hele verzoek.
      */
     maxUploadBytes: number;
+    questionConcurrency: number;
+    uploadConcurrency: number;
+    uploadItemConcurrency: number;
+    embedConcurrency: number;
+    embedBatchSize: number;
+    embedBatchBytes: number;
+    maxQueuedRequests: number;
   };
   answerLanguage: string;
   dbPath: string;
@@ -193,8 +203,10 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
   // De twee recency-waarden zijn beredeneerd, niet gemeten: er was nog geen
   // gedateerde inhoud om ze op te toetsen. Zet `recencyBoost` op 0 om de
   // weging uit te zetten en exact de oude volgorde terug te krijgen.
-  search: { candidates: 60, topK: 8, minScore: 0, recencyBoost: 0.15, recencyHalfLifeDays: 180 },
-  server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024 },
+  search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.15, recencyHalfLifeDays: 180 },
+  server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024,
+    questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 8,
+    embedConcurrency: 2, embedBatchSize: 32, embedBatchBytes: 131072, maxQueuedRequests: 16 },
   answerLanguage: 'auto',
   dbPath: 'data/index.db',
 };
@@ -265,6 +277,12 @@ const MINSTENS_EEN = new Set([
   'chat.maxTokens',
   'server.port',
   'server.maxUploadBytes',
+  'server.questionConcurrency',
+  'server.uploadConcurrency',
+  'server.uploadItemConcurrency',
+  'server.embedConcurrency',
+  'server.embedBatchSize',
+  'server.embedBatchBytes',
 ]);
 
 function controleerTypen<T extends object>(base: T, merged: T, waar: string, bron: string): void {
@@ -287,6 +305,12 @@ function controleerTypen<T extends object>(base: T, merged: T, waar: string, bro
           `${pad} in ${bron} moet minstens 1 zijn (kreeg: ${JSON.stringify(waarde)}); ` +
             'met 0 doet de app niets en meldt dat niet.',
         );
+      }
+      if ((pad.startsWith('server.') || ['chat.numCtx', 'chat.maxTokens', 'search.topK', 'search.candidates'].includes(pad)) && !Number.isInteger(waarde)) {
+        throw new Error(`${pad} moet een geheel getal zijn.`);
+      }
+      if (['search.minVectorScore', 'search.recencyBoost'].includes(pad) && waarde > 1) {
+        throw new Error(`${pad} moet tussen 0 en 1 liggen.`);
       }
     }
     // Strings met een vrije vorm (host, userAgent, keepAlive) worden elders

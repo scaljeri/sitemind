@@ -4,7 +4,7 @@
  * daarvoor wordt aangesproken, beslist `provider.ts`.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, get, leesRegels, normalize, post } from './model.js';
+import { ModelError, IncompleteAnswerError, get, leesRegels, normalize, post, readJson } from './model.js';
 
 export interface OllamaModel {
   name: string;
@@ -22,7 +22,7 @@ export interface OllamaModel {
  * onbekend", en daarna een 404 op een model dat er wél was.
  */
 export async function version(host: string): Promise<string> {
-  const data = (await (await get(host, '/api/version', 'ollama')).json()) as { version?: unknown };
+  const data = (await readJson(await get(host, '/api/version', 'ollama'))) as { version?: unknown };
   if (typeof data.version !== 'string' || !data.version.trim()) {
     throw new ModelError(
       `${host}/api/version antwoordde zonder versienummer; dit is geen Ollama.`,
@@ -39,7 +39,7 @@ export async function version(host: string): Promise<string> {
  * tekens redenering, 0 tekens `content`, eerste token na 92 seconden.
  */
 export async function listModels(host: string): Promise<OllamaModel[]> {
-  const data = (await (await get(host, '/api/tags', 'ollama')).json()) as {
+  const data = (await readJson(await get(host, '/api/tags', 'ollama'))) as {
     models?: { name?: string; capabilities?: string[] }[];
   };
   return (data.models ?? [])
@@ -52,12 +52,16 @@ export async function embed(
   model: string,
   input: string[],
   keepAlive: string | number,
+  signal?: AbortSignal,
 ): Promise<Float32Array[]> {
-  const res = await post(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama');
-  const data = (await res.json()) as { embeddings?: number[][] };
+  const res = await post(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama', signal);
+  const data = (await readJson(res, signal)) as { embeddings?: number[][] };
   const vectors = data.embeddings ?? [];
   if (vectors.length !== input.length) {
     throw new ModelError(`Ollama gaf ${vectors.length} embeddings voor ${input.length} teksten.`);
+  }
+  if (vectors.some((v) => !v.length || !v.every(Number.isFinite) || v.length !== vectors[0]!.length)) {
+    throw new ModelError('Ollama gaf ongeldige embedding-vectoren.');
   }
   return vectors.map((v) => normalize(Float32Array.from(v)));
 }
@@ -147,8 +151,9 @@ export async function* chatStream(
     if (parsed.message?.content) yield parsed.message.content;
     if (parsed.done) {
       slot.promptTokens = parsed.prompt_eval_count ?? null;
-      slot.reden = parsed.done_reason ?? null;
+      slot.reden = parsed.done_reason ?? 'stop';
       return;
     }
   }
+  throw new IncompleteAnswerError('stream ended before done');
 }

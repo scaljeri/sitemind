@@ -26,8 +26,7 @@ Zie `README.md` voor de configuratie en `OLLAMA.md` voor de modellen.
 
 ```bash
 npm start          # alleen de server; er wordt niets geïndexeerd bij het opstarten
-npm test           # 192 regressietests; enkele vereisen Ollama of openssl
-                   # (die slaan zichzelf over)
+npm test           # regressie- en HTTP-integratietests met lokale modelstubs
 npm run typecheck
 
 node scripts/upload.js --source jira ./export   # uploadt klaargezette items
@@ -108,16 +107,13 @@ vóór deze omzetting draagt nog een kolom `site` met zo'n afgeleide sleutel; de
 store weigert die te openen met een fout die zegt wat je moet doen, want raden
 zou inhoud onder de verkeerde bron laten landen.
 
-**Een bron uit `sources[]` halen is het énige verwijdermechanisme.** Er is geen
-`DELETE` per item: de aanbieder stuurt losse items en kan dus niet zeggen "en de
-rest bestaat niet meer". `pruneSourcesExcept` draait bij het opstarten en meldt
-wát het weghaalt — dit is de enige plek die een hele bron wist, en een aantal
-alleen is niet te onderscheiden van een bron die je zelf net hebt weggehaald.
-Gevolg dat je moet accepteren: een issue dat in Jira verdwijnt blijft staan en
-kan geciteerd worden met een bronlink die 404 geeft. De leeftijdsweging
-degradeert het, maar verwijdert het nooit.
+**Verwijderen is expliciet.** Een bron uit `sources[]` halen ruimt die bron
+bij de volgende start op. `DELETE /api/upload/:source/:id` verwijdert één item,
+met hetzelfde Bearer-token als uploaden. Een ontbrekend item in een upload is
+nooit bewijs dat het uit de bron verdwenen is. Verwijderen en uploaden delen een
+lock op `(source, id)` zodat gelijktijdige wijzigingen niet door elkaar lopen.
 
-**Het itemformaat leeft in `src/push.ts`, en dat bestand kent geen enkel
+**Het itemformaat leeft in `src/upload.ts`, en dat bestand kent geen enkel
 product.** `{ url, body, format?, title?, lastUpdated?, id? }`. Vier dingen die
 je niet mag laten glippen:
 
@@ -194,19 +190,19 @@ met dezelfde inhoud terwijl de oude bleef staan, allebei citeerbaar, en aan het
 antwoord niet te zien welke de echte was. Gemeten: dezelfde id met een nieuwe
 URL geeft nu één rij, met de nieuwe URL, en de oude bestaat niet meer.
 
-Twee dingen die daaraan vastzitten. `upsertPage` verhuist de rij bij een
-hernoeming (`UPDATE pages SET url`) in plaats van er een nieuwe te maken, en
-ruimt een ándere rij op die die nieuwe URL al bezet — anders botst hij op de
-UNIQUE-index en werkt de upsert stilzwijgend de verkeerde rij bij. En dezelfde
-id in twee bronnen zijn twee dingen: "PROJ-123" in Jira en in een wiki hebben
-niets met elkaar te maken.
+De URL is niet uniek: verschillende sources of item-ID's mogen hetzelfde
+adres dragen. URL-terugval is alleen toegestaan naar een legacy-rij zonder ID
+binnen dezelfde source. De migratie van `UNIQUE(url)` bewaart de primaire
+pagina-ID, fragmenten, vectoren en metadata. Een URL-conflict mag nooit een
+ander item verwijderen. Bronverwijzingen groeperen daarom op pagina-ID.
 
 **Hervatten en vervangen zijn hetzelfde mechanisme, en dat is een hash.**
 `pages.content_hash` is SHA-256 over `itemAlsDocument(item)` — dus over de
 inhoud, de `format` én de `title`, want alle drie bepalen de fragmenten.
-`overslagReden()` in `server.ts` beslist ermee:
+`ingestItem()` in `src/ingest.ts` beslist ermee:
 
-- Zelfde hash → overslaan. Dít is hervatten: een afgebroken upload opnieuw
+- Zelfde hash → URL en datum bijwerken zonder opnieuw embedden; alleen als
+  ook de metadata gelijk is, overslaan. Dít is hervatten: een afgebroken upload opnieuw
   draaien slaat over wat al binnen is. Geen `--resume`-vlag, geen staat in een
   bestand naast het script — die zou uit de pas lopen met de database zodra je
   `data/` herbouwt.
@@ -218,10 +214,10 @@ inhoud, de `format` én de `title`, want alle drie bepalen de fragmenten.
 - `?force=1` negeert alles.
 
 **Waarom de hash vóór `lastUpdated` gaat:** een hash is een feit, `lastUpdated`
-is een bewering van de bron. De datum blijft wél als terugval bestaan, maar
-alléén voor een pagina die nog géén hash heeft (van vóór deze kolom). Zou hij
-ook daarna gelden, dan bleef een gewijzigde tekst met een niet-bijgewerkte datum
-eeuwig staan.
+is een bewering van de bron. Zonder inhoudshash wordt een item eenmalig opnieuw
+verwerkt; ook de fingerprintcheck moet zo'n record opnieuw opvragen. Een gelijke
+datum bewijst geen gelijke inhoud. Sla nooit een nieuwe transportfingerprint op
+bij oude inhoud die nog niet met de upload vergeleken is.
 
 Zonder dit alles kost een nachtelijke run 4000 keer embedden voor twintig
 wijzigingen.
@@ -265,8 +261,8 @@ er geen typecheck op zit; klein houden is de enige rem.
 
 **`server.maxUploadBytes` staat in de config, niet in de code.** Fastify staat
 standaard 1 MB toe en dat is te weinig voor een lange Confluence-pagina; de
-juiste grens hangt van je inhoud af en niet van de app. Eén item per verzoek,
-dus dit is tevens het geheugen dat één verzoek maximaal kost.
+juiste grens hangt van je inhoud af en niet van de app. De grens geldt voor
+het hele verzoek, ook als dat een array met items bevat.
 
 **De uploader ontdubbelt op `id` én op `url`, en op allebei is het nodig.**
 Hij deed het alleen op `url`, en sinds `id` de identiteit is was dat de
@@ -279,8 +275,8 @@ instelbaar met `--timeout` of `SITEMIND_TIMEOUT_MS`. Zonder deadline bleef de
 uploader tegen een app waarvan het modelendpoint hangt oneindig staan — gemeten:
 na 20 seconden nog steeds bezig. Een timeout wordt **niet** herkanst: drie
 pogingen van twee minuten is zes minuten op één item dat waarschijnlijk niet
-terugkomt, en dat hoeft ook niet — een mislukt item is nooit opgeslagen, dus de
-volgende run pakt hem gratis op terwijl alles eromheen wordt overgeslagen.
+terugkomt, en dat hoeft ook niet: de volgende run vergelijkt opnieuw wat er staat. Een
+timeout van een batch kan betekenen dat sommige items al zijn opgeslagen.
 
 **`bodyLimit` staat op 8 MB en dat is een keuze, geen erfenis.** Fastify staat
 standaard 1 MB toe; een lange Confluence-pagina haalt dat en kreeg dan een kale
@@ -508,8 +504,7 @@ staat, mét een bronlink die hem niet bevat.
 
 De oude beveiliging "opruimen mag alleen na een gezonde crawl" is met de crawl
 mee verdwenen: de app kent geen run meer met een begin en een eind, dus er is
-ook geen oogst om mee te vergelijken. Wat ervoor in de plaats komt is dat er
-niets per item wordt verwijderd — zie de bronnen-sectie hierboven.
+ook geen oogst om mee te vergelijken. Losse verwijderingen lopen via het expliciete DELETE-endpoint — zie de bronnen-sectie hierboven.
 
 **Vectoren dragen hun herkomst.** `pages.embed_model` zegt met welk model ze
 gemaakt zijn, en `loadVectors(model)` filtert daarop. De oude
@@ -554,8 +549,8 @@ kan worden, want die moet in dezelfde vectorruimte belanden als de fragmenten.
 Een kant-en-klare index haalt het embed-model dus wel uit het *indexeer*pad,
 maar niet uit het *vraag*pad. `"embed": null` is daarom een echte keuze en geen
 optimalisatie: het schakelt vectorzoeken volledig uit en laat alleen FTS5 over.
-De indexer weigert dan te draaien, `needsRefresh` geeft `false`, en zowel de
-terminal als de UI zegt het. Valt FTS5 óók weg, dan is er niets meer om mee te
+De indexer schrijft dan pagina’s en FTS-fragmenten zonder embeddings, en zowel
+de terminal als de UI zegt dat alleen op trefwoorden wordt gezocht. Valt FTS5 óók weg, dan is er niets meer om mee te
 zoeken en waarschuwt de server apart — elk van de twee alleen is te overleven,
 samen is het een dood product.
 
@@ -565,7 +560,7 @@ en vouwt daarna de systeemtekst in de eerste user-beurt (`vouwSysteemIn`). Die
 retry is veilig omdat de 400 vóór het eerste token valt; verplaats hem niet naar
 een plek waar er al gestreamd kan zijn.
 
-**Wat er op 800.000 fragmenten gebeurt, en waarom.** Gemeten op een synthetische
+**Historische meting vóór de zoekworker.** Gemeten op een synthetische
 index van 800.000 fragmenten (ruwweg 200.000 Confluence-pagina's), 1024
 dimensies, 3,7 GB database. Drie dingen bleken duur, en alle drie om een reden
 die op kleine schaal onzichtbaar is:
@@ -583,8 +578,10 @@ die op kleine schaal onzichtbaar is:
   seconden door elke open tab opgevraagd: **110 ms → 25 ms**.
 
 De koude vectorzoekopdracht ging van 24427 ms naar 4459 ms, maar dat is een
-bijvangst van minder allocatie — **het echte probleem daar is niet opgelost**.
-Zie hieronder.
+bijvangst van minder allocatie. Sinds de review van 2026-09-10 draait retrieval
+in een worker en worden vectormatrices per pagina bijgewerkt. De koude eerste
+zoekactie blijft lineair, maar één upload veroorzaakt geen volledige herbouw
+meer. `npm run benchmark` meet deze paden op tijdelijke data.
 
 ## Valkuilen die tijd hebben gekost
 
@@ -691,31 +688,24 @@ Zie hieronder.
     geen run meer met een begin en een eind, dus er is geen voortgang om te
     tonen. Wat een terminal nu te zien krijgt, zijn de regels van
     `scripts/upload.js`.
-- **De teller in `upload.js` kent zijn noemer vóór het eerste verzoek, en die
-  noemer telt bestanden.** `collectFiles` doet alleen `readdir` — geen bestand
-  gaat open — en daarna leest, valideert en verstuurt `main()` één bestand per
-  keer. Zet er nooit een geschatte noemer neer die onderweg verspringt; het
-  aantal items is precies zo'n noemer, want dat weet je pas als je alles gelezen
-  hebt.
+- **De gebruiker wil een exact itemtotaal en een vaste voortgangsbalk.**
+  Daarom telt `countItems()` reguliere JSON-bestanden vooraf, inclusief arrays,
+  met maximaal vier gelijktijdige reads. Alleen aantallen blijven bewaard;
+  daarna leest de uploadpipeline bestanden opnieuw in zijn begrensde buffers.
+  Deze expliciete wens vervangt de eerdere afspraak om alleen bestanden te
+  tellen en vóór de eerste upload geen inhoud te lezen. Geen stille telfase:
+  de terminal toont eerst `Counting items...` met de bestandsvoortgang.
 
-  Het lás eerst wél alles vooruit, en dat is teruggedraaid. Gemeten op een map
-  met 200.000 bestanden van 3 kB (stubserver, dus de tijd is puur het script):
-  het eerste verzoek ging weg na **11533 ms → 289 ms**, en de piek-RSS zakte van
-  **1508 MB naar 878 MB** — bij 50.000 bestanden 2766 ms → 146 ms en 934 MB →
-  357 MB. Wie een map opgeeft wil geen minuten stilte zien.
+  De uploadbalk telt afgeronde items, inclusief fouten, en toont percentage en
+  `(processed out of total)`. Daaronder staan de vier statustellers, vast
+  uitgelijnd. Losse itemregels alleen met `--verbose`; foutdetails blijven in
+  het eindresultaat staan. Omgeleide output gebruikt geen cursorcodes.
 
-  De prijs is echt en is bewust betaald: een typefout in item 3000 valt nu bij
-  item 3000 op, met 2999 items al verstuurd. Daarvoor is `--dry-run` — die leest
-  en valideert álles en stuurt niets, dus de controle vooraf is één vlag. Hij
-  staat ook zo in `USAGE`.
-
-  Twee dingen die per bestand níét mogen worden: `seenId` en `seenUrl` (in
-  `newSeen()`). De twee helften van een dubbele id zitten meestal in twee
-  verschillende bestanden; per bestand ontdubbelen vindt ze dus niet. Ze houden
-  alleen sleutels vast, nooit een body. De streamtest gebruikt een **FIFO** als
-  laatste bestand: `readFile` blijft daarop staan tot iemand erin schrijft, dus
-  als er dán al een item verstuurd is, wordt er niet vooruitgelezen. Zonder
-  `mkfifo` slaat die test zichzelf over.
+  FIFO's en andere streams worden niet vooraf geopend: die zouden de telfase
+  blokkeren of inhoud consumeren. Hun totaal is onbekend totdat ze gelezen
+  zijn. De bestaande FIFO-test moet blijven slagen. De ID-controle blijft over
+  de hele import bestaan, nooit per bestand; verschillende ID's mogen dezelfde
+  URL dragen, ook binnen één batch.
 - **`tests/` viel buiten de typecheck.** `tsconfig.json` had alleen `src` in
   `include`, dus een testfixture die niet meer bij zijn type paste (een veld
   erbij in een gedeeld type) bleef stil kapot: `undefined` waar een getal hoorde.
@@ -758,3 +748,81 @@ plekken die hetzelfde beweren lopen uiteen.
 - **Pagina-modus met een reasoning-model** (bv. `gpt-oss:20b`): onbekend of de
   pagina lang leeg blijft tijdens het redeneren, en of harmony-markeringen in
   `message.content` lekken. `chatStream` leest alleen `message.content`.
+
+
+## Review van 2026-09-10
+
+- `src/app.ts` bouwt een testbare Fastify-app; `src/server.ts` doet processtart.
+- `tests/review.mts` controleert HTTP-upload, metadata-hergebruik, scoped DELETE,
+  migratie, bronselectie en onvolledige streams. Testdata staat uitsluitend in tmp.
+- `maxTokens` telt volledig mee in het contextbudget; een te klein venster wordt
+  geweigerd. De byte-gebaseerde tokenschatting blijft modelafhankelijk.
+- Een stream zonder afsluitbericht of met `finish_reason: length` is onvolledig,
+  geen succesvolle generatie en geen globale modelstoring.
+- Vraag-embeddings delen een begrensde cache. Annulering stopt gedeeld werk pas
+  als de laatste afnemer weg is. Wachtrijen begrenzen gelijktijdigheid en geven
+  vragen voorrang op wachtende documentembeddings.
+- `minVectorScore` filtert cosine vóór RRF; de standaard 0.35 is een startwaarde,
+  geen universele calibratie. Gebruik `npm run evaluate` met eigen verwachtingen.
+
+
+## Bulk-upload van 2026-09-11
+
+- Het standalone script bundelt standaard 50 items, 1 MiB JSON, vier verzoeken
+  tegelijk. Vier actieve batches plus één buffer; nooit alle inhoud vasthouden.
+  Een timer verstuurt ook een gedeeltelijke batch terwijl het volgende bestand
+  traag is. De bestaande FIFO-test moet dus blijven slagen.
+- Het hele API-verzoek is beperkt tot `maxUploadBytes` en 1000 items. De API
+  verwerkt maximaal `uploadItemConcurrency` items per actief verzoek; dezelfde
+  `(source,id)` deelt nog steeds een lock met DELETE. Resultaten op ID koppelen,
+  want afrondvolgorde is door parallel werk niet de invoervolgorde.
+- `src/embed-batcher.ts` bundelt teksten over itemgrenzen, maximaal 32 teksten en
+  128 KiB. Eén geannuleerde afnemer stopt geen gedeeld werk voor andere items.
+  Eén 400/413/422-input wordt via gesplitste batches geïsoleerd.
+- `input_hash` is een aparte, geversioneerde transportvingerafdruk, naast de
+  bestaande inhoudshash. Alleen de server berekent de opgeslagen hash uit een
+  echte upload. Checks zijn read-only en vergelijken ook URL, datum en model.
+  Dit behoudt het zelfstandige script zonder een Markdown-renderer te kopiëren.
+- Ongewijzigde chunks mogen vectoren hergebruiken binnen hetzelfde item/model,
+  met titel en kopcontext als onderdeel van de sleutel. Force omzeilt dit.
+- `npm run benchmark:upload -- 200` meet de echte script/API/SQLite-pipeline
+  met een modelstub en tijdelijke data. Geen uitspraak over echte GPU-snelheid.
+
+## Antwoordcontext van 2026-09-14
+
+- Beide modi krijgen herkomst en `sourceUpdated` in elke passage. Nooit de
+  uploaddatum als wijzigingsdatum presenteren; ontbrekend blijft onbekend.
+- Recency blijft een herweging van retrievalkandidaten. Modelinstructies
+  onderscheiden relevantie, inhoudelijke scope, ingangsdatum en bewerkingsdatum;
+  bij onduidelijke conflicten beide kanten citeren, niet stil mengen.
+- Alleen identieke tekst binnen dezelfde pagina en sectie wordt ontdubbeld,
+  vóór top-K én bij contextselectie. Interne witruimte behouden (code/tabellen).
+- Dezelfde passageformatter wordt gebruikt voor prompt en budgetberekening.
+  Bronlabels, datums, JSON-escaping en berichtteksten tellen allemaal mee.
+- De gebruiker wil een menselijke toon via algemene contextinstructies,
+  geen vastgelegde titels of voorbeelden gekoppeld aan een specifiek onderwerp.
+  Het model kiest zelf natuurlijke formuleringen bij de vraag en inhoud.
+  De opening maakt het onderwerp duidelijk; de tekst blijft gericht en
+  zakelijk, zonder minimumwoordenaantal.
+  `tests/context.mts` toetst input en selectie; stijl en
+  inhoud van echte modelantwoorden vragen daarnaast een eigen evaluatie.
+
+## Contentgetrouwheid
+
+- `pre` gaat nooit door `squash`: inspringing en significante spaties zijn inhoud.
+  Codefragmenten krijgen afzonderlijke fences; samen bevatten ze exact dezelfde
+  code, zonder overlap of trimming. Test dit tot in de opgeslagen chunks.
+- Tabellen houden een begrensd raster bij voor rowspan én colspan. Rowspan=0
+  eindigt bij de rijgroep; gekopieerde celtekst telt mee voor de uitvoerlimiet.
+
+- Retrieval fuseert rangnummers van unieke passages. Bij te weinig unieke
+  treffers verdubbelt het kandidaatbudget tot maximaal acht keer de startwaarde
+  (plafond 4096, of de expliciet hogere startwaarde). Dit blijft een begrensde
+  aanvulling, geen volledige scan op wijzigingsdatum.
+
+- `scripts/upload.js` streamt beide leespassen, ook binnen één JSON-array. Het
+  exacte totaal blijft behouden. Houd JSON-framing (strings/escapes/nesting) en
+  JSON-validatie gescheiden; de tweede gebeurt per item met JSON.parse. Respecteer
+  backpressure en sluit streams bij fouten of vroeg stoppen. Reguliere bestanden
+  met syntaxfouten worden tijdens de telfase volledig afgekeurd; FIFO's nooit
+  vooraf openen. Een afzonderlijk item heeft een limiet van 64 MiB invoer.

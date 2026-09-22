@@ -42,14 +42,20 @@ own.
   directly after the sentence, where the number is the excerpt number. Every
   section should carry at least one.
 - Write in the same language as the question.
-- Be concise. A good page is 200–450 words. Depth beats length.
+- Be concise and businesslike, with a natural, approachable tone. Use the length
+  the answer needs, usually no more than 450 words; a short answer is fine.
+  Keep the body focused on useful information; do not add generic advice merely
+  to fill out a page.
 
 ## Composition
 
 Structure follows meaning; do not use every component just because it exists.
 
 1. `eyebrow` — two or three words naming the topic area.
-2. `h1 class="title"` — a real title, not a restatement of the question.
+2. `h1 class="title"` — a short, natural title that grows out of the question
+   and content. Use your own wording rather than a stock formula; the title
+   need not repeat the search terms. Let the eyebrow and opening paragraph
+   make the subject and practical answer clear.
 3. `p class="lede"` — the answer in one or two sentences. A reader who stops
    here should already have what they came for.
 4. Then the body: sections, and a component only where it genuinely fits —

@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { inputHash, leesItems } from '../src/upload.js';
+import { embedDocuments } from '../src/embed-batcher.js';
+
+const child = promisify(execFile);
+const script = new URL('../scripts/upload.js', import.meta.url).pathname;
+const listen = async (server: http.Server) => {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+};
+const close = async (server: http.Server) => {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+};
+const rawVector = (text: string) => [1 + [...text].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 29, 1, 2, 3];
+
+export async function testUploadPerformance(check: (name: string, ok: boolean, detail?: string) => void) {
+  console.log('\nBulk-upload van script tot opslag');
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-bulk-'));
+  const run = async (name: string, fn: () => Promise<void>) => {
+    try { await fn(); check(name, true); }
+    catch (err) { check(name, false, (err as Error).stack); }
+  };
+  const invoke = (base: string, path: string, args: string[] = []) => child(process.execPath,
+    [script, '--source', 'a', path, '--url', base, '--token', 'test', '--yes', '--quiet', ...args], { timeout: 20000 });
+  let embedCalls: string[][] = [];
+  let slow = false;
+  let onStart: (() => void) | null = null;
+  let cancelled = 0;
+  const model = http.createServer(async (req, res) => {
+    let raw = ''; for await (const c of req) raw += c;
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'embed' }] }));
+    if (req.url !== '/v1/embeddings') { res.statusCode = 404; return res.end('{}'); }
+    const input: string[] = JSON.parse(raw).input;
+    embedCalls.push(input);
+    if (input.some((s) => s.includes('POISON'))) { res.statusCode = 400; return res.end('{"error":{"message":"Invalid input"}}'); }
+    if (slow) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        res.once('close', () => { clearTimeout(timer); if (!res.writableFinished) cancelled++; resolve(); });
+        onStart?.();
+      });
+    } else await delay(10);
+    if (!res.destroyed) res.end(JSON.stringify({ data: input.map((text, index) => ({ index, embedding: rawVector(text) })).reverse() }));
+  });
+  const modelHost = await listen(model);
+  const cfgFile = join(dir, 'config.json');
+  writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }],
+    dbPath: join(dir, 'app.db'), embed: { host: modelHost, protocol: 'openai', model: 'embed' },
+    server: { embedBatchBytes: 2048 } }));
+  const cfg = await loadConfig(cfgFile);
+  const { app, store } = await createApp(cfg, 'test');
+  let uploads = 0, checks = 0;
+  app.addHook('preHandler', async (req) => {
+    if (req.method === 'POST') req.url.endsWith('/check') ? checks++ : uploads++;
+  });
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  const headers = { authorization: 'Bearer test' };
+  const upload = async (body: object, force = false, source = 'a') =>
+    (await app.inject({ method: 'POST', url: `/api/upload/${source}${force ? '?force=1' : ''}`, headers, payload: body })).json();
+  const folder = join(dir, 'items'); mkdirSync(folder);
+  const items = Array.from({ length: 80 }, (_, i) => ({ id: String(i), url: `https://example.test/${i}`, title: `Page ${i}`,
+    format: 'text', body: `Unique content for document ${i}, describing plugin configuration and workspace permissions in detail.` }));
+  items.forEach((item, i) => writeFileSync(join(folder, `${i}.json`), JSON.stringify(item)));
+  try {
+    await run('Het echte script bundelt bestanden; vectors blijven bij de juiste items', async () => {
+      const result = await invoke(base, folder);
+      assert.match(result.stdout, /80 new/); assert.match(result.stdout, /items\/s/);
+      assert(uploads < 10, `${uploads} uploads`);
+      assert(embedCalls.length < 40, `${embedCalls.length} model requests`);
+      assert(embedCalls.some((batch) => batch.length > 1));
+      assert(embedCalls.every((batch) => batch.length <= 32 && batch.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= 2048));
+      for (const item of items) {
+        const stored = store.reusableEmbeddings({ source: 'a', externalId: item.id }, 'embed');
+        assert.equal(stored.size, 1);
+        for (const [text, vector] of stored) {
+          const expected = rawVector(text); const length = Math.hypot(...expected);
+          expected.forEach((v, i) => assert(Math.abs(vector[i]! - v / length) < 1e-6));
+        }
+      }
+    });
+    await run('Herhalen verstuurt alleen fingerprints; force omzeilt checks en vectorhergebruik', async () => {
+      uploads = 0; checks = 0; embedCalls = [];
+      const result = await invoke(base, folder);
+      assert.match(result.stdout, /80 skipped/);
+      assert.equal(uploads, 0); assert(checks > 0 && checks < 10); assert.equal(embedCalls.length, 0);
+      checks = 0;
+      const forced = await invoke(base, join(folder, '0.json'), ['--force']);
+      assert.match(forced.stdout, /1 updated/); assert.equal(checks, 0); assert.equal(embedCalls.length, 1);
+    });
+    await run('Fingerprintcheck is geautoriseerd, brongebonden en controleert URL, datum en model', async () => {
+      const normalized = leesItems(items[0]).items[0]!;
+      const fingerprint = { id: '0', url: normalized.url, hash: inputHash(normalized), lastUpdated: null };
+      const request = async (source: string, body: object, auth = true) => app.inject({ method: 'POST',
+        url: `/api/upload/${source}/check`, headers: auth ? headers : {}, payload: [body] });
+      assert.equal((await request('a', fingerprint, false)).statusCode, 401);
+      assert.equal((await request('a', fingerprint)).json().results[0].needed, false);
+      assert.equal((await request('b', fingerprint)).json().results[0].needed, true);
+      assert.equal((await request('a', { ...fingerprint, url: 'https://example.test/moved' })).json().results[0].needed, true);
+      assert.equal((await request('a', { ...fingerprint, lastUpdated: Date.now() })).json().results[0].needed, true);
+      cfg.embed!.model = 'other';
+      try { assert.equal((await request('a', fingerprint)).json().results[0].needed, true); }
+      finally { cfg.embed!.model = 'embed'; }
+    });
+    await run('Fingerprints werken ook met geraden formaten, Unicode en datumwijzigingen', async () => {
+      const mixed = [
+        { id: 'unicode', url: 'https://example.test/unicode', title: 'Référence 😀', body: '## Informatie\n\nDeze handleiding bevat voldoende informatie over café-instellingen en plug-ins.' },
+        { id: 'guessed-html', url: 'https://example.test/html', body: '<h1>HTML manual</h1><p>Configure plugin permissions and workspace settings using this detailed manual.</p>' },
+        { id: 'guessed-text', url: 'https://example.test/text', body: 'This document contains plain text instructions for configuring plugins in your workspace.' },
+      ];
+      const file = join(dir, 'mixed.json'); writeFileSync(file, JSON.stringify(mixed));
+      assert.match((await invoke(base, file)).stdout, /3 new/);
+      uploads = 0; embedCalls = [];
+      assert.match((await invoke(base, file)).stdout, /3 skipped/);
+      assert.equal(uploads, 0); assert.equal(embedCalls.length, 0);
+      writeFileSync(file, JSON.stringify(mixed.map((item) => ({ ...item, lastUpdated: '2026-09-11T10:00:00Z' }))));
+      assert.match((await invoke(base, file)).stdout, /3 updated/);
+      assert.equal(embedCalls.length, 0);
+      assert.equal(store.pageState({ source: 'a', externalId: 'unicode' })?.sourceUpdated, Date.parse('2026-09-11T10:00:00Z'));
+    });
+    await run('Een kleine tekstwijziging hergebruikt de ongewijzigde chunk, een titelwijziging niet', async () => {
+      const page = { id: 'sections', url: 'https://example.test/sections', title: 'Manual', format: 'markdown',
+        body: '## Installation\n\nInstall the plugin using the workspace settings. Follow the installation instructions carefully.\n\n' +
+          '## Permissions\n\nAdministrators can change project permissions using the access control panel for their workspace.' };
+      assert.equal((await upload(page)).new, 1);
+      const edited = { ...page, body: page.body.replace('Install the plugin', 'Download and install the plugin') };
+      const result = (await upload(edited)).results[0];
+      assert.equal(result.embeddedChunks, 1); assert.equal(result.reusedChunks, 1);
+      const renamed = (await upload({ ...edited, title: 'New manual' })).results[0];
+      assert.equal(renamed.embeddedChunks, 2); assert.equal(renamed.reusedChunks, 0);
+    });
+    await run('Een ongeldige embedding-input laat andere items slagen en behoudt de oude versie', async () => {
+      const original = { id: 'bad', url: 'https://example.test/bad', title: 'Original', format: 'text', body: 'This original document remains available after a rejected update.' };
+      await upload(original);
+      const result = await upload([{ ...original, body: 'POISON invalid model input which must not replace the stored original.' },
+        { ...original, id: 'good', url: 'https://example.test/good', body: 'A valid independent document must still be stored successfully.' }]);
+      assert.equal(result.failed, 1); assert.equal(result.new, 1);
+      assert.equal(store.pageState({ source: 'a', externalId: 'bad' })?.title, 'Original');
+      assert([...store.reusableEmbeddings({ source: 'a', externalId: 'bad' }, 'embed').keys()].some((s) => s.includes('original document')));
+    });
+    await run('Annulering van een gedeelde documentbatch stopt alleen als alle afnemers weg zijn', async () => {
+      slow = true;
+      const started = new Promise<void>((resolve) => { onStart = resolve; });
+      const a = new AbortController(), b = new AbortController();
+      const first = embedDocuments(cfg, ['cancel first'], a.signal);
+      const firstRejected = assert.rejects(first, { name: 'AbortError' });
+      const second = embedDocuments(cfg, ['keep second'], b.signal);
+      try {
+        await started; a.abort(); await firstRejected;
+        assert.equal((await second).length, 1); assert.equal(cancelled, 0);
+        const again = new Promise<void>((resolve) => { onStart = resolve; });
+        const c = new AbortController();
+        const last = embedDocuments(cfg, ['cancel last'], c.signal);
+        const lastRejected = assert.rejects(last, { name: 'AbortError' });
+        await again; c.abort(); await lastRejected;
+        for (let i = 0; i < 100 && !cancelled; i++) await delay(10);
+        assert.equal(cancelled, 1);
+      } finally { a.abort(); b.abort(); slow = false; onStart = null; }
+    });
+    await run('Script begrenst parallel werk, splitst 413 en respecteert 429 met Retry-After', async () => {
+      let active = 0, maximum = 0, overloaded = false, splits = 0;
+      const accepted: string[] = [];
+      const stub = http.createServer(async (req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.method === 'GET') return res.end(JSON.stringify({ sources: [{ id: 'a', title: 'A', pages: 0 }] }));
+        active++; maximum = Math.max(maximum, active);
+        try {
+          let raw = ''; for await (const part of req) raw += part;
+          if (!overloaded) { overloaded = true; res.statusCode = 429; res.setHeader('retry-after', '0'); return res.end('{}'); }
+          const parsed = JSON.parse(raw); const batch = Array.isArray(parsed) ? parsed : [parsed];
+          if (batch.length > 3) { splits++; res.statusCode = 413; return res.end('{}'); }
+          await delay(20);
+          accepted.push(...batch.map((i: { id: string }) => i.id));
+          res.end(JSON.stringify({ results: batch.map((i: { id: string }) => ({ id: i.id,
+            status: i.id === '3' ? 'failed' : 'new', reason: i.id === '3' ? 'rejected item 3' : undefined })).reverse() }));
+        } finally { active--; }
+      });
+      const host = await listen(stub);
+      const file = join(dir, 'retry.json'); writeFileSync(file, JSON.stringify(items.slice(0, 20)));
+      try {
+        let result = '';
+        await assert.rejects(invoke(host, file, ['--batch-size', '8', '--concurrency', '2']), (err: unknown) => {
+          result = (err as { stdout: string }).stdout;
+          return (err as { code: number }).code === 1;
+        });
+        assert.match(result, /19 new/); assert.match(result, /1 failed/); assert.match(result, /1 retries/);
+        assert.match(result, /retry.json#3 \(https:\/\/example.test\/3\): rejected item 3/);
+        assert.equal(accepted.length, 20); assert.equal(new Set(accepted).size, 20);
+        assert(splits > 0); assert(maximum > 1 && maximum <= 2);
+      } finally { await close(stub); }
+    });
+    await run('De bytegrens begrenst UTF-8 batches ook als de itemlimiet hoger ligt', async () => {
+      const sizes: number[] = [];
+      const lengths: number[] = [];
+      const stub = http.createServer(async (req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.method === 'GET') return res.end(JSON.stringify({ sources: [{ id: 'a', title: 'A', pages: 0 }] }));
+        let raw = ''; for await (const part of req) raw += part;
+        const parsed = JSON.parse(raw), batch = Array.isArray(parsed) ? parsed : [parsed];
+        sizes.push(Buffer.byteLength(raw)); lengths.push(batch.length);
+        res.end(JSON.stringify({ results: batch.map((i: { id: string }) => ({ id: i.id, status: 'new' })) }));
+      });
+      const host = await listen(stub);
+      const file = join(dir, 'bytes.json');
+      writeFileSync(file, JSON.stringify(items.slice(0, 20).map((item) => ({ ...item, body: 'é😀'.repeat(50) }))));
+      try {
+        assert.match((await invoke(host, file, ['--batch-size', '100', '--batch-bytes', '1000'])).stdout, /20 new/);
+        assert(sizes.length > 1); assert(sizes.every((n) => n <= 1000));
+        assert.equal(lengths.reduce((sum, n) => sum + n, 0), 20);
+      } finally { await close(stub); }
+    });
+  } finally { await app.close(); await close(model); rmSync(dir, { recursive: true, force: true }); }
+}

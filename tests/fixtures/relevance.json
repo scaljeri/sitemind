@@ -1,0 +1,6 @@
+[
+  { "question": "Hoe configureer ik plugins?", "expectedUrls": ["https://example.test/plugins"] },
+  { "question": "How do I configure extensions?", "expectedUrls": ["https://example.test/plugins"] },
+  { "question": "Wat kost een vlucht naar Mars?", "expectedUrls": [] },
+  { "question": "Wie won het wereldkampioenschap voetbal in 1986?", "expectedUrls": [] }
+]

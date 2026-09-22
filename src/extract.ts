@@ -1,5 +1,5 @@
 import * as cheerio from 'cheerio';
-import type { Element } from 'domhandler';
+import type { AnyNode, Element } from 'domhandler';
 
 export interface Block {
   /** Volledig kopjespad tot aan dit blok, bv. ['Installatie', 'Vereisten']. */
@@ -7,6 +7,8 @@ export interface Block {
   /** Dichtstbijzijnde kop-id, voor een deeplink naar #anchor. */
   anchor: string | null;
   text: string;
+  /** Code behoudt alle witruimte, ook wanneer het over fragmenten wordt verdeeld. */
+  code?: boolean;
 }
 
 export interface ExtractedPage {
@@ -57,34 +59,84 @@ const BLOKELEMENTEN =
 /** Containers waarvan we de tekst als geheel pakken; kinderen niet nog eens. */
 const CONTAINERS = 'pre,table,blockquote,dd,dt,figcaption';
 
+export class ExtractionError extends Error {}
+
+// Grenzen gelden vóór het uitklappen/padden: een kleine HTML-body kan anders
+// via colspan vele gigabytes uitvoer produceren. Geen stil afgekapt document.
+const MAX_TABLE_COLUMNS = 256;
+const MAX_TABLE_ROWS = 10_000;
+const MAX_TABLE_CELLS = 100_000;
+const MAX_TABLE_CHARS = 2_000_000;
+const MAX_EXTRACTED_CHARS = 8_000_000;
+
 function squash(text: string): string {
   return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+}
+
+/** Een fence die ook code met letterlijke backticks veilig omsluit. */
+export function fenceCode(text: string): string {
+  let longest = 2;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
 }
 
 /** Zet een <table> om naar Markdown zodat de LLM de kolomrelaties nog ziet. */
 function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
   const rows: string[][] = [];
-  $(table)
-    .find('tr')
-    // Rijen van een geneste tabel horen bij díe tabel, niet bij deze.
-    .filter((_, tr) => $(tr).closest('table').is($(table)))
-    .each((_, tr) => {
-      const cells: string[] = [];
-      $(tr)
-        .children('th,td')
-        .each((__, cell) => {
-          const text = squash($(cell).text()).replace(/\|/g, '\\|').replace(/\n/g, ' ');
-          cells.push(text);
-          // Een samengevoegde cel vult meerdere kolommen; anders schuiven alle
-          // volgende kolommen een plek op en klopt de tabel niet meer.
-          const span = Number.parseInt($(cell).attr('colspan') ?? '1', 10);
-          for (let i = 1; i < (Number.isFinite(span) ? span : 1); i++) cells.push('');
-        });
-      if (cells.length) rows.push(cells);
+  const sourceRows = $(table).find('tr').filter((_, tr) => $(tr).closest('table')[0] === table).toArray();
+  if (sourceRows.length > MAX_TABLE_ROWS) throw new ExtractionError('Table exceeds 10000 rows. Split the item into smaller documents.');
+  const groups = sourceRows.map(tr => $(tr).parent()[0]);
+  const groupEnd = new Map<AnyNode | undefined, number>();
+  groups.forEach((group, i) => groupEnd.set(group, i));
+  const carried = new Map<number, { until: number; text: string }>();
+  let width = 0;
+  let textChars = 0;
+  const countText = (text: string) => {
+    textChars += text.length;
+    if (textChars > MAX_TABLE_CHARS) throw new ExtractionError('Table text exceeds 2000000 characters. Split the item into smaller documents.');
+  };
+  sourceRows.forEach((tr, rowIndex) => {
+    const cells: string[] = [];
+    for (const [column, cell] of carried) {
+      if (cell.until < rowIndex) { carried.delete(column); continue; }
+      cells[column] = cell.text;
+      countText(cell.text);
+    }
+    let column = 0;
+    $(tr).children('th,td').each((_, cell) => {
+      while (cells[column] !== undefined) column++;
+      const span = Number($(cell).attr('colspan') ?? '1');
+      const rawRows = Number($(cell).attr('rowspan') ?? '1');
+      if (!Number.isSafeInteger(span) || span < 1 || column + span > MAX_TABLE_COLUMNS) {
+        throw new ExtractionError('Invalid colspan or table exceeds 256 columns. Split or simplify the table.');
+      }
+      if (!Number.isSafeInteger(rawRows) || rawRows < 0 || rawRows > MAX_TABLE_ROWS) {
+        throw new ExtractionError('Invalid rowspan or table exceeds 10000 rows. Split or simplify the table.');
+      }
+      // rowspan=0 geldt tot het einde van de rijgroep, nooit over tbody/thead heen.
+      const remaining = groupEnd.get(groups[rowIndex])! - rowIndex + 1;
+      const rowSpan = rawRows === 0 ? remaining : Math.min(rawRows, remaining);
+      const text = squash($(cell).text()).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+      for (let offset = 0; offset < span; offset++) {
+        const at = column + offset;
+        if (cells[at] !== undefined) throw new ExtractionError('Overlapping table spans. Simplify the table.');
+        const value = offset === 0 ? text : '';
+        cells[at] = value;
+        countText(value);
+        if (rowSpan > 1) carried.set(at, { until: rowIndex + rowSpan - 1, text: value });
+      }
+      column += span;
     });
+    width = Math.max(width, cells.length);
+    const expandedCells = width * (rows.length + 2);
+    if (expandedCells > MAX_TABLE_CELLS || textChars + expandedCells * 6 > MAX_TABLE_CHARS) {
+      throw new ExtractionError('Expanded table is too large. Split the item into smaller documents.');
+    }
+    rows.push(Array.from({ length: cells.length }, (_, i) => cells[i] ?? ''));
+  });
   if (!rows.length) return '';
 
-  const width = Math.max(...rows.map((r) => r.length));
   const pad = (cells: string[]) => [...cells, ...Array(width - cells.length).fill('')];
   const [head, ...body] = rows as [string[], ...string[][]];
   const line = (cells: string[]) => `| ${pad(cells).join(' | ')} |`;
@@ -128,39 +180,70 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // regeleinden weer op, en `tableToMarkdown` maakt er in cellen spaties van.
   root.find('br').replaceWith('\n');
   root.find(BLOKELEMENTEN).each((_, el) => {
-    $(el).prepend('\n').append('\n');
+    if (el.tagName !== 'pre' && $(el).parents('pre').length === 0) $(el).prepend('\n').append('\n');
   });
 
   const title = metaTitle || squash(root.find('h1').first().text()) || squash($('title').text()) || url;
+
+  // Bewaar de bestemming vóór `.text()` de HTML stript, zodat het model de
+  // verwijzing kan overnemen. Het downloadscript maakt relatieve hrefs al
+  // absoluut; `new URL(..., url)` is hier een vangnet voor aanbieders die dat
+  // niet doen. Absolute URL's worden inhoudelijk ongemoeid gelaten.
+  root.find('a[href]').each((_, el) => {
+    const link = $(el);
+    if (link.parents('pre,code').length) return;
+    const label = squash(link.text());
+    if (!label) return;
+    const rawHref = link.attr('href')!;
+    // Een kale fragmentlink verwijst naar een anker op dezelfde pagina; die
+    // voegt voor de inhoud geen externe bestemming toe.
+    if (rawHref.startsWith('#')) return;
+    let target: URL;
+    try { target = new URL(rawHref, url); } catch { return; }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return;
+    // Haakjes mogen de Markdown-link niet vroegtijdig afsluiten. Pipes
+    // moeten ook binnen een tabel deel van de URL blijven.
+    const href = (/^[a-z][a-z\d+.-]*:/i.test(rawHref) ? rawHref : target.href)
+      .replace(/[()|]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    link.text(`[${label.replace(/[\\[\]]/g, '\\$&')}](${href})`);
+  });
 
   const blocks: Block[] = [];
   const headingPath: string[] = [];
   let anchor: string | null = null;
   /** Op welk kopniveau `anchor` is gezet; zie de toelichting bij de koppen. */
   let anchorLevel = 0;
+  let extractedChars = 0;
 
-  const push = (text: string) => {
-    const clean = squash(text);
-    if (clean) blocks.push({ headingPath: [...headingPath], anchor, text: clean });
+  const push = (text: string, code = false) => {
+    const clean = code ? text : squash(text);
+    extractedChars += clean.length;
+    if (extractedChars > MAX_EXTRACTED_CHARS) throw new ExtractionError('Extracted text exceeds 8000000 characters. Split the item into smaller documents.');
+    if (clean) blocks.push({ headingPath: [...headingPath], anchor, text: clean, ...(code ? { code: true } : {}) });
   };
 
-  root.find('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,dd,dt,table,figcaption,div,section,summary').each((_, el) => {
-    const tag = el.tagName?.toLowerCase() ?? '';
+  // Wandel in documentvolgorde, inclusief root-tekst en inline-elementen.
+  // Een tekstbuffer verbindt inline siblings zonder woorden of kopcontext te
+  // verliezen. De expliciete stack voorkomt recursie bij diep geneste exports.
+  const boundaries = new Set((BLOKELEMENTEN + ',main,body,aside,header,ul,ol,dl,figure').split(','));
+  const atomic = new Set((CONTAINERS + ',p,li').split(','));
+  const stack: (AnyNode | null)[] = [...root.contents().toArray()].reverse();
+  let inline = '';
+  const flushInline = () => { push(inline); inline = ''; };
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) { flushInline(); continue; }
+    if (node.type === 'text') { inline += node.data; continue; }
+    if (node.type !== 'tag') continue;
+    const el = node;
+    const tag = el.tagName.toLowerCase();
     const $el = $(el);
-
-    // Zit dit element in een container die we al als geheel pakken, dan zou het
-    // hier voor de tweede keer langskomen. Een <li> binnen een <li> is de
-    // uitzondering: geneste lijstitems zijn eigen inhoud, geen herhaling.
-    if (tag === 'li') {
-      if ($el.parents(CONTAINERS).length > 0) return;
-    } else if ($el.parents(`${CONTAINERS},li`).length > 0) {
-      return;
-    }
+    if (boundaries.has(tag) || atomic.has(tag)) flushInline();
 
     if (/^h[1-6]$/.test(tag)) {
       const level = Number(tag[1]);
       const text = squash($el.text());
-      if (!text) return;
+      if (!text) continue;
       headingPath.length = Math.min(headingPath.length, level - 1);
       while (headingPath.length < level - 1) headingPath.push('');
       headingPath[level - 1] = text;
@@ -177,28 +260,30 @@ export function extractPage(url: string, html: string): ExtractedPage {
         anchor = null;
         anchorLevel = 0;
       }
-      return;
+      continue;
     }
 
-    // Kale containers leverden nul blokken op: een pagina waarvan de tekst in
-    // `<div>`s staat (CMS-, SharePoint- en Confluence-exports) werd overgeslagen
-    // met "geen tekst in de HTML" terwijl hij vol tekst stond. Alleen de eigen
-    // tekstknopen pakken, anders komt elke geneste <p> hier dubbel langs.
-    if (tag === 'div' || tag === 'section' || tag === 'summary') {
-      const eigenTekst = $el
-        .contents()
-        .filter((__, n) => n.type === 'text' && (n as unknown as { data: string }).data.trim() !== '')
-        .text();
-      push(eigenTekst);
-      return;
+    // Een quote of lijstitem met code mag niet als één gewone tekst worden
+    // samengevouwen: bezoek de pre-kinderen afzonderlijk met hun eigen witruimte.
+    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && $el.find('pre').length) {
+      stack.push(null);
+      for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
+      continue;
     }
-
     if (tag === 'table') push(tableToMarkdown($, el));
-    else if (tag === 'pre') push('```\n' + $el.text().trim() + '\n```');
+    else if (tag === 'pre') push(fenceCode($el.text()), true);
     // Geneste lijsten komen als eigen <li> langs; hier alleen de eigen tekst.
-    else if (tag === 'li') push(`- ${squash($el.clone().find('ul,ol').remove().end().text())}`);
-    else push($el.text());
-  });
+    else if (tag === 'li') {
+      push(`- ${squash($el.clone().find('ul,ol').remove().end().text())}`);
+      const nested = $el.find('ul,ol').filter((_, list) => $(list).parents('li').first()[0] === el).toArray();
+      stack.push(...nested.reverse());
+    } else if (atomic.has(tag)) push($el.text());
+    else {
+      if (boundaries.has(tag)) stack.push(null);
+      for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
+    }
+  }
+  flushInline();
 
   return { url, title, description, language, blocks: blocks.filter((b) => b.text.length > 1) };
 }
