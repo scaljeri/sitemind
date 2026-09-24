@@ -134,12 +134,21 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
     currentAnchor = block.anchor;
   };
 
-  let previousText: string | null = null;
+  let previous: Block | null = null;
   for (const raw of page.blocks) {
     // Sommige sites renderen dezelfde regel twee keer (een zichtbare en een
-    // schermlezer-variant); één keer in de index is genoeg.
-    if (!raw.code && raw.text === previousText) continue;
-    previousText = raw.text;
+    // schermlezer-variant); één keer in de index is genoeg. Kop én anchor horen
+    // in de vergelijking: twee secties mogen dezelfde zin bevatten, en dan is de
+    // kop juist het onderscheid — op alléén de tekst vergelijken liet de tweede
+    // sectie volledig uit de index verdwijnen.
+    //
+    // `vorige` als eigen const, want TypeScript versmalt `previous` niet ín de
+    // `every`-callback (TS18047).
+    const vorige = previous;
+    if (!raw.code && vorige && !vorige.code && raw.text === vorige.text &&
+      raw.anchor === vorige.anchor && raw.headingPath.length === vorige.headingPath.length &&
+      raw.headingPath.every((heading, i) => heading === vorige.headingPath[i])) continue;
+    previous = raw;
 
     for (const block of splitOversized(raw, targetChars)) {
       const label = headingLabel(block.headingPath);

@@ -13,3 +13,5 @@ node_modules/
 Dockerfile
 .dockerignore
 tests/
+# Manifesten horen in de repo, niet in het image.
+k8s/

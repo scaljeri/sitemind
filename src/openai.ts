@@ -112,6 +112,8 @@ export async function* chatStream(
     },
     'openai',
     signal,
+    // Streamend: zie `metDeadline` in model.ts.
+    true,
   );
   if (!res.body) throw new ModelError('De modelserver gaf geen streaming body terug.');
 

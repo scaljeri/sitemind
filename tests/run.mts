@@ -23,7 +23,7 @@ import { renderMarkdown } from '../public/markdown.js';
 import { groupByPage } from '../public/citations.js';
 import { TALEN, browsertaal, isTaal, t } from '../public/i18n.js';
 import { Store, toFtsQuery } from '../src/store.js';
-import { indexPage, isEmpty } from '../src/indexer.js';
+import { metDeadline } from '../src/model.js';
 import { leesItems, itemAlsDocument, itemHash, tekstAlsHtml, detecteerFormat } from '../src/upload.js';
 import { testUploadPerformance } from './upload-performance.mjs';
 import { testUploadProgress } from './upload-progress.mjs';
@@ -606,6 +606,11 @@ async function testConfigValidatie(): Promise<void> {
       ['maxUploadBytes op 0', { server: { maxUploadBytes: 0 } }, 'server.maxUploadBytes'],
       ['numCtx als tekst', { chat: { numCtx: '8k' } }, 'chat.numCtx'],
       ['tikfout in een sleutel', { chunk: { targetchars: 1 } }, 'chunk.targetchars'],
+      // Op topniveau werd een tikfout stil genegeerd: `serach` laadde zonder
+      // één woord met de standaard-topK, en `dbpath` zette de index terug op
+      // het standaardpad in plaats van op het volume.
+      ['tikfout op topniveau', { serach: { topK: 20 } }, 'serach'],
+      ['dbPath met een kleine p', { dbpath: '/data/index.db' }, 'dbpath'],
       ['een bron zonder id', { sources: [{ title: 'X' }] }, 'id'],
       ['een bron-id met een spatie', { sources: [{ id: 'twee woorden', title: 'X' }] }, 'id'],
       ['twee bronnen met dezelfde id', { sources: [{ id: 'x', title: 'A' }, { id: 'x', title: 'B' }] }, 'uniek'],
@@ -803,7 +808,7 @@ function testVertalingen(): void {
     'fout.geenvraag', 'fout.telang', 'fout.leeg', 'fout.intern', 'fout.druk', 'fout.onvolledig', 'fout.context',
     // De statistiekpagina wordt volledig in JS opgebouwd, dus élk woord erop
     // komt uit deze tabel.
-    'stats.titel', 'sluiten', 'stats.totaal', 'stats.bronnen', 'stats.pagina',
+    'stats.titel', 'sluiten', 'stats.bronnen', 'stats.pagina',
     'stats.fragmenten', 'stats.perpagina', 'stats.model', 'stats.zoekwijze',
     'stats.bron', 'stats.bijgewerkt', 'stats.geupload', 'stats.zonderdatum',
     'stats.leeg', 'stats.nietinconfig', 'stats.mislukt', 'stats.nooit',
@@ -1093,6 +1098,71 @@ async function testProtocolOntdekking(): Promise<void> {
  * slot, en het token staat in `choices[0].delta.content`. Leest de parser dat
  * verkeerd, dan blijft het antwoord leeg zonder één foutmelding.
  */
+/**
+ * De deadline per verzoek mag het antwoord niet doorknippen.
+ *
+ * Een fetch-signaal blijft ná de headers aan de body-stream hangen. Gemeten:
+ * een gezonde stream die elke 100 ms een regel stuurt werd door een deadline
+ * van 500 ms afgekapt na 4 van de 20 stukjes. Bij een chat-antwoord is dat
+ * fataal — 1500 tokens op ~8 tokens/s duurt ruim drie minuten, dus de deadline
+ * van 120 s knipt het antwoord zelf door, en omdat die fout geen status draagt
+ * markeert de app zich daarna voor iedereen als offline.
+ */
+async function testStreamDeadline(): Promise<void> {
+  suite('Deadline knipt het antwoord niet door');
+
+  // Stuurt de headers meteen en daarna elke 30 ms een regel; ruim langer dan
+  // de deadline hieronder.
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    let n = 0;
+    const timer = setInterval(() => {
+      res.write(`${JSON.stringify({ n: n++ })}\n`);
+      if (n >= 10) { clearInterval(timer); res.end(); }
+    }, 30);
+    res.on('close', () => clearInterval(timer));
+  });
+  const port = 4196;
+  await listen(server, port);
+
+  const lees = async (signal: AbortSignal) => {
+    const res = await fetch(`http://127.0.0.1:${port}/`, { signal });
+    let stukjes = 0;
+    for await (const _ of res.body!) stukjes++;
+    return stukjes;
+  };
+
+  try {
+    // Zonder losKoppelen: de deadline kapt een gezonde stream af.
+    const strak = metDeadline(undefined, 60);
+    let afgekapt = false;
+    try { await lees(strak.signal); } catch { afgekapt = true; }
+    check('een gekoppelde deadline kapt de body wél af', afgekapt);
+
+    // Mét losKoppelen na de headers: het antwoord komt compleet binnen.
+    const los = metDeadline(undefined, 60);
+    const res = await fetch(`http://127.0.0.1:${port}/`, { signal: los.signal });
+    los.losKoppelen();
+    let stukjes = 0;
+    let fout: string | null = null;
+    try { for await (const _ of res.body!) stukjes++; } catch (err) { fout = (err as Error).name; }
+    check(
+      'na losKoppelen komt het hele antwoord door, ook voorbij de deadline',
+      fout === null && stukjes > 0,
+      `${stukjes} stukjes, fout: ${fout}`,
+    );
+
+    // Het bezoekerssignaal blijft wél werken; alleen de klok wordt losgekoppeld.
+    const bezoeker = new AbortController();
+    const samen = metDeadline(bezoeker.signal, 60_000);
+    samen.losKoppelen();
+    bezoeker.abort();
+    check('losKoppelen raakt het bezoekerssignaal niet', samen.signal.aborted);
+  } finally {
+    server.close();
+  }
+}
+
 async function testOpenAiStroom(): Promise<void> {
   suite('OpenAI-stroom (vLLM)');
 
@@ -1265,6 +1335,7 @@ async function testHostOverrides(): Promise<void> {
     OLLAMA_HOST: process.env.OLLAMA_HOST,
     SITEMIND_EMBED_HOST: process.env.SITEMIND_EMBED_HOST,
     SITEMIND_CHAT_HOST: process.env.SITEMIND_CHAT_HOST,
+    SITEMIND_DB_PATH: process.env.SITEMIND_DB_PATH,
   };
   const zet = (naam: keyof typeof bewaard, waarde: string | undefined) => {
     if (waarde === undefined) delete process.env[naam];
@@ -1307,6 +1378,16 @@ async function testHostOverrides(): Promise<void> {
       chatApart.chat.host === 'http://chatter.test:8000',
       chatApart.chat.host,
     );
+
+    // De Dockerfile zet de index op /data via deze variabele, zodat een
+    // Kubernetes-deployment één volumeMount doet en de config niet mee hoeft.
+    zet('SITEMIND_DB_PATH', undefined);
+    check('zonder SITEMIND_DB_PATH geldt dbPath uit de config', (await loadConfig(pad)).dbPath === 'data/index.db');
+    zet('SITEMIND_DB_PATH', '/data/index.db');
+    check('SITEMIND_DB_PATH wint van dbPath in de config', (await loadConfig(pad)).dbPath === '/data/index.db');
+    zet('SITEMIND_DB_PATH', '   ');
+    const leeg = await loadConfig(pad).then(() => null, (err: Error) => err.message);
+    check('een lege SITEMIND_DB_PATH is een fout, geen stille terugval', typeof leeg === 'string' && leeg.includes('SITEMIND_DB_PATH'), String(leeg));
   } finally {
     for (const [naam, waarde] of Object.entries(bewaard)) {
       zet(naam as keyof typeof bewaard, waarde);
@@ -1475,6 +1556,19 @@ function testIngestItems(): void {
       !/<h[1-6] id="comment-88530">Description/.test(mdDoc),
     mdDoc,
   );
+  // Een kop met opmaak erin: `[^<]` stopte bij de eerste inline tag, waarna de
+  // kop géén id kreeg én `{#…}` letterlijk in de koptekst bleef staan — en dus
+  // in `chunks.heading`, in FTS en in de embedding belandde.
+  const metOpmaak = itemAlsDocument(leesItems({
+    id: 'o', url: 'https://jira.test/browse/PROJ-501', format: 'markdown',
+    body: '## Comment — **De Vries** `x` {#comment-99}\n\nEen comment met genoeg tekst om te overleven.',
+  }).items[0]!);
+  check(
+    'een kop met inline-opmaak houdt zijn anker en lekt {# niet',
+    /<h[1-6] id="comment-99">/.test(metOpmaak) && !metOpmaak.includes('{#'),
+    metOpmaak,
+  );
+
   const mdBlokken = extractPage('https://jira.test/browse/PROJ-500', mdDoc);
   check(
     'het anker belandt op het juiste fragment',
@@ -1498,6 +1592,21 @@ function testIngestItems(): void {
   check('een opsomming maakt het markdown', detecteerFormat('Stappen:\n\n- een\n- twee') === 'markdown');
   check('een codeblok maakt het markdown', detecteerFormat('Zie:\n\n```\nnpm test\n```') === 'markdown');
   check('een echte tag maakt het html', detecteerFormat('<p>Een alinea.</p>') === 'html');
+  // Gemeten: een `<br>` in een tabelcel of een inline link liet een Jira-export
+  // als `html` lezen. Dan verdwijnen de koppen, blijft `heading` leeg en knipt
+  // de chunker op lengte — precies wat `markdown` moet voorkomen. Blok-tags
+  // beslissen wél meteen: die schrijf je niet per ongeluk in markdown.
+  const brTabel = '## Status\n\n| Staat | Klaar<br>Getest |\n| --- | --- |\n\n## Beschrijving\n\ntekst';
+  check('een <br> in een tabelcel houdt het markdown', detecteerFormat(brTabel) === 'markdown', detecteerFormat(brTabel));
+  check(
+    'een inline link houdt het markdown',
+    detecteerFormat('## Kop\n\nZie <a href="https://x.test">hier</a>.\n\n## Tweede\n\ntekst') === 'markdown',
+  );
+  check(
+    'schrijven *over* een tag houdt het markdown',
+    detecteerFormat('## Kop\n\ngebruik `<div>` hier\n\n## Tweede\n\ntekst') === 'markdown',
+  );
+  check('een blok-tag beslist meteen html', detecteerFormat('## Kop\n\n<div>echt html</div>') === 'html');
   // Het geval waarvoor de lijst met tagnamen bestaat: dit is gewoon tekst met
   // een plaatshouder erin, en als html gelezen verdwijnt "jouwnaam" spoorloos.
   check(
@@ -1811,11 +1920,29 @@ async function testUploadScript(): Promise<void> {
 
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-uploadscript-'));
   const ontvangen: Record<string, unknown>[] = [];
-  /** Wat de nagemaakte app doet: normaal, zwijgen, of 413. */
-  let gedrag: 'ok' | 'stil' | 'tegroot' = 'ok';
+  /** Wat de nagemaakte app doet: normaal, zwijgen, traag (wél opslaan), of 413. */
+  let gedrag: 'ok' | 'stil' | 'traag' | 'tegroot' = 'ok';
+  /** Hoeveel embed-slots de nagemaakte app opgeeft; `undefined` = zegt niets. */
+  let slots: number | undefined;
+  let actief = 0;
+  let maxActief = 0;
   const server = http.createServer((req, res) => {
+    if ((req.url ?? '').endsWith('/check')) {
+      // Alleen wat de stub al ontvangen heeft, is "opgeslagen".
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const checks = JSON.parse(body) as { id: string }[];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ results: checks.map((c) => ({ id: c.id, needed: !ontvangen.some((i) => i.id === c.id) })) }));
+      });
+      return;
+    }
     if ((req.url ?? '').startsWith('/api/upload/')) {
       if (gedrag === 'stil') return; // nooit antwoorden
+      actief++;
+      maxActief = Math.max(maxActief, actief);
+      res.on('close', () => actief--);
       if (gedrag === 'tegroot') {
         res.writeHead(413, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ statusCode: 413, error: 'Payload Too Large' }));
@@ -1827,14 +1954,21 @@ async function testUploadScript(): Promise<void> {
         const payload = JSON.parse(body);
         const items = Array.isArray(payload) ? payload : [payload];
         ontvangen.push(...items);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ new: items.length, updated: 0, skipped: 0, failed: 0,
-          results: items.map((item) => ({ id: item.id, status: 'new' })) }));
+        // "Traag" slaat wél op en antwoordt pas ná de deadline van de client:
+        // precies wat een app doet die doorwerkt nadat de client opgaf.
+        const antwoord = () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ new: items.length, updated: 0, skipped: 0, failed: 0,
+            results: items.map((item) => ({ id: item.id, status: 'new' })) }));
+        };
+        if (gedrag === 'traag') setTimeout(antwoord, 3000);
+        else setTimeout(antwoord, 60);
       });
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ sources: [{ id: 'jira', title: 'Jira', pages: 0 }] }));
+    res.end(JSON.stringify({ sources: [{ id: 'jira', title: 'Jira', pages: 0 }],
+      upload: { fingerprintVersion: 1, maxBytes: 8388608, maxItems: 1000, ...(slots === undefined ? {} : { embedConcurrency: slots }) } }));
   });
   const port = 4193;
   await listen(server, port);
@@ -1946,6 +2080,13 @@ async function testUploadScript(): Promise<void> {
       !dubbel.uit.includes('duplicate url') && ontvangen.some((i) => i.id === 'ANDER'),
       dubbel.uit,
     );
+    // Geaccepteerd, maar niet stil: dit is de enige weg waarlangs dezelfde
+    // inhoud twee keer in de index komt, en de export is de plek om dat te zien.
+    check(
+      'en het slot meldt dat twee ids één URL delen',
+      dubbel.uit.includes('1 item(s) share a URL with another id'),
+      dubbel.uit,
+    );
     check(
       'alleen de twee onafhankelijke items gaan de deur uit',
       ontvangen.length === 2 && ontvangen.some((i) => i.id === 'DUP'),
@@ -1970,6 +2111,86 @@ async function testUploadScript(): Promise<void> {
       `${duur} ms · ${stil.uit}`,
     );
     check('en de run eindigt met een foutcode', stil.code !== 0, String(stil.code));
+    check(
+      'en het slot noemt de knoppen: batchgrootte en deadline',
+      stil.uit.includes('1 item(s) timed out; completion could not be verified') && stil.uit.includes('--batch-size (now 50)') && stil.uit.includes('--timeout (now 2s)'),
+      stil.uit,
+    );
+
+    // Gemeten in productie-opstelling: vier batches van vijftig liepen alle
+    // vier tegen de deadline, terwijl de app er zestig had opgeslagen. Het
+    // script meldde "200 failed" en exitcode 1. Een timeout is geen mislukking
+    // als de app doorwerkt; de vingerafdrukcheck zegt wat er wél staat.
+    gedrag = 'traag';
+    ontvangen.length = 0;
+    const traag = await draai(['--source', 'jira', dir, '--yes', '--timeout', '1']);
+    check(
+      'een item dat de app ná de client-timeout tóch opsloeg telt als skipped',
+      traag.uit.includes('1 skipped, 0 failed') && traag.uit.includes('1 item(s) had timed out on the client but were stored by the app'),
+      traag.uit,
+    );
+    check('en de exitcode is dan 0', traag.code === 0, `${traag.code} · ${traag.uit}`);
+    gedrag = 'ok';
+
+    // Meer gelijktijdige verzoeken dan embed-slots leveren geen doorvoer op,
+    // alleen wachttijd binnen de deadline. Zonder eigen --concurrency neemt het
+    // script het aantal slots van de app als plafond; mét de vlag wint de vlag.
+    writeFileSync(
+      join(dir, 'items.json'),
+      JSON.stringify([
+        { id: 'C1', url: 'https://x.test/c1', body: 'Een.' },
+        { id: 'C2', url: 'https://x.test/c2', body: 'Twee.' },
+        { id: 'C3', url: 'https://x.test/c3', body: 'Drie.' },
+      ]),
+    );
+    slots = 1;
+    maxActief = 0;
+    const begrensd = await draai(['--source', 'jira', dir, '--yes', '--batch-size', '1']);
+    check(
+      'zonder --concurrency is het aantal embed-slots van de app het plafond',
+      begrensd.uit.includes('Concurrency set to 1') && maxActief === 1,
+      `max ${maxActief} · ${begrensd.uit}`,
+    );
+    maxActief = 0;
+    const eigen = await draai(['--source', 'jira', dir, '--yes', '--batch-size', '1', '--concurrency', '3']);
+    check(
+      'een expliciete --concurrency wint van dat plafond',
+      !eigen.uit.includes('Concurrency set to') && maxActief > 1,
+      `max ${maxActief} · ${eigen.uit}`,
+    );
+    slots = undefined;
+
+    // Ctrl+C liet een voortgangsbalk achter en geen cijfers: je wist niet
+    // hoeveel er geland was. Nu: lopende verzoeken afbreken, samenvatting tot
+    // dan, exitcode 130 — en niets nieuws meer versturen.
+    writeFileSync(
+      join(dir, 'items.json'),
+      JSON.stringify([
+        { id: 'I1', url: 'https://x.test/i1', body: 'Eerste.' },
+        { id: 'I2', url: 'https://x.test/i2', body: 'Tweede.' },
+      ]),
+    );
+    gedrag = 'traag';
+    ontvangen.length = 0;
+    const onderbroken = start(['--source', 'jira', dir, '--yes', '--batch-size', '1', '--concurrency', '1', '--timeout', '10']);
+    const wachtBegon = Date.now();
+    while (ontvangen.length === 0 && Date.now() - wachtBegon < 5_000) await new Promise((r) => setTimeout(r, 25));
+    const gestuurd = Date.now();
+    onderbroken.kind.kill('SIGINT');
+    const na = await onderbroken.klaar;
+    const stopduur = Date.now() - gestuurd;
+    check(
+      'Ctrl+C breekt het lopende verzoek meteen af en eindigt met 130',
+      na.code === 130 && stopduur < 2_500,
+      `${na.code} · ${stopduur} ms · ${na.uit}`,
+    );
+    check(
+      'en drukt een samenvatting af met wat er nog niet verstuurd is',
+      na.uit.includes('Interrupted in') && na.uit.includes('not sent') && na.uit.includes('Rerun the same command'),
+      na.uit,
+    );
+    check('en verstuurt daarna niets meer', ontvangen.length === 1, JSON.stringify(ontvangen.map((i) => i.id)));
+    gedrag = 'ok';
 
     // Een item boven de `bodyLimit` van de app gaf een kaal "Payload Too Large";
     // de melding hoort te zeggen wat je eraan kunt doen.
@@ -2086,6 +2307,7 @@ await testOudeEnvNamen();
 await testKeepAlive();
 await testConfigValidatie();
 await testProtocolOntdekking();
+await testStreamDeadline();
 await testOpenAiStroom();
 await testConfigSplitsing();
 await testHostOverrides();

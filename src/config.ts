@@ -442,6 +442,23 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     );
   }
 
+  // Onbekende sleutels op topniveau. `mergeSection` weigert ze binnen een
+  // sectie, en het commentaar daar belooft dat ook voor het topniveau — maar
+  // `loadConfig` las dit niveau met de hand uit en controleerde niets. Gevolg:
+  // `"serach": { "topK": 20 }` laadde zonder één woord met `topK: 8`, en
+  // `"dbpath"` met een kleine p zette de index stil terug op het standaardpad
+  // in plaats van op het volume. Ná de drie naam-specifieke controles
+  // hierboven, zodat die hun eigen, betere melding houden.
+  const TOPNIVEAU = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
+    'search', 'server', 'answerLanguage', 'dbPath'];
+  const onbekendTop = Object.keys(raw).filter((k) => !TOPNIVEAU.includes(k));
+  if (onbekendTop.length) {
+    throw new Error(
+      `Onbekende sleutel(s) ${onbekendTop.map((k) => `"${k}"`).join(', ')} in ${abs}. ` +
+        `Bekend zijn: ${TOPNIVEAU.join(', ')}.`,
+    );
+  }
+
   const chat = mergeSection(DEFAULTS.chat, raw.chat, 'chat', abs);
   // `"embed": null` is een bewuste keuze en geen vergissing: geen vectoren, dus
   // alleen trefwoordzoeken. De sectie wéglaten geeft juist de standaard (lokale
@@ -523,6 +540,15 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     if (embed && embed.protocol !== 'openai' && !embedHost) embed.host = host;
   }
 
+  // Waar de index staat. In een container hoort dat een volume te zijn en niet
+  // een pad onder /app: de Dockerfile zet `SITEMIND_DB_PATH=/data/index.db`,
+  // zodat een Kubernetes-deployment één mount op `/data` doet en de config
+  // ongemoeid blijft.
+  const dbPathEnv = readEnv('DB_PATH');
+  if (dbPathEnv !== undefined && !dbPathEnv.trim()) {
+    throw new Error('SITEMIND_DB_PATH is gezet maar leeg; geef een bestandspad (bijvoorbeeld /data/index.db).');
+  }
+
   return {
     title: typeof raw.title === 'string' ? raw.title : DEFAULTS.title,
     subtitle: typeof raw.subtitle === 'string' ? raw.subtitle : DEFAULTS.subtitle,
@@ -534,6 +560,6 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     server,
     answerLanguage:
       typeof raw.answerLanguage === 'string' ? raw.answerLanguage : DEFAULTS.answerLanguage,
-    dbPath: typeof raw.dbPath === 'string' ? raw.dbPath : DEFAULTS.dbPath,
+    dbPath: dbPathEnv?.trim() ?? (typeof raw.dbPath === 'string' ? raw.dbPath : DEFAULTS.dbPath),
   };
 }

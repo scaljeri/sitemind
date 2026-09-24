@@ -258,13 +258,25 @@ export class Store {
       this.db.exec('ALTER TABLE pages ADD COLUMN external_id TEXT');
     }
     this.migratePageIdentity();
+    this.ontdubbelIdentiteiten();
     // Uniek per bron, niet globaal: "PROJ-123" in Jira en "PROJ-123" in een
     // wiki zijn twee dingen. Een partiële index, want NULL betekent "deze bron
     // stuurt geen id" en dat mag zo vaak voorkomen als het wil.
-    this.db.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS pages_source_extid_idx
-       ON pages(source, external_id) WHERE external_id IS NOT NULL`,
-    );
+    try {
+      this.db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS pages_source_extid_idx
+         ON pages(source, external_id) WHERE external_id IS NOT NULL`,
+      );
+    } catch (err) {
+      // Nooit een kale SQLite-regel laten ontsnappen: dit is het pad waar een
+      // bestaande index op omvalt, en dan hoort er een vervolgstap bij.
+      this.db.close();
+      throw new Error(
+        `De index in ${abs} bevat twee items met dezelfde id binnen één bron en kan niet worden ` +
+          `omgezet. Verwijder de index (index.db, index.db-wal en index.db-shm) en push de inhoud ` +
+          `opnieuw. (${(err as Error).message})`,
+      );
+    }
 
     // Een Node zonder FTS5 mag de app niet blokkeren: de semantische helft van
     // het zoeken werkt gewoon, alleen exacte termen wegen dan minder mee.
@@ -280,6 +292,41 @@ export class Store {
   }
 
   /** SQLite kan de oude UNIQUE(url) niet laten vallen zonder de tabel te herbouwen. */
+  /**
+   * Ruimt het spookdubbel op dat de oude `UNIQUE(url)` kon maken.
+   *
+   * Onder die index leverde een hernoemde pagina een tweede rij op: zelfde
+   * `external_id`, andere URL. Dat is precies waarom de identiteit naar
+   * `(source, external_id)` is verhuisd — maar de unieke index die dat
+   * afdwingt faalde dán op die dubbelen. Gemeten: de tabelherbouw committeerde,
+   * de index-aanmaak gooide, en bij de vólgende start zag `migratePageIdentity`
+   * geen `UNIQUE(url)` meer, sloeg over, en faalde identiek. De database was
+   * daarmee permanent onstartbaar.
+   *
+   * De nieuwste rij wint: dat is de versie die de bron het laatst leverde.
+   */
+  private ontdubbelIdentiteiten(): void {
+    const dubbel = this.prepare(
+      `SELECT source, external_id FROM pages WHERE external_id IS NOT NULL
+       GROUP BY source, external_id HAVING COUNT(*) > 1`,
+    ).all() as { source: string; external_id: string }[];
+    if (!dubbel.length) return;
+    let weg = 0;
+    this.transaction(() => {
+      const zelfdeId = this.prepare(
+        `SELECT id FROM pages WHERE source=? AND external_id=? ORDER BY fetched_at DESC, id DESC`,
+      );
+      for (const rij of dubbel) {
+        const ids = zelfdeId.all(rij.source, rij.external_id) as { id: number }[];
+        for (const { id } of ids.slice(1)) { this.deletePage(id); weg++; }
+      }
+    });
+    console.warn(
+      `  ℹ️  ${weg} dubbele pagina('s) opgeruimd: ${dubbel.length} item-id('s) stonden er meer dan\n` +
+        `      één keer in, een restant van de oude URL-identiteit. De nieuwste versie is behouden.`,
+    );
+  }
+
   private migratePageIdentity(): void {
     const indexes = this.prepare('PRAGMA index_list(pages)').all() as { name: string; unique: number }[];
     const globalUrl = indexes.some((index) => {
@@ -307,13 +354,30 @@ export class Store {
     }
   }
 
-  /** Eén duurzame wijzigingsmarkering per pagina; ook de zoekworker ziet die. */
-  private recordChange(pageId: number): void {
+  /**
+   * Er is geschreven, maar geen vector veranderd.
+   *
+   * De zoekworker valt terug op een vólledige cachereset als `PRAGMA
+   * data_version` opschuift terwijl `vectorRevision` gelijk blijft — dat is het
+   * vangnet voor schrijvers buiten de app. Een schrijfactie van ónze kant die
+   * alleen metadata raakt zag er precies zo uit: de tak in
+   * `updatePageMetadata` die enkel `input_hash` bijwerkt committeerde wél maar
+   * markeerde niets, waarna elke vraag tijdens een hervat-run de complete
+   * vectorcache opnieuw van schijf las. Deze bump zegt "ik was het, en er is
+   * niets aan de vectoren veranderd".
+   */
+  private bumpRevision(): number {
     const revision = Number(this.getMeta('vectorRevision') ?? 0) + 1;
     this.setMeta('vectorRevision', String(revision));
+    this.statsCache = null;
+    return revision;
+  }
+
+  /** Eén duurzame wijzigingsmarkering per pagina; ook de zoekworker ziet die. */
+  private recordChange(pageId: number): void {
+    const revision = this.bumpRevision();
     this.prepare(`INSERT INTO vector_changes(page_id, revision) VALUES(?, ?)
       ON CONFLICT(page_id) DO UPDATE SET revision = excluded.revision`).run(pageId, revision);
-    this.statsCache = null;
   }
 
   /**
@@ -577,7 +641,15 @@ export class Store {
       if (!row) return false;
       const changed = row.url !== url || row.source_updated !== updated || row.external_id !== key.externalId;
       if (!changed) {
-        if (inputHash && row.input_hash !== inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
+        if (inputHash && row.input_hash !== inputHash) {
+          this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
+          // Wél markeren, ook al verandert er geen vector: zonder deze bump
+          // schuift `data_version` op terwijl `vectorRevision` gelijk blijft,
+          // en dát leest de zoekworker als "een vreemde schreef" — waarop hij
+          // de héle vectorcache weggooit. Bij een hervat-run over duizenden
+          // ongewijzigde items gebeurt dat per commit.
+          this.bumpRevision();
+        }
         return false;
       }
       if (row.url !== url) {
@@ -591,7 +663,11 @@ export class Store {
       this.prepare('UPDATE pages SET url=?, source_updated=?, external_id=?, fetched_at=? WHERE id=?')
         .run(url, updated, key.externalId ?? row.external_id, Date.now(), row.id);
       if (inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
-      this.recordChange(row.id);
+      // Alleen de anchor-URL's van de fragmenten kunnen hier veranderd zijn; de
+      // vectoren niet. `recordChange` zou die pagina uit de cache gooien, en dat
+      // is precies wat deze functie goedkoop wil houden.
+      if (row.url !== url) this.recordChange(row.id);
+      else this.bumpRevision();
       return true;
     });
   }
@@ -813,13 +889,22 @@ export class Store {
       cache.revision = revision;
       cache.dataVersion = dataVersion;
     }
+    // Vol is klaar: níét evicteren om ruimte te maken.
+    //
+    // De scan hieronder loopt élke zoekactie in `ORDER BY id`, en dat is het
+    // pessimale geval voor LRU. Gemeten met een cache die precies de helft van
+    // de pagina's kon houden: 5% hitrate in plaats van 50%, omdat elke miss
+    // precies de pagina wegwierp die een paar stappen later weer aan de beurt
+    // was. Op schaal (3,3 GB vectoren tegen `vectorCacheMiB: 512`) betekende
+    // dat elke vraag een volledige koude scan, plús de retentie en GC-druk van
+    // een halve gigabyte die niets opleverde.
+    //
+    // Door te behouden wat er staat blijft de kop van de scan permanent
+    // resident en scoort die élke vraag. Ruimte komt vrij via de
+    // revisie-invalidatie hierboven; dát is het enige dat inhoudelijk hoort te
+    // evicteren.
     const save = (id: number, blocks: VectorBlock[], bytes: number) => {
-      while (cache!.bytes + bytes > this.maxVectorCacheBytes && cache!.pages.size) {
-        const oldest = cache!.pages.keys().next().value!;
-        cache!.bytes -= cache!.pages.get(oldest)!.bytes;
-        cache!.pages.delete(oldest);
-      }
-      if (bytes && bytes <= this.maxVectorCacheBytes) {
+      if (bytes && cache!.bytes + bytes <= this.maxVectorCacheBytes) {
         cache!.pages.set(id, { blocks, bytes }); cache!.bytes += bytes;
       }
     };
@@ -873,7 +958,9 @@ export class Store {
       if (hit) {
         // Eerst eerdere ID's afhandelen: gelijke scores houden een stabiele volgorde.
         if (pending.length) { yield* read(pending); pending.length = 0; }
-        if (cache.pages.has(id)) { cache.pages.delete(id); cache.pages.set(id, hit); }
+        // Niet herordenen: de volgorde ís de scanvolgorde, en bij een
+        // sequentiële scan maakt LRU-herordening de cache waardeloos (zie
+        // `save`). De Map blijft dus staan zoals hij gevuld is.
         yield* hit.blocks;
       } else {
         pending.push(id);

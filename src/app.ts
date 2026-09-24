@@ -107,6 +107,10 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
   app.get('/api/status', async () => ({
     index: store.stats(),
     ollama,
+    // Zoeken kan stuk zijn terwijl de index en het model kloppen: de worker
+    // draait apart en kan OOM'en. Zonder dit veld bleef de statusbalk groen bij
+    // een app die geen enkele vraag meer beantwoordde.
+    search: searchWorker.health(),
   }));
 
   /* ---------------- inhoud ontvangen ---------------- */
@@ -140,7 +144,11 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     app.get('/api/upload', async (req, reply) => {
       if (!geautoriseerd(req as never)) return reply.code(401).send({ error: 'Invalid token.' });
       return { sources: store.stats().sources,
-        upload: { fingerprintVersion: 1, maxBytes: cfg.server.maxUploadBytes, maxItems: 1000 } };
+        // `embedConcurrency` erbij: meer gelijktijdige uploads dan embed-slots
+        // leveren geen doorvoer op, alleen wachttijd binnen de deadline van de
+        // client. Het script neemt dit als plafond zolang je zelf niets opgeeft.
+        upload: { fingerprintVersion: 1, maxBytes: cfg.server.maxUploadBytes, maxItems: 1000,
+          embedConcurrency: cfg.server.embedConcurrency } };
     });
 
     app.post('/api/upload/:source/check', async (req, reply) => {
@@ -570,7 +578,25 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     const log = (line: string) => (quiet ? buffer.push(line) : console.log(line));
     const flush = () => buffer.splice(0).forEach((line) => console.log(line));
 
-    ollama = await connect(cfg, (line) => log(`  ${line}`));
+    try {
+      ollama = await connect(cfg, (line) => log(`  ${line}`));
+    } catch (err) {
+      // `connect()` gooit bewust alles door wat géén ModelError is — een bug in
+      // onze eigen code mag niet als "start ollama serve" gepresenteerd worden.
+      // Maar dat mag hem ook niet hier laten ontsnappen: deze functie wordt
+      // vanuit `scheduleReconnect()` met `void` aangeroepen, en een verwerping
+      // daar is een unhandledRejection die het hele proces beëindigt. Bereikbaar
+      // met de standaardinstellingen: de warmup-embed loopt door dezelfde
+      // WorkQueue als de uploads, dus tijdens een bulk-upload geeft hij
+      // `QueueFullError` — geen ModelError.
+      const melding = describe(err).message;
+      log(`\n  ⚠️  Verbinden met de modelserver liep stuk: ${melding}`);
+      log(`      De site blijft bereikbaar; opnieuw proberen elke ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
+      flush();
+      ollama = { ...ollama, ok: false, version: null, message: melding, hint: null };
+      if (!closing) scheduleReconnect();
+      return ollama;
+    }
     if (closing) return ollama;
 
     if (!ollama.ok) {
@@ -625,7 +651,11 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     if (closing || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      void connectOllama({ quiet: true });
+      // Tweede lijn naast de try in `runConnect`: een verwerping hier is een
+      // unhandledRejection, en Node beëindigt daarop het proces.
+      void connectOllama({ quiet: true }).catch((err) => {
+        console.error(`  ⚠️  Achtergrondreconnect faalde: ${describe(err).message}`);
+      });
     }, RECONNECT_INTERVAL_MS);
     reconnectTimer.unref();
   }

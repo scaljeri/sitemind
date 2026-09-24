@@ -264,11 +264,42 @@ standaard 1 MB toe en dat is te weinig voor een lange Confluence-pagina; de
 juiste grens hangt van je inhoud af en niet van de app. De grens geldt voor
 het hele verzoek, ook als dat een array met items bevat.
 
-**De uploader ontdubbelt op `id` én op `url`, en op allebei is het nodig.**
-Hij deed het alleen op `url`, en sinds `id` de identiteit is was dat de
-verkeerde sleutel: twee items met dezelfde `id` vielen samen tot één pagina, de
-eerste verdween, en de run meldde `1 new, 1 updated, 0 failed` — succes dus.
-Gemeten en gerepareerd; er staat een test op beide sleutels.
+**De uploader ontdubbelt op `id`, en alléén op `id`.** Hij deed het ooit op
+`url`, en sinds `id` de identiteit is was dat de verkeerde sleutel: twee items
+met dezelfde `id` vielen samen tot één pagina, de eerste verdween, en de run
+meldde `1 new, 1 updated, 0 failed` — succes dus. Twee ids op één url zijn
+juist toegestaan (de url is metadata), maar het is wél de enige weg waarlangs
+dezelfde inhoud twee keer in de index komt. Daarom weigert het script het niet
+maar telt hij het: `N item(s) share a URL with another id` in de slotregel, per
+item onder `--verbose`. Gemeten: `ITEM-999` met de url van `ITEM-000` gaf twee
+pagina's, allebei citeerbaar. De id-toekenning hoort dus stabiel te zijn in het
+script dat de export maakt.
+
+**Een timeout is geen mislukking, en het script doet daar nu iets mee.**
+Gemeten met de standaardvlaggen (50 per batch, 4 tegelijk, 120 s) op 200
+pagina's van Confluence-formaat tegen één embed-slot: alle vier de verzoeken
+liepen tegen de deadline, de app had er intussen zestig opgeslagen, en het
+script meldde `0 new, 200 failed` met exitcode 1. De app werkt door nadat de
+client opgeeft en commit per item, dus een getimeoute batch staat er
+gedeeltelijk. Twee gevolgen in `scripts/upload.js`:
+
+- Na een timeout gaat die batch langs `POST /api/upload/:source/check`
+  (read-only, vingerafdruk). Wat er staat telt als `skipped` met de reden
+  `stored by the app before the client timed out`, en de slotregel noemt het
+  aantal. De exitcode klopt daarmee weer.
+- `GET /api/upload` meldt `embedConcurrency`, en zonder eigen `--concurrency`
+  neemt het script dat als plafond. Meer gelijktijdige verzoeken dan
+  embed-slots leveren geen doorvoer op (gemeten: 4× parallel 5,4 items/s,
+  2× parallel 7,8 items/s), alleen wachttijd binnen de deadline. Een
+  expliciete vlag wint; de keuze is dan van de gebruiker.
+
+**Ctrl+C in de uploader drukt een samenvatting af.** Zonder handler eindigde
+het proces op een voortgangsbalk, zonder één cijfer over wat er geland was.
+Nu breekt één `AbortController` de lopende verzoeken af (samen met de
+timeout via `AbortSignal.any`), gaat er niets nieuws meer de deur uit, en
+staat er `Interrupted in Ns: … · N item(s) handled, M not sent`, exitcode
+130. Bewust geen lokale staat: de database is de staat en een herhaalde run
+slaat over wat er staat.
 
 **Elk verzoek heeft een deadline.** `AbortSignal.timeout`, standaard 120s,
 instelbaar met `--timeout` of `SITEMIND_TIMEOUT_MS`. Zonder deadline bleef de
@@ -329,7 +360,9 @@ nergens op slaan als gevolg, en zonder één melding. Zet je er een variabele bi
 geef hem dan dezelfde voorrang.
 
 **`data/` is WAL en dus drie bestanden.** `index.db`, `index.db-wal` en
-`index.db-shm`. Alleen de eerste kopiëren terwijl de app draait verliest alles
+`index.db-shm`. In het image staan ze in `/data` (via
+`SITEMIND_DB_PATH=/data/index.db`, búiten `/app`), zodat Kubernetes één
+volumeMount doet en de config niet mee de container in hoeft. Alleen de eerste kopiëren terwijl de app draait verliest alles
 wat nog niet ingecheckt is — gemeten: 80 van 300 pagina's. Netjes afsluiten
 ruimt de WAL op, daarna is `index.db` op zichzelf compleet. Zet je hier ooit een
 backupcommando neer, doe het dan met `VACUUM INTO` of met de app gestopt.
@@ -340,6 +373,14 @@ Daarom staan de `SIGINT`/`SIGTERM`-handlers in `server.ts` **vóór**
 erachter, dan kreeg Ctrl+C in dat hele venster Nodes standaardgedrag: `store.close()`
 draait dan niet en de WAL wordt niet ingecheckt. Zet niets tussen `app.listen()`
 en die lus in wat kan wachten.
+
+Om dezelfde reden start de `Dockerfile` met `tsx` als PID 1 en **niet** met
+`npm start`. Gemeten met `docker stop` (SIGTERM): via npm bleef de WAL staan
+(`index.db` 4 KB, `index.db-wal` 119 KB, exit 1) omdat npm op het signaal
+eindigt vóórdat het kindproces klaar is met afsluiten, en de container daarna
+de rest doodt. `docker run --init` verandert daar niets aan (exit 143, zelfde
+WAL). Met `node_modules/.bin/tsx src/server.ts` draait de handler wél af: één
+`index.db`, geen `-wal`/`-shm`, exit 0. Zet er geen `npm` meer tussen.
 
 **De leeftijdsweging heeft haar middelpunt op 1, en dat is de hele truc.**
 `recencyFactor()` in `search.ts` draait `1 + boost * (2w - 1)` met
@@ -553,6 +594,96 @@ De indexer schrijft dan pagina’s en FTS-fragmenten zonder embeddings, en zowel
 de terminal als de UI zegt dat alleen op trefwoorden wordt gezocht. Valt FTS5 óók weg, dan is er niets meer om mee te
 zoeken en waarschuwt de server apart — elk van de twee alleen is te overleven,
 samen is het een dood product.
+
+**De deadline per verzoek mag het antwoord niet doorknippen.** Een
+fetch-signaal blijft ná de headers aan de body-stream hangen. Gemeten: een
+gezonde stream die elke 100 ms een regel stuurt werd door een deadline van
+500 ms afgekapt na 4 van de 20 stukjes. Bij een chat-antwoord is dat fataal —
+1500 tokens op ~8 tok/s duurt ruim drie minuten tegen `REQUEST_TIMEOUT_MS` van
+120 s — en omdat die fout géén status draagt zette `noteOllamaFailure` de app
+daarna voor élke bezoeker op offline. `metDeadline()` geeft daarom een
+`losKoppelen()` terug, en `post(..., streaming = true)` roept die aan zodra de
+headers binnen zijn; vanaf dat punt bewaakt `IDLE_TIMEOUT_MS` de stilte. Zet
+`streaming` alleen bij de twee `chatStream`-aanroepen, nooit bij `embed` of een
+probe: daar moet de klok de body juist wél dekken.
+
+**De vectorcache mag niet evicteren en niet herordenen.** `loadVectors` scant
+élke zoekactie in `ORDER BY id`, en dat is het pessimale geval voor LRU.
+Gemeten met een cache die de helft van de pagina's kon houden: 5% hitrate in
+plaats van 50%, omdat elke miss precies de pagina wegwierp die een paar stappen
+later weer aan de beurt was. Behouden-wat-er-staat houdt de kop van de scan
+permanent resident. Ruimte komt vrij via de revisie-invalidatie; dát is het
+enige dat inhoudelijk hoort te evicteren.
+
+**`bumpRevision()` naast `recordChange()`, en dat verschil is geen detail.** De
+zoekworker reset de héle cache als `PRAGMA data_version` opschuift terwijl
+`vectorRevision` gelijk blijft — het vangnet voor schrijvers buiten de app. Een
+schrijfactie van onszelf die alleen metadata raakt zag er precies zo uit: de
+tak in `updatePageMetadata` die enkel `input_hash` bijwerkte markeerde niets,
+waarna elke vraag tijdens een hervat-run de complete cache opnieuw van schijf
+las. Raak je vectoren aan, gebruik `recordChange`; raak je alleen metadata aan,
+gebruik `bumpRevision`.
+
+**Een onafgevangen verwerping beëindigt het proces.** `connect()` gooit bewust
+alles door wat géén `ModelError` is, en `scheduleReconnect()` roept
+`connectOllama()` met `void` aan. Bereikbaar met de standaardinstellingen: de
+warmup-embed loopt door dezelfde WorkQueue als de uploads, dus tijdens een
+bulk-upload geeft hij `QueueFullError` — geen `ModelError`. `runConnect` vangt
+daarom álles af en plant een herkansing, `scheduleReconnect` heeft een tweede
+`.catch`, en `server.ts` doet `connectModels()` zonder `await` mét een
+`.catch`. Haal geen van die drie weg: het proces stopt dan zonder dat de
+`onClose`-hook draait, en dus met een niet-ingecheckte WAL.
+
+**Een gestorven zoekworker start opnieuw, en `/api/status` zegt het.** `stopped`
+werd gezet en nooit gewist, dus elke vraag faalde de rest van de procesduur
+terwijl de statusbalk groen bleef — die leest de store op de hoofdthread. De
+worker draagt de vectormatrices, dus OOM is hier het waarschijnlijkste einde en
+juist dát is herstelbaar. `SearchWorker.health()` hangt onder `search` in
+`/api/status`; in Kubernetes hoort de livenessProbe daarnaar te kijken.
+
+**De inhoud van een passage staat tussen een hek.** `hit.text` ging rauw de
+prompt in met `\n\n` als enige scheiding, dus wie in de bron mag schrijven kon
+een volgende, niet-bestaande passage nabootsen: eigen nummer, eigen `Source:`,
+een datum nieuwer dan elke echte pagina, en een eigen `URL:`. Citeerde het
+model dat verzonnen nummer, dan koppelde `buildCitations` het aan een échte
+pagina. `passageHek()` maakt per verzoek een onraadbare markering; `excerpt()`
+zet hem om de inhoud en `CONTEXT_INTRO` legt uit wat hij betekent. De
+budgetboekhouding blijft kloppen omdat `selectContext` dezelfde `excerpt()`
+gebruikt voor de overhead — geef het hek dus mee aan allebei.
+
+**De tokenschatting rekent dubbel bij veel interpunctie.** ~3 bytes per token
+geldt voor lopende tekst; gemeten bovengrenzen zijn 2,68 voor een
+markdown-tabel, 2,09 voor een id-lijst en 1,89 voor geminificeerde JSON — exact
+wat een Confluence- of Jira-export oplevert. Onderschatten kost de systeemprompt
+(Ollama kapt vooraan af, vLLM weigert met HTTP 400); overschatten kost één
+fragment. Zie `tokenKosten()`; de afkaptak gebruikt dezelfde maat.
+
+**`detecteerFormat` scheidt blok- van inline-tags, en kijkt langs code heen.**
+Blok-tags schrijf je niet per ongeluk in markdown en beslissen meteen. `<br>`,
+`<a>`, `<b>` en `<code>` komen juist wél in markdown voor: een `<br>` in een
+tabelcel is de gangbare truc voor een regeleinde. Eén gezamenlijke lijst liet
+een Jira-export als `html` lezen, waarna de koppen verdwenen, `heading` leeg
+bleef en de chunker op lengte knipte in plaats van op sectie. Code wordt eerst
+gestript, want op een documentatiesite is schrijven *over* `<div>` gewoon.
+
+**`KOP_ANKER` mag inline-opmaak bevatten.** Met `[^<]` stopte de match bij de
+eerste inline tag: `## Comment — **De Vries** {#comment-1}` kreeg geen `id`
+(dus de verwijzing landde op de paginatop) én `{#comment-1}` bleef letterlijk
+in de koptekst staan, en kwam zo in `chunks.heading`, in FTS én in de
+embedding. De waarschuwing blijft gelden: niet `[\s\S]`, maar een negatieve
+vooruitblik op een kopgrens.
+
+**De ontdubbeling in `chunkPage` kijkt naar kop én anchor, niet alleen naar
+tekst.** Koppen zijn geen blok, dus twee secties met dezelfde zin stonden pal
+naast elkaar in `page.blocks`. Gemeten: "Windows → Niet ondersteund" gevolgd
+door "Linux → Niet ondersteund" liet de hele Linux-sectie verdwijnen, waarna
+een vraag over Linux het Windows-fragment mét bronvermelding opleverde.
+
+**Onbekende sleutels zijn óók op topniveau een fout.** `mergeSection` weigert ze
+binnen een sectie; `loadConfig` las het topniveau met de hand uit en
+controleerde niets. `"serach": { "topK": 20 }` laadde zonder één woord, en
+`"dbpath"` met een kleine p zette de index stil terug op het standaardpad in
+plaats van op het volume.
 
 **De system-role is niet universeel.** Gemma-achtige chat-templates weigeren
 hem met HTTP 400 vanuit de Jinja-template. `provider.ts` probeert het één keer,

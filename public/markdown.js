@@ -77,7 +77,18 @@ function tableRow(line) {
     .map((c) => c.trim());
 }
 
-export function renderMarkdown(markdown, sourceCount = 0) {
+/**
+ * Hoeveel `>`-niveaus we nog als blockquote renderen.
+ *
+ * Elk niveau is een recursieve aanroep. Gemeten: 8000 geneste `>` gooit
+ * `RangeError: Maximum call stack size exceeded` (500 en 2000 gaan goed). Een
+ * klein model dat in een herhaallus `>>>>…` uitspuugt is precies dat geval, en
+ * die fout sloopte in `finish()` de hele nabewerking. Voorbij deze diepte
+ * rendert de inhoud als gewone tekst.
+ */
+const MAX_QUOTE_DIEPTE = 50;
+
+export function renderMarkdown(markdown, sourceCount = 0, diepte = 0) {
   const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
   const html = [];
   let i = 0;
@@ -121,7 +132,12 @@ export function renderMarkdown(markdown, sourceCount = 0) {
     if (/^\s*>/.test(line)) {
       const body = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/, ''));
-      html.push(`<blockquote>${renderMarkdown(body.join('\n'), sourceCount)}</blockquote>`);
+      const inhoud = body.join('\n');
+      html.push(
+        diepte >= MAX_QUOTE_DIEPTE
+          ? `<blockquote><p>${escapeHtml(inhoud)}</p></blockquote>`
+          : `<blockquote>${renderMarkdown(inhoud, sourceCount, diepte + 1)}</blockquote>`,
+      );
       continue;
     }
 

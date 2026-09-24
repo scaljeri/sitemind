@@ -24,6 +24,7 @@ import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // `.env` is optional: everything can also come from a flag or the environment.
 // The `?.` only covers an old Node without this function — a missing file throws
@@ -50,7 +51,10 @@ Usage: node scripts/upload.js [--source <id>] [path] [options]
                    it finds a broken item 3000 at item 3000.
   --force          Reprocess everything, including unchanged items.
   --batch-size <n> Items per request (default 50, maximum 1000).
-  --concurrency <n> Concurrent requests (default 4, maximum 32).
+  --concurrency <n> Concurrent requests (default 4, maximum 32). Without this
+                   flag the app's number of embedding slots is the ceiling:
+                   extra requests only queue behind the model and eat into
+                   the deadline.
   --batch-bytes <n> Target maximum JSON bytes per request (default 1048576).
                    A larger individual item is sent alone.
   --no-check       Send bodies even when fingerprint checks are supported.
@@ -94,6 +98,7 @@ function parseArgs(argv) {
       const maximum = arg === '--batch-size' ? 1000 : arg === '--concurrency' ? 32 : Number.MAX_SAFE_INTEGER;
       if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${arg} expects an integer from 1 to ${maximum}.`);
       args[arg === '--batch-size' ? 'batchSize' : arg === '--concurrency' ? 'concurrency' : 'batchBytes'] = value;
+      if (arg === '--concurrency') args.concurrencyExplicit = true;
     }
     else if (arg === '--timeout') {
       args.timeoutMs = Number(next()) * 1000;
@@ -139,7 +144,7 @@ function reader() {
 
 async function ask(text, fallback) {
   const suffix = fallback ? ` [${fallback}]` : '';
-  const answer = (await reader().question(`${text}${suffix}: `)).trim();
+  const answer = (await reader().question(`${text}${suffix}: `, { signal: interrupt.signal })).trim();
   return answer || fallback || '';
 }
 
@@ -155,7 +160,7 @@ async function askSecret(text, fallback) {
   const original = output.write.bind(output);
   let masking = false;
   output.write = (chunk, ...rest) => (masking ? true : original(chunk, ...rest));
-  const promise = r.question(`${text}: `);
+  const promise = r.question(`${text}: `, { signal: interrupt.signal });
   masking = true;
   try {
     return (await promise).trim();
@@ -270,8 +275,19 @@ async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
 }
 
 async function* jsonItems(file) {
+  interrupt.signal.throwIfAborted();
   const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: 64 * 1024 });
-  try { yield* parseJsonItems(stream); } finally { stream.destroy(); }
+  const iterator = stream[Symbol.asyncIterator]();
+  async function* chunks() {
+    for (;;) {
+      // destroy() alone cannot unblock a FIFO still waiting in open/read.
+      // Stop waiting ourselves so main can print its summary and exit.
+      const next = await abortable(iterator.next(), interrupt.signal);
+      if (next.done) return;
+      yield next.value;
+    }
+  }
+  try { yield* parseJsonItems(chunks()); } finally { stream.destroy(); }
 }
 
 /** Count entries, not files; discard each document immediately after counting. */
@@ -280,14 +296,17 @@ async function countItems(files, countable, onProgress, errors = new Map()) {
   let next = 0, scanned = 0;
   onProgress(0, files.length);
   await Promise.all(Array.from({ length: Math.min(4, files.length) }, async () => {
-    while (next < files.length) {
+    while (next < files.length && !interrupted) {
       const file = files[next++];
       if (countable.has(file)) {
         try {
           let count = 0;
           for await (const _item of jsonItems(file)) count++;
           sizes.set(file, count);
-        } catch (err) { sizes.set(file, 1); errors.set(file, `cannot read JSON: ${err.message}`); } // An unreadable/malformed file is one failed input.
+        } catch (err) {
+          if (interrupted) return;
+          sizes.set(file, 1); errors.set(file, `cannot read JSON: ${err.message}`);
+        } // An unreadable/malformed file is one failed input.
       }
       onProgress(++scanned, files.length);
     }
@@ -304,7 +323,7 @@ async function countItems(files, countable, onProgress, errors = new Map()) {
  * this stays a few tens of megabytes at 200.000 items.
  */
 function newSeen() {
-  return { id: new Map() };
+  return { id: new Map(), url: new Map() };
 }
 
 /**
@@ -327,9 +346,16 @@ async function* readOneFile(file, abs, seen, priorError) {
         continue;
       }
       seen.id.set(item.id, where);
-      yield { where, item };
+      // Two ids on one URL are accepted (the URL is metadata), but it is the
+      // one way duplicate content gets in, so say so instead of staying quiet.
+      const sameUrl = seen.url.get(item.url);
+      if (sameUrl === undefined) seen.url.set(item.url, { id: item.id, where });
+      yield { where, item, warning: sameUrl && sameUrl.id !== item.id
+        ? `shares its URL with id "${sameUrl.id}" (${sameUrl.where}); both become separate pages` : undefined };
     }
-  } catch (err) { yield { where: name, reason: `cannot read JSON: ${err.message}` }; }
+  } catch (err) {
+    if (!interrupted) yield { where: name, reason: `cannot read JSON: ${err.message}` };
+  }
 }
 
 /**
@@ -377,7 +403,31 @@ function validate(item) {
 
 const BACKOFF = [1000, 3000, 8000];
 const DEFAULT_TIMEOUT_MS = 120_000;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms) => delay(ms, undefined, { signal: interrupt.signal }).catch((err) => {
+  if (!interrupted) throw err;
+});
+
+/**
+ * Ctrl+C. One controller for the whole run: reading stops, in-flight requests
+ * are aborted, and the summary so far is printed. Nothing is saved locally —
+ * the database is the state, and a rerun resumes from it.
+ */
+const interrupt = new AbortController();
+let interrupted = false;
+process.once('SIGINT', () => { interrupted = true; interrupt.abort(new Error('interrupted')); });
+
+/** A per-request deadline that also ends on Ctrl+C. */
+const deadline = (timeoutMs) => AbortSignal.any([AbortSignal.timeout(timeoutMs), interrupt.signal]);
+
+/** Cancel a wait even when the underlying filesystem operation cannot stop. */
+function abortable(work, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
 
 function retryDelay(res, attempt) {
   const value = res?.headers.get('retry-after');
@@ -392,22 +442,25 @@ function fingerprint(item) {
 
 async function sendBatch(base, source, token, entries, force, timeoutMs, metrics) {
   const url = `${base}/api/upload/${encodeURIComponent(source)}${force ? '?force=1' : ''}`;
-  const failed = (reason) => entries.map(({ item }) => ({ id: item.id, status: 'failed', reason }));
+  const failed = (reason, extra = {}) => entries.map(({ item }) => ({ id: item.id, status: 'failed', reason, ...extra }));
   const payload = JSON.stringify(entries.length === 1 ? entries[0].item : entries.map((e) => e.item));
   for (let attempt = 0; ; attempt++) {
+    if (interrupted) return failed('interrupted before the app answered', { interrupted: true });
     let res, body;
     try {
       metrics.requests++; metrics.bytes += Buffer.byteLength(payload);
       res = await fetch(url, {
         method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: payload, signal: AbortSignal.timeout(timeoutMs),
+        body: payload, signal: deadline(timeoutMs),
       });
       // The deadline also covers a response that sends headers and then stalls.
       const raw = await res.text();
       try { body = JSON.parse(raw); } catch { body = null; }
     } catch (err) {
+      if (interrupted) return failed('interrupted before the app answered', { interrupted: true });
       if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-        return failed(`timed out after ${Math.round(timeoutMs / 1000)}s; rerun to resume completed items`);
+        // The app may well have stored part of this batch; the caller checks.
+        return failed(`timed out after ${Math.round(timeoutMs / 1000)}s; rerun to resume completed items`, { timedOut: true });
       }
       if (attempt >= BACKOFF.length) return failed(`network or response error: ${err.message}`);
       metrics.retries++; await sleep(retryDelay(null, attempt)); continue;
@@ -439,7 +492,7 @@ async function checkBatch(base, source, token, entries, timeoutMs, metrics) {
     metrics.requests++; metrics.bytes += Buffer.byteLength(payload);
     const response = await fetch(`${base}/api/upload/${encodeURIComponent(source)}/check`, {
       method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: payload, signal: AbortSignal.timeout(timeoutMs),
+      body: payload, signal: deadline(timeoutMs),
     });
     const body = await response.json();
     if (!response.ok || !Array.isArray(body.results)) return new Set();
@@ -455,9 +508,11 @@ class BatchUploader {
   timer = null;
   constructor(options, processBatch) { this.options = options; this.processBatch = processBatch; }
   async add(entry) {
+    if (interrupted) return;
     const bytes = Buffer.byteLength(JSON.stringify(entry.item));
     while (this.buffer.length && (this.buffer.length >= this.options.batchSize || this.bytes + bytes + 1 > this.options.batchBytes)) {
       if (!this.flush()) await Promise.race(this.running);
+      if (interrupted) return;
     }
     this.buffer.push(entry); this.bytes += bytes + 1;
     if (this.buffer.length >= this.options.batchSize || this.bytes >= this.options.batchBytes) this.flush();
@@ -465,6 +520,11 @@ class BatchUploader {
     if (!this.timer && this.buffer.length) this.timer = setTimeout(() => { this.timer = null; this.flush(); }, 25);
   }
   flush() {
+    if (interrupted) {
+      clearTimeout(this.timer); this.timer = null;
+      this.buffer = []; this.bytes = 2;
+      return true;
+    }
     if (!this.buffer.length) return true;
     if (this.running.size >= this.options.concurrency) return false;
     clearTimeout(this.timer); this.timer = null;
@@ -475,6 +535,8 @@ class BatchUploader {
   }
   async finish() {
     clearTimeout(this.timer); this.timer = null;
+    // After Ctrl+C nothing new goes out; only what is in flight gets to settle.
+    if (interrupted) this.buffer = [];
     while (this.buffer.length || this.running.size) {
       this.flush();
       if (this.running.size) await Promise.race(this.running);
@@ -596,7 +658,7 @@ async function main() {
   // token surfaces before you have filled everything in, instead of at item 1.
   let sources, capabilities;
   try {
-    const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(args.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
+    const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` }, signal: deadline(args.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
     if (res.status === 401) throw new Error('the token is not accepted');
     if (res.status === 404) {
       throw new Error(
@@ -637,6 +699,17 @@ async function main() {
     );
   }
 
+  // More requests than the app has embedding slots add no throughput: they
+  // queue behind the model and spend the deadline waiting. Measured with one
+  // slot: four concurrent batches of fifty pages all timed out while sixty
+  // pages had in fact been stored. An explicit --concurrency still wins.
+  let concurrencyNote = null;
+  const slots = capabilities?.embedConcurrency;
+  if (!args.concurrencyExplicit && Number.isInteger(slots) && slots > 0 && slots < args.concurrency) {
+    args.concurrency = slots;
+    concurrencyNote = `  Concurrency set to ${slots}: the app embeds ${slots} batch(es) at a time; more would only queue. Pass --concurrency to override.`;
+  }
+
   let path = args.paths[0];
   if (!path) {
     if (!interactive) require_('', 'The path to the items', 'a file or folder as an argument');
@@ -651,6 +724,7 @@ async function main() {
     return 1;
   }
   if (!args.quiet) console.log(`\n  ${files.length} file(s) found`);
+  if (!args.quiet && concurrencyNote) console.log(concurrencyNote);
 
   if (interactive && !args.yes && !args.dryRun) {
     const yes = await ask(
@@ -684,13 +758,22 @@ async function main() {
   let rejectedCount = 0;
   let defaulted = 0;
   let ownFormat = 0;
+  let sharedUrls = 0;
+  /** Read but never answered because of Ctrl+C; these are not failures. */
+  let notSent = 0;
+  let recovered = 0;
+  /** Items that stayed failed because the request timed out; they steer the hint below. */
+  let timedOut = 0;
 
   const tick = () => display.update(args.dryRun ? read + rejectedCount : STATUSES.reduce((sum, key) => sum + counts[key], 0), totalItems, counts);
   tick();
   const metrics = { requests: 0, bytes: 0, retries: 0, queueMs: 0, extractMs: 0, embedMs: 0, storeMs: 0, embeddedChunks: 0, reusedChunks: 0 };
   const record = ({ where, item }, outcome) => {
+    if (outcome.interrupted) { notSent++; return; }
     const status = STATUSES.includes(outcome.status) ? outcome.status : 'failed';
     counts[status]++;
+    if (outcome.recovered) recovered++;
+    if (outcome.timedOut && status === 'failed') timedOut++;
     if (status === 'failed') failures.push({ where, url: item.url, reason: outcome.reason ?? '(no reason given)' });
     if (outcome.detectedFormat) guessed[outcome.detectedFormat] = (guessed[outcome.detectedFormat] ?? 0) + 1;
     for (const key of ['extractMs', 'embedMs', 'storeMs']) metrics[key] += outcome.timings?.[key] ?? 0;
@@ -711,13 +794,27 @@ async function main() {
       batch.filter((e) => skipped.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
       if (needed.length) {
         const outcomes = await sendBatch(base, source, token, needed, args.force, timeoutMs, metrics);
+        // Items may have committed before cancellation. A fingerprint proves
+        // the content is present, but cannot prove --force reprocessed it.
+        const timedOut = needed.filter((_e, i) => outcomes[i].timedOut);
+        if (timedOut.length && !args.force && !interrupted && capabilities?.fingerprintVersion === 1) {
+          const stored = await checkBatch(base, source, token, timedOut, timeoutMs, metrics);
+          needed.forEach((e, i) => {
+            if (outcomes[i].timedOut && stored.has(e.item.id)) {
+              outcomes[i] = { id: e.item.id, status: 'skipped', recovered: true,
+                reason: 'stored by the app before the client timed out; verified by fingerprint' };
+            }
+          });
+        }
         needed.forEach((e, i) => complete(e, outcomes[i]));
       }
     } catch (error) { unfinished.forEach((e) => complete(e, { status: 'failed', reason: error.message })); }
   });
   for (const file of files) {
+    if (interrupted) break;
     let actual = 0;
     for await (const entry of readOneFile(file, abs, seen, fileErrors.get(file))) {
+      if (interrupted) break;
       actual++;
       if (entry.reason) {
         rejectedCount++; counts.failed++;
@@ -725,6 +822,10 @@ async function main() {
         if (args.verbose) display.log(`   ✗ ${entry.where}: ${entry.reason}`);
       } else {
         read++;
+        if (entry.warning) {
+          sharedUrls++;
+          if (args.verbose) display.log(`   ! ${entry.where}: ${entry.item.id} ${entry.warning}`);
+        }
         if (entry.item.format === undefined) {
           if (args.format) { entry.item.format = args.format; defaulted++; }
         } else if (args.format) ownFormat++;
@@ -732,6 +833,7 @@ async function main() {
       }
       tick();
     }
+    if (interrupted) break;
     if (totalItems !== null) totalItems += actual - sizes.get(file);
     sizes.set(file, actual);
     if (totalItems === null && sizes.size === files.length) totalItems = [...sizes.values()].reduce((sum, n) => sum + n, 0);
@@ -748,13 +850,13 @@ async function main() {
     );
   }
 
-  if (!read) {
+  if (!read && !interrupted) {
     for (const f of failures) console.log(`   ✗ ${f.where}: ${f.reason}`);
     console.log(`\n  Nothing to send: ${files.length} file(s) held no usable item.\n`);
     return 1;
   }
 
-  if (args.dryRun) {
+  if (args.dryRun && !interrupted) {
     for (const f of failures) console.log(`   ✗ ${f.where}: ${f.reason}`);
     console.log(
       `\n  --dry-run: ${read} item(s) read and validated` +
@@ -766,12 +868,29 @@ async function main() {
 
   const elapsed = Math.max(0.001, (Date.now() - started) / 1000);
   const seconds = Math.round(elapsed);
+  const handled = STATUSES.reduce((sum, key) => sum + counts[key], 0);
   console.log(
-    `\n  Done in ${seconds}s: ${counts.new} new, ${counts.updated} updated, ` +
+    `\n  ${interrupted ? 'Interrupted' : 'Done'} in ${seconds}s: ${counts.new} new, ${counts.updated} updated, ` +
       `${counts.skipped} skipped, ${counts.failed} failed` +
       (rejectedCount ? ` (${rejectedCount} rejected before sending)` : '') +
       '.',
   );
+  if (interrupted) {
+    const remaining = totalItems === null ? `${notSent}+` : String(Math.max(notSent, totalItems - handled));
+    console.log(`  ${handled} item(s) handled, ${remaining} not sent. Rerun the same command to resume; what is stored is skipped.`);
+  }
+  if (recovered) {
+    console.log(`  ${recovered} item(s) had timed out on the client but were stored by the app; counted as skipped.`);
+  }
+  // Measured: fifty Confluence-sized pages per request against a CPU embedder
+  // need minutes, and the deadline is per request. Say which knobs exist
+  // instead of leaving "timed out" as the whole diagnosis.
+  if (timedOut) {
+    console.log(`  ${timedOut} item(s) timed out; completion could not be verified. The deadline is per request: lower --batch-size (now ${args.batchSize}) or raise --timeout (now ${Math.round(timeoutMs / 1000)}s), then rerun${args.force ? ' with --force' : ''}.`);
+  }
+  if (sharedUrls) {
+    console.log(`  ${sharedUrls} item(s) share a URL with another id; each id is its own page. Check the export if that is not intended.`);
+  }
   console.log(`  ${(STATUSES.reduce((sum, key) => sum + counts[key], 0) / elapsed).toFixed(1)} items/s · ${metrics.requests} requests · ${(metrics.bytes / 1048576).toFixed(2)} MiB sent · ${metrics.retries} retries`);
   if (metrics.embeddedChunks || metrics.reusedChunks) {
     console.log(`  Chunks: ${metrics.embeddedChunks} embedded, ${metrics.reusedChunks} reused`);
@@ -780,7 +899,7 @@ async function main() {
   // Nothing new and nothing failed means this source was already complete. That
   // is not the same as "nothing happened", and the difference has to be visible
   // — otherwise a successful resume looks like an upload that does not work.
-  if (counts.new === 0 && counts.updated === 0 && counts.failed === 0 && counts.skipped > 0) {
+  if (counts.new === 0 && counts.updated === 0 && counts.failed === 0 && counts.skipped > 0 && !recovered) {
     console.log('  Everything was already there; nothing needed reprocessing.');
   }
   const guessedTotal = Object.values(guessed).reduce((a, b) => a + b, 0);
@@ -796,6 +915,7 @@ async function main() {
   for (const f of failures) console.log(`   ✗ ${f.where}${f.url ? ` (${f.url})` : ''}: ${f.reason}`);
   console.log('');
 
+  if (interrupted) return 130;
   return counts.failed || rejectedCount ? 1 : 0;
 }
 
@@ -806,6 +926,10 @@ main()
   })
   .catch((err) => {
     rl?.close();
+    if (interrupted) {
+      console.log('\n  Interrupted before uploading. Rerun the same command to resume.\n');
+      process.exit(130);
+    }
     console.error(`\n  ${err.message}\n`);
     process.exit(1);
   });

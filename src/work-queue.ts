@@ -11,6 +11,17 @@ export class WorkQueue {
 
   constructor(private readonly concurrency: number, private readonly capacity: number) {}
 
+  /**
+   * De capaciteitsgrens kijkt bewust naar het áántal wachtenden en niet naar
+   * hun prioriteit: de grens is er om geheugen te begrenzen, en verdringen zou
+   * een wachtende alsnog laten falen ná de toezegging.
+   *
+   * Dat is geen uitholling van de voorrang. De embed-batcher begrenst zichzelf
+   * al op `embedConcurrency` gelijktijdige `embed()`-aanroepen, en dat is exact
+   * de `concurrency` van deze wachtrij — documentbatches komen dus nooit in de
+   * wachtrij terecht, hoeveel uploads er ook gelijktijdig lopen. De sortering
+   * hieronder regelt de voorrang voor de gevallen die er wél in staan.
+   */
   run<T>(work: () => Promise<T>, signal?: AbortSignal, priority = 0): Promise<T> {
     signal?.throwIfAborted();
     if (this.active >= this.concurrency && this.waiting.length >= this.capacity) {

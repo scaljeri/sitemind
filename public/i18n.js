@@ -22,17 +22,6 @@ export const TALEN = [
 
 export const STANDAARDTAAL = 'nl';
 
-/**
- * De naam die in de prompt naar het model gaat. Engels, want de rest van de
- * systeemprompt is dat ook en kleine modellen volgen dat merkbaar beter.
- */
-export const PROMPTTAAL = {
-  nl: 'Dutch',
-  en: 'English',
-  de: 'German',
-  fr: 'French',
-  es: 'Spanish',
-};
 
 const TEKSTEN = {
   nl: {
@@ -67,7 +56,6 @@ const TEKSTEN = {
     'server.stil': 'De server reageert nog niet; herlaad de pagina zo meteen.',
     'stats.titel': 'Statistieken',
     'sluiten': 'Sluiten',
-    'stats.totaal': 'Totaal',
     'stats.bronnen': 'Bronnen',
     'stats.pagina': "Pagina's",
     'stats.fragmenten': 'Fragmenten',
@@ -129,7 +117,6 @@ const TEKSTEN = {
     'server.stil': 'The server is not responding yet; reload the page in a moment.',
     'stats.titel': 'Statistics',
     'sluiten': 'Close',
-    'stats.totaal': 'Total',
     'stats.bronnen': 'Sources',
     'stats.pagina': 'Pages',
     'stats.fragmenten': 'Chunks',
@@ -191,7 +178,6 @@ const TEKSTEN = {
     'server.stil': 'Der Server antwortet noch nicht; lade die Seite gleich neu.',
     'stats.titel': 'Statistiken',
     'sluiten': 'Schließen',
-    'stats.totaal': 'Gesamt',
     'stats.bronnen': 'Quellen',
     'stats.pagina': 'Seiten',
     'stats.fragmenten': 'Fragmente',
@@ -236,7 +222,7 @@ const TEKSTEN = {
     'antwoord.bezig': 'Rédaction de la réponse…',
     'antwoord.label': 'Réponse',
     'pagina.bezig': 'Construction de la page…',
-    'gebruikt': 'Pages used',
+    'gebruikt': 'Pages utilisées',
     'gebruikt.voet': 'Cette page a été composée à partir des pages ci-dessus.',
     'bronnen.refs': 'Vous préférez la réponse brute avec les sources ?',
     'kopieer': 'Copier la réponse',
@@ -253,7 +239,6 @@ const TEKSTEN = {
     'server.stil': 'Le serveur ne répond pas encore ; rechargez la page dans un instant.',
     'stats.titel': 'Statistiques',
     'sluiten': 'Fermer',
-    'stats.totaal': 'Total',
     'stats.bronnen': 'Sources',
     'stats.pagina': 'Pages',
     'stats.fragmenten': 'Fragments',
@@ -315,7 +300,6 @@ const TEKSTEN = {
     'server.stil': 'El servidor aún no responde; recarga la página en un momento.',
     'stats.titel': 'Estadísticas',
     'sluiten': 'Cerrar',
-    'stats.totaal': 'Total',
     'stats.bronnen': 'Fuentes',
     'stats.pagina': 'Páginas',
     'stats.fragmenten': 'Fragmentos',

@@ -16,8 +16,6 @@ const els = {
   sources: $('[data-field="sources"]'),
   sourcesTitle: $('[data-field="sources-title"]'),
   error: $('[data-field="error"]'),
-  indexing: $('[data-field="indexing"]'),
-  indexingText: $('[data-field="indexing-text"]'),
   pill: $('[data-field="index-pill"]'),
   answerStatus: $('[data-field="answer-status"]'),
   offline: $('[data-field="offline"]'),
@@ -26,7 +24,6 @@ const els = {
   page: $('[data-field="page"]'),
   pageStatus: $('[data-field="page-status"]'),
   pageFoot: $('[data-field="page-foot"]'),
-  reindexNote: $('[data-field="reindex-note"]'),
   pageSources: $('[data-field="page-sources"]'),
   pageError: $('[data-field="page-error"]'),
   refsLink: $('[data-field="refs-link"]'),
@@ -95,7 +92,11 @@ function currentQuery() {
  */
 function currentMode() {
   const params = new URLSearchParams(location.search);
-  if (params.get('refs') === 'true') return 'refs';
+  // Beide vormen, net als `parseMode` in src/answer.ts. Kende de client alleen
+  // `?refs=true`, dan bleef `state.mode === currentMode()` op een `?mode=refs`-
+  // link permanent onwaar — en dan stelde élke terug- of vooruit-klik de hele
+  // vraag opnieuw aan het model. Precies wat die wachter moest voorkomen.
+  if (params.get('refs') === 'true' || params.get('mode') === 'refs') return 'refs';
   return 'page';
 }
 
@@ -292,10 +293,20 @@ function finish(stream, complete = true) {
   els.body.dataset.busy = 'false';
   clearTimeout(renderTimer);
   renderTimer = null;
-  renderAnswer();
-  // Nu pas: het antwoord groeit niet meer, dus wat hieronder komt blijft staan
-  // waar het neergezet wordt.
+  // Bronnen vóór het antwoord, en het renderen apart afgeschermd. Stond
+  // `renderAnswer()` ervóór en gooide die, dan bleef álles hieronder liggen:
+  // geen bronnenlijst, `aria-busy` op "true", geen kopieerknop. Elke `[n]` in
+  // het antwoord wees dan naar een `#bron-N` die niet bestond. Eén kapot
+  // antwoord is acceptabel; een antwoord zonder herkomst niet.
+  //
+  // Het antwoord groeit niet meer, dus de lijst blijft staan waar hij komt.
   renderCitations(state.citations);
+  try {
+    renderAnswer();
+  } catch (err) {
+    console.error(err);
+    showError(vert('fout.intern'));
+  }
 
   const count = state.citations.length;
   els.answer.setAttribute('aria-busy', 'false');

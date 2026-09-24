@@ -91,6 +91,12 @@ export async function testReview(check: Check) {
     catch (err) { check(name, false, (err as Error).stack); }
   };
   try {
+    await run('GET /api/upload meldt het aantal embed-slots als plafond voor de uploader', async () => {
+      const info = (await app.inject({ method: 'GET', url: '/api/upload', headers })).json();
+      assert.equal(info.upload.embedConcurrency, cfg.server.embedConcurrency);
+      assert.equal(info.upload.fingerprintVersion, 1);
+    });
+
     await run('HTTP-upload: dezelfde URL in twee bronnen blijft twee items', async () => {
       assert.equal((await upload('a', item())).new, 1);
       assert.equal((await upload('b', item())).new, 1);
@@ -179,6 +185,32 @@ export async function testReview(check: Check) {
       const verify = new DatabaseSync(path);
       assert.equal(verify.prepare('PRAGMA foreign_key_check').all().length, 0);
       verify.close();
+    });
+    await run('Migratie overleeft het dubbel dat UNIQUE(url) zelf maakte', async () => {
+      // Onder de oude index leverde een hernoemde pagina een twééde rij op met
+      // dezelfde external_id. De unieke index die de nieuwe identiteit afdwingt
+      // struikelde daarover: de tabelherbouw committeerde, de index-aanmaak
+      // gooide, en bij de volgende start zag de migratie geen UNIQUE(url) meer
+      // en faalde identiek — permanent onstartbaar.
+      const path = join(dir, 'legacy-dubbel.db');
+      const db = new DatabaseSync(path);
+      db.exec(`CREATE TABLE pages(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,source TEXT NOT NULL,
+        title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',language TEXT,fetched_at INTEGER NOT NULL,
+        embed_model TEXT NOT NULL DEFAULT '',source_updated INTEGER,content_hash TEXT,external_id TEXT);
+        CREATE TABLE chunks(id INTEGER PRIMARY KEY,page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,heading TEXT NOT NULL DEFAULT '',anchor_url TEXT NOT NULL,text TEXT NOT NULL,embedding BLOB);
+        INSERT INTO pages VALUES(1,'https://example.test/oud','a','Oude titel','','nl',100,'embed',null,null,'PROJ-1');
+        INSERT INTO pages VALUES(2,'https://example.test/nieuw','a','Nieuwe titel','','nl',200,'embed',null,null,'PROJ-1');`);
+      db.close();
+      // Twee keer openen: de tweede beurt bewijst dat het niet half bleef staan.
+      for (const beurt of [1, 2]) {
+        const store = new Store(path);
+        try {
+          assert.equal(store.stats().pages, 1, `beurt ${beurt}`);
+          // De nieuwste rij wint; dat is wat de bron het laatst leverde.
+          assert.equal(store.pageState({ source: 'a', externalId: 'PROJ-1' })?.url, 'https://example.test/nieuw');
+        } finally { store.close(); }
+      }
     });
     await run('Zoekworker ziet wijzigingen en verwijderingen zonder herstart', async () => {
       const worker = new SearchWorker(cfg);

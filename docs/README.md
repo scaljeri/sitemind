@@ -108,8 +108,16 @@ too small for a long Confluence page. Raise it in `sitemind.config.json`:
 HTTP 413 splits a batch automatically. An individual item over the limit is
 reported as a failure. HTTP 429 and 5xx receive bounded retries, respecting
 `Retry-After` up to 60 seconds per wait. `--timeout` is a deadline per request
-(default 120 seconds); a timed-out batch may contain already committed items.
-Rerun to resume. Results are matched by `id`, not response order.
+(default 120 seconds). The app keeps working after the client gives up and
+commits item by item, so after a timeout the script asks the fingerprint check
+which items were stored and counts those as `skipped`; only the rest remain
+failed. Rerun to resume. Results are matched by `id`, not response order.
+
+`GET /api/upload` also reports `embedConcurrency`. Without an explicit
+`--concurrency` the script uses it as a ceiling: more concurrent requests than
+embedding slots add no throughput, they only wait inside the deadline.
+Ctrl+C aborts in-flight requests, sends nothing further and prints the summary
+so far (exit code 130).
 
 ## Progress display
 

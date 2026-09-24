@@ -37,10 +37,33 @@ export const REQUEST_TIMEOUT_MS = 120_000;
 /** Stilte tussen twee stukjes van een antwoord voordat we het opgeven. */
 export const IDLE_TIMEOUT_MS = 60_000;
 
-/** Combineert het signaal van de bezoeker met onze eigen deadline. */
-export function metDeadline(signal: AbortSignal | undefined, ms: number): AbortSignal {
-  const deadline = AbortSignal.timeout(ms);
-  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+/**
+ * Combineert het signaal van de bezoeker met onze eigen deadline.
+ *
+ * `losKoppelen()` bestaat omdat een fetch-signaal ná de headers aan de
+ * body-stream blijft hangen. Gemeten: een gezonde stream die elke 100 ms een
+ * regel stuurt wordt door een deadline van 500 ms afgekapt na 4 van de 20
+ * stukjes, met `TimeoutError`. Bij een chat-antwoord is dat fataal — een vol
+ * antwoord van 1500 tokens op ~8 tokens/s duurt ruim drie minuten, dus de
+ * deadline van 120 s knipt het antwoord zelf door. En omdat die fout geen
+ * status draagt, markeert `noteOllamaFailure` de app voor élke bezoeker als
+ * offline. Bij een stream geldt de deadline daarom tot de headers; daarna
+ * neemt `IDLE_TIMEOUT_MS` het over (stilte is het echte faalsignaal).
+ */
+export function metDeadline(signal: AbortSignal | undefined, ms: number): {
+  signal: AbortSignal;
+  losKoppelen: () => void;
+} {
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(new DOMException(`Timeout na ${ms} ms`, 'TimeoutError')),
+    ms,
+  );
+  timer.unref?.();
+  return {
+    signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
+    losKoppelen: () => clearTimeout(timer),
+  };
 }
 
 /**
@@ -115,16 +138,20 @@ export async function post(
   body: unknown,
   protocol: Protocol,
   signal?: AbortSignal,
+  /** Zet dit bij een streamend antwoord; zie `metDeadline`. */
+  streaming = false,
 ): Promise<Response> {
+  const deadline = metDeadline(signal, REQUEST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(new URL(path, host), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
-      signal: metDeadline(signal, REQUEST_TIMEOUT_MS),
+      signal: deadline.signal,
     });
   } catch (err) {
+    deadline.losKoppelen();
     // Een afgebroken verzoek is geen storing bij het model — de bezoeker klikte
     // weg. Inpakken als ModelError zou de hele app als "offline" markeren.
     if (isKlantAbort(signal)) throw err;
@@ -143,19 +170,26 @@ export async function post(
   }
   if (!res.ok) {
     let detail: string;
-    try { detail = (await res.text()).slice(0, 400); }
+    // Eerst ruim lezen, pas ná `uitpakken()` afkappen: andersom breekt de JSON
+    // middenin en verlies je juist bij de langste fouten de leesbare zin.
+    try { detail = (await res.text()).slice(0, 8192); }
     catch (err) {
+      deadline.losKoppelen();
       if (isKlantAbort(signal)) throw signal!.reason;
       // De ontvangen HTTP-status blijft leidend voor retry/splitsen, ook als
       // de foutbody onderweg afbreekt.
       detail = `Could not read the error response: ${describeFetchError(err as Error)}`;
     }
+    deadline.losKoppelen();
     throw new ModelError(
-      `${host}${path} gaf HTTP ${res.status}: ${uitpakken(detail)}`,
+      `${host}${path} gaf HTTP ${res.status}: ${uitpakken(detail).slice(0, 400)}`,
       hintBijStatus(res.status, protocol),
       res.status,
     );
   }
+  // De headers zijn binnen. Bij een stream mag de klok nu los, anders kapt hij
+  // het antwoord zelf af; bij een JSON-antwoord moet hij de body juist dekken.
+  if (streaming) deadline.losKoppelen();
   return res;
 }
 

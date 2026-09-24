@@ -94,9 +94,18 @@ function escape(tekst: string): string {
  * Een echte HTML-tag, en niet zomaar een `<`. De naam moet uit de lijst komen,
  * anders leest `vervang <jouwnaam> door…` als HTML en verdwijnt die tekst bij
  * het strippen — stil, want er blijft een leesbare zin over.
+ *
+ * Gesplitst in blok en inline, en dat onderscheid is het hele punt. Blok-tags
+ * schrijf je niet per ongeluk in markdown, dus die beslissen meteen. Inline
+ * komt juist wél in markdown voor: `<br>` in een tabelcel is de gangbare truc
+ * voor een regeleinde, en een inline link in een Jira-comment is normaal. Eén
+ * gezamenlijke lijst liet `## Kop … | Klaar<br>Getest |` als `html` lezen —
+ * gemeten — waarna de koppen verdwenen, `heading` leeg bleef en de chunker op
+ * lengte knipte in plaats van op sectie.
  */
-const HTML_TAG =
-  /<(p|div|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|code|blockquote|section|article|figure|dl|dt|dd|br|hr|strong|em|b|i|a)\b[^>]*>/i;
+const HTML_BLOK =
+  /<(p|div|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|blockquote|section|article|figure|dl|dt|dd|hr)\b[^>]*>/i;
+const HTML_INLINE = /<(br|strong|em|b|i|a|code)\b[^>]*>/i;
 
 /** Markdown-signalen aan het begin van een regel: kop, lijst, codeblok, tabel. */
 const MARKDOWN_MARKERS = [
@@ -120,8 +129,15 @@ const MARKDOWN_MARKERS = [
  * verkeerde gok niet stil blijft.
  */
 export function detecteerFormat(body: string): UploadItem['format'] {
-  if (HTML_TAG.test(body)) return 'html';
+  // Code eerst weg: op een documentatiesite is schrijven *over* HTML gewoon,
+  // en `` `<div>` `` in een markdown-alinea is geen HTML-document. Voor echte
+  // HTML is dit onschadelijk — die tags staan niet tussen backticks.
+  const zonderCode = body.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  if (HTML_BLOK.test(zonderCode)) return 'html';
+  // Markdown vóór inline-HTML: een `<br>` of een `<a>` maakt van een document
+  // met koppen en tabellen geen HTML-document.
   if (MARKDOWN_MARKERS.some((re) => re.test(body))) return 'markdown';
+  if (HTML_INLINE.test(zonderCode)) return 'html';
   return 'text';
 }
 
@@ -133,8 +149,20 @@ export function detecteerFormat(body: string): UploadItem['format'] {
  * `extractPage` gebruikt het id voor de `#anchor` achter de bron-URL. De
  * `{#…}`-notatie komt uit kramdown en pandoc; `renderMarkdown` escapet hem tot
  * gewone tekst, dus we halen hem er hierna weer uit.
+ *
+ * De inhoud mag inline-opmaak bevatten. Met `[^<]` stopte de match bij de
+ * eerste inline tag, en dan gebeurden er twee dingen tegelijk — gemeten met
+ * `## Comment — **De Vries** {#comment-88531}`: de kop kreeg geen `id`, dus de
+ * verwijzing landde op de paginatop in plaats van op déze comment, én
+ * `{#comment-88531}` bleef letterlijk in de koptekst staan en kwam zo in
+ * `chunks.heading`, in de FTS-kolom én in de embedding terecht.
+ *
+ * De waarschuwing uit CLAUDE.md blijft gelden: niet `[\s\S]` gebruiken, want
+ * dan loopt de match over de volgende kop heen. Vandaar de negatieve
+ * vooruitblik op een kopgrens in plaats van op elke `<`.
  */
-const KOP_ANKER = /<(h[1-6])>([^<]*?)\s*\{#([A-Za-z0-9_:.-]+)\}\s*<\/\1>/g;
+const KOP_ANKER =
+  /<(h[1-6])>((?:(?!<\/?h[1-6][\s>])[\s\S])*?)\s*\{#([A-Za-z0-9_:.-]+)\}\s*<\/\1>/g;
 
 function markdownAlsHtml(tekst: string): string {
   return renderMarkdown(tekst).replace(

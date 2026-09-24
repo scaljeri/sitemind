@@ -33,10 +33,9 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   const document = itemAlsDocument(item);
   const hash = itemHash(item, document);
   const fingerprint = inputHash(item);
-  // Zonder titel gebruikt extractie de URL als embedding-prefix. Een verhuizing
-  // verandert dan wél de modelinvoer en vraagt om nieuwe fragmenten/vectoren.
-  const urlChangesTitle = known && known.url !== item.url && known.title === known.url;
-  const unchanged = known && !urlChangesTitle && known.embedModel === model &&
+  // Een verhuizing kan de afgeleide titel én relatieve links in de tekst
+  // veranderen. Extraheer dan opnieuw; indexPage hergebruikt ongewijzigde vectoren.
+  const unchanged = known && known.url === item.url && known.embedModel === model &&
     known.hash === hash;
   if (!force && unchanged) {
     const changed = store.updatePageMetadata(key, item.url, item.lastUpdated, fingerprint);

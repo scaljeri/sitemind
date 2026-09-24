@@ -135,6 +135,9 @@ export async function* chatStream(
     },
     'ollama',
     signal,
+    // Streamend: de deadline geldt tot de headers, daarna bewaakt
+    // `IDLE_TIMEOUT_MS` de stilte. Zie `metDeadline` in model.ts.
+    true,
   );
   if (!res.body) throw new ModelError('Ollama gaf geen streaming body terug.');
 

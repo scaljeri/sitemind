@@ -77,9 +77,19 @@ node scripts/upload.js --source astro-docs ./export --batch-size 50 --concurrenc
 - `--batch-bytes`: bovengrens voor batches; één groter item gaat apart.
   De server meldt zijn eigen limiet bij het aanmelden. Bij HTTP 413 splitst het
   script een batch verder; een individueel te groot item wordt als fout gemeld.
-- `--timeout`: deadline per verzoek, standaard 120 seconden. Een afgebroken batch
-  kan al opgeslagen items bevatten. Opnieuw starten slaat die over. Voor lange
-  documenten kun je de batch verkleinen of de deadline verhogen.
+- `--timeout`: deadline per verzoek, standaard 120 seconden. De app werkt door
+  nadat de client opgeeft en commit per item; het script vraagt na een timeout
+  via de vingerafdrukcheck welke items er wél staan en telt die als `skipped`.
+  Voor lange documenten kun je de batch verkleinen of de deadline verhogen.
+- `--concurrency`: zonder deze vlag is het aantal embed-slots van de app
+  (`server.embedConcurrency`) het plafond. Meer verzoeken tegelijk dan slots
+  leveren geen doorvoer op, alleen wachttijd binnen de deadline.
+- Ctrl+C breekt de lopende verzoeken af, verstuurt niets nieuws meer en drukt
+  de samenvatting tot dan af (exitcode 130). Dezelfde opdracht opnieuw draaien
+  hervat: wat er staat wordt overgeslagen.
+- Twee items met verschillende `id` maar dezelfde `url` worden allebei
+  opgeslagen, als twee pagina's. Het script telt ze in de slotregel; controleer
+  dan de export.
 - HTTP 429 en 5xx worden begrensd herkanst. `Retry-After` wordt gerespecteerd tot
   maximaal 60 seconden per pauze, met een kleine willekeurige spreiding.
 - Bij herhalen vergelijkt het script eerst fingerprints en verstuurt alleen
@@ -265,6 +275,7 @@ expliciete source-ID's.
 
 Omgevingsvariabelen: `SITEMIND_CHAT_HOST`, `SITEMIND_CHAT_MODEL`,
 `SITEMIND_EMBED_HOST`, `SITEMIND_EMBED_MODEL`, `SITEMIND_HOST`, `SITEMIND_PORT`,
+`SITEMIND_DB_PATH` (wint van `dbPath` in de config),
 `SITEMIND_ACCESS_TOKEN` en `SITEMIND_CONFIG`. De specifieke hostvariabelen winnen
 van de terugval op `OLLAMA_HOST`. Zie ook [.env.example](.env.example).
 
@@ -395,14 +406,14 @@ metadata-updates, verwijderingen, migratiebehoud en onvolledige antwoorden.
 
 ```bash
 docker build -t sitemind .
-docker run -p 4173:4173 -v sitemind-data:/app/data \
+docker run -p 4173:4173 -v sitemind-data:/data \
   -e SITEMIND_CHAT_HOST=http://modelserver:11434 \
   -e SITEMIND_EMBED_HOST=http://modelserver:11434 \
   -e SITEMIND_ACCESS_TOKEN sitemind
 ```
 
 De container luistert standaard op `0.0.0.0`. Gebruik een persistent volume voor
-`/app/data`; de index zit niet in het image. De healthcheck controleert de
+`/data` (het image zet `SITEMIND_DB_PATH=/data/index.db`); de index zit niet in het image. In Kubernetes is dat één `volumeMount` op `/data` met `fsGroup: 10001`; `k8s/deployment.yaml` is een compleet voorbeeld (Secret, PVC, Deployment met `Recreate`, ClusterIP-Service) met de redenen erbij. De healthcheck controleert de
 HTTP-server, zodat een modelstoring geen container-restartlus veroorzaakt.
 
 SQLite gebruikt WAL. Voor een eenvoudige consistente back-up: stop de app en

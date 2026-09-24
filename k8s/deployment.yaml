@@ -1,0 +1,137 @@
+# SiteMind in Kubernetes — voorbeeld, geen sjabloon.
+#
+# Pas vóór `kubectl apply` minstens aan: het image, de twee modelhosts, het
+# token in het Secret, de PVC-grootte en de storageClassName.
+#
+#   kubectl apply -f k8s/deployment.yaml
+#   node scripts/upload.js --source <id> ./export --url http://<host>:4173 --token …
+#
+# Vier dingen die niet toevallig zo staan:
+#
+# 1. `replicas: 1` en `strategy: Recreate`. De index is SQLite met WAL op één
+#    ReadWriteOnce-volume; dat verdraagt precies één schrijver. Een tweede pod
+#    op hetzelfde volume is geen schaalvergroting maar corruptie, en een
+#    RollingUpdate blijft hangen omdat de nieuwe pod het volume niet krijgt
+#    zolang de oude het vasthoudt.
+#
+# 2. `fsGroup: 10001`. Het image draait als uid 10001 (`sitemind`) met gid 999;
+#    de PVC wordt door de kubelet aan de fsGroup gegeven en de container krijgt
+#    die groep erbij. Zonder fsGroup is /data van root en start de app met
+#    `SQLITE_CANTOPEN`.
+#
+# 3. `/data` en niets anders. Het image zet `SITEMIND_DB_PATH=/data/index.db`,
+#    dus de config hoeft niet mee de container in: één volumeMount volstaat.
+#    De drie bestanden (index.db, -wal, -shm) leven daar samen; kopieer nooit
+#    alleen de eerste terwijl de pod draait.
+#
+# 4. `terminationGracePeriodSeconds: 30`. Bij SIGTERM sluit de app de store en
+#    checkt de WAL in (gemeten: exit 0 binnen een seconde). Zet dit niet op
+#    nul: dan blijft de WAL staan en wordt hij bij de volgende start pas
+#    verwerkt — dat werkt, maar een half gekopieerde backup niet.
+#
+# Let op: de app kent alleen toegangscontrole op het schríjven (het token).
+# Lezen is open voor wie de poort bereikt, en een antwoord citeert alles wat
+# geïndexeerd is. Houd de Service dus ClusterIP en zet er een Ingress met
+# authenticatie voor, of een NetworkPolicy — niet een LoadBalancer.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sitemind
+type: Opaque
+stringData:
+  # Zonder dit token bestáán de upload-routes niet; zie de Dockerfile.
+  SITEMIND_ACCESS_TOKEN: vervang-mij-door-een-lang-willekeurig-token
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sitemind-data
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName: standard
+  resources:
+    requests:
+      # Grofweg: 1024 dimensies × 4 bytes ≈ 4 KB vector per fragment, plus de
+      # tekst en FTS5. Gemeten: 800.000 fragmenten ≈ 3,7 GB.
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sitemind
+  labels: { app: sitemind }
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: sitemind }
+  template:
+    metadata:
+      labels: { app: sitemind }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: sitemind
+          image: sitemind:latest   # vervang door je registry-pad en een vaste tag
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4173
+          env:
+            # De modelservers. Het image zet zelf al SITEMIND_HOST=0.0.0.0 en
+            # SITEMIND_DB_PATH=/data/index.db.
+            - name: SITEMIND_CHAT_HOST
+              value: http://vllm.models.svc:8000
+            - name: SITEMIND_EMBED_HOST
+              value: http://sitemind-embed.models.svc:11434
+            - name: SITEMIND_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: sitemind, key: SITEMIND_ACCESS_TOKEN }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          # /api/status geeft altijd 200 en zet de modelstatus in de body. Dat is
+          # hier de bedoeling: een modelserver die even weg is mag de pod niet in
+          # een herstartlus brengen — de app probeert zelf elke 15 s opnieuw.
+          readinessProbe:
+            httpGet: { path: /api/status, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/status, port: http }
+            # Ruim: bij het opstarten wacht de app tot chat.startupTimeoutMs
+            # (30 s) op de modelserver, plus de warmup van een groot model.
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 500m
+              # De zoekworker houdt de vectoren in het geheugen tot
+              # search.vectorCacheMiB (standaard 512) — tel dat op bij de
+              # basis van Node en de SQLite-cache.
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sitemind-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sitemind
+spec:
+  type: ClusterIP
+  selector: { app: sitemind }
+  ports:
+    - name: http
+      port: 4173
+      targetPort: http

@@ -90,7 +90,14 @@ function walk(node, out, doc) {
     }
 
     const clone = doc.createElement(tag);
-    for (const attr of [...child.attributes]) clone.setAttribute(attr.name, attr.value);
+    for (const attr of [...child.attributes]) {
+      // De HTML-parser accepteert attribuutnamen die `setAttribute` weigert:
+      // `<span>3<span 4</span>` levert een toegestane tag `span` met een
+      // attribuut dat letterlijk `4<` heet, en dat geeft een
+      // `InvalidCharacterError`. Die zou hier de hele render omgooien, terwijl
+      // `cleanElement` het attribuut twee regels later toch weghaalt.
+      try { clone.setAttribute(attr.name, attr.value); } catch { /* ongeldige naam */ }
+    }
     cleanElement(clone);
     walk(child, clone, doc);
     out.append(clone);
