@@ -21,6 +21,7 @@ import { groupByPage } from '../public/citations.js';
 import { search } from '../src/search.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { runner } from './harness.mjs';
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 
@@ -86,11 +87,39 @@ export async function testReview(check: Check) {
     format: 'markdown', body: '## Plugins {#plugins}\n\nJe kunt plugins instellen en gebruiken voor de documentatie.', ...extra });
   const upload = async (source: string, payload: object, force = false) =>
     (await app.inject({ method: 'POST', url: `/api/upload/${source}${force ? '?force=1' : ''}`, headers, payload })).json();
-  const run = async (name: string, fn: () => void | Promise<void>) => {
-    try { await fn(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+  const run = runner(check);
   try {
+    await run('Zonder token bestaan de upload-routes niet', async () => {
+      // De duurste ongedekte invariant: elke bestaande test geeft een token mee,
+      // dus niets toetste dat `createApp(cfg, null)` de routes wéglaat. Een
+      // regressie naar `accessToken ?? ''` of een onvoorwaardelijke registratie
+      // haalde de hele suite — terwijl dit het enige schrijfpad van de app is.
+      const zonder = await createApp(cfg, null);
+      try {
+        for (const [method, url] of [
+          ['GET', '/api/upload'],
+          ['POST', '/api/upload/a'],
+          ['POST', '/api/upload/a/check'],
+          ['DELETE', '/api/upload/a/1'],
+        ] as const) {
+          const res = await zonder.app.inject({ method, url, payload: method === 'GET' ? undefined : {} });
+          assert.equal(res.statusCode, 404, `${method} ${url}`);
+        }
+        // Lezen blijft wél werken; uit is niet hetzelfde als kapot.
+        assert.equal((await zonder.app.inject({ method: 'GET', url: '/api/status' })).statusCode, 200);
+      } finally { await zonder.app.close(); }
+    });
+
+    await run('Een fout maar niet-leeg token wordt geweigerd', async () => {
+      // Alleen "geen header" werd getoetst; `tokenKlopt` zelf niet.
+      const res = await app.inject({ method: 'GET', url: '/api/upload',
+        headers: { authorization: 'Bearer fout-token' } });
+      assert.equal(res.statusCode, 401);
+      const kort = await app.inject({ method: 'GET', url: '/api/upload',
+        headers: { authorization: 'Bearer test' } });
+      assert.equal(kort.statusCode, 401);
+    });
+
     await run('GET /api/upload meldt het aantal embed-slots als plafond voor de uploader', async () => {
       const info = (await app.inject({ method: 'GET', url: '/api/upload', headers })).json();
       assert.equal(info.upload.embedConcurrency, cfg.server.embedConcurrency);

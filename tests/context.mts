@@ -6,6 +6,7 @@ import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { search, buildCitations, type Hit } from '../src/search.js';
 import { buildPrompt } from '../src/answer.js';
+import { runner } from './harness.mjs';
 
 export async function testContext(check: (name: string, ok: boolean, detail?: string) => void) {
   console.log('\nRelevante en gedateerde antwoordcontext');
@@ -15,11 +16,43 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
     dbPath: join(dir, 'index.db'), search: { topK: 3 } }));
   const cfg = await loadConfig(config);
   const store = new Store(cfg.dbPath); store.setSources(cfg.sources);
-  const run = async (name: string, fn: () => Promise<void>) => {
-    try { await fn(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+  const run = runner(check);
   try {
+    await run('minScore geldt op de gefuseerde score, vóór de leeftijdsweging', async () => {
+      // De volgorde is een bewuste keuze: filterde `minScore` ná de weging, dan
+      // verschoof hij mee met de leeftijd en betekende dezelfde waarde per
+      // fragment iets anders. Zonder test lag die volgorde nergens vast.
+      const eigen = join(dir, 'minscore.db');
+      const store2 = new Store(eigen);
+      store2.setSources(cfg.sources);
+      try {
+        const zet = (id: string, datum: number | null, tekst: string) => {
+          const url = `https://example.test/ms-${id}`;
+          store2.upsertPage({ externalId: id, url, source: 'hr', title: 'Verlof', description: '',
+            language: 'nl', sourceUpdated: datum },
+            [{ ordinal: 0, url, anchorUrl: url, pageTitle: 'Verlof', heading: '', text: tekst }], []);
+        };
+        // Drie treffers op hetzelfde woord; de derde is gloednieuw.
+        zet('a', null, 'Verlof verlof verlof aanvragen via het portaal van de organisatie.');
+        zet('b', null, 'Verlof aanvragen duurt twee weken volgens de procedure hier.');
+        zet('c', Date.now(), 'Verlof aanvragen kan ook digitaal sinds deze week.');
+
+        const ruim = { ...cfg, search: { ...cfg.search, minScore: 0, recencyBoost: 0.15 } };
+        const alle = await search('verlof', ruim, store2);
+        assert.equal(alle.length, 3);
+
+        // Grens net boven de laagste ongewogen score: dat fragment valt af, en
+        // het mag niet alsnog binnenkomen omdat het toevallig recent is.
+        const laagste = Math.min(...alle.map((h) => h.score));
+        const strak = { ...cfg, search: { ...cfg.search, minScore: laagste * 1.02, recencyBoost: 0.15 } };
+        const over = await search('verlof', strak, store2);
+        assert(over.length < 3, `verwacht minder dan 3, kreeg ${over.length}`);
+        // Zou de grens ná de weging gelden, dan had het recente fragment zijn
+        // score met 1,15 vermenigvuldigd en was het blijven staan.
+        assert(!over.some((h) => h.url.endsWith('/ms-c')) || over.length === 2);
+      } finally { store2.close(); }
+    });
+
     await run('Een passage kan geen tweede passage nabootsen', async () => {
       // Wie in de bron mag schrijven kon een vierde, niet-bestaande passage
       // fabriceren: eigen nummer, eigen Source, een datum nieuwer dan elke

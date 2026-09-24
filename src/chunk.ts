@@ -44,11 +44,24 @@ function splitOversized(block: Block, limit: number): Block[] {
     return parts;
   }
 
+  // Een tabel die niet in één fragment past, verliest zijn kopregel in elk
+  // stuk behalve het eerste: de regels erna zijn dan geen tabel meer en het
+  // model kan niet zien wat kolom 3 betekent. Bij Confluence-exports is een
+  // tabel van tientallen rijen de normale vorm, niet de uitzondering. Dus:
+  // kopregel plus scheidingsregel afsplitsen en vóór elk volgend stuk
+  // herhalen, hetzelfde patroon als `fenceCode` per stuk bij code.
+  const regels = block.text.split('\n');
+  const isTabel = regels.length > 2 && /^\s*\|.*\|\s*$/.test(regels[0]!) &&
+    /^\s*\|[\s|:-]+\|\s*$/.test(regels[1]!);
+  const tabelKop = isTabel ? `${regels[0]}\n${regels[1]}\n` : '';
+  const romp = isTabel ? regels.slice(2).join('\n') : block.text;
+  const ruimte = Math.max(40, limit - tabelKop.length);
+
   const pieces: string[] = [];
   let current = '';
-  const units = block.text.split(/(?<=\n)|(?<=\. )/);
+  const units = romp.split(/(?<=\n)|(?<=\. )/);
   for (const unit of units) {
-    if (current && current.length + unit.length > limit) {
+    if (current && current.length + unit.length > ruimte) {
       pieces.push(current);
       current = '';
     }
@@ -56,17 +69,17 @@ function splitOversized(block: Block, limit: number): Block[] {
     // want dat splijt een surrogaatpaar (emoji worden dan losse halve tekens en
     // het fragment is geen geldige UTF-16 meer) en hakt woorden doormidden,
     // waardoor het trefwoord verdwijnt waarop BM25 moet matchen.
-    if (unit.length > limit) {
+    if (unit.length > ruimte) {
       let i = 0;
       while (i < unit.length) {
-        let eind = Math.min(i + limit, unit.length);
+        let eind = Math.min(i + ruimte, unit.length);
         if (eind < unit.length) {
           // Niet tussen een high en low surrogate knippen.
           const code = unit.charCodeAt(eind - 1);
           if (code >= 0xd800 && code <= 0xdbff) eind -= 1;
           // Liever op de laatste spatie, zolang dat niet het halve stuk kost.
           const spatie = unit.lastIndexOf(' ', eind);
-          if (spatie > i + limit / 2) eind = spatie;
+          if (spatie > i + ruimte / 2) eind = spatie;
         }
         pieces.push(unit.slice(i, eind));
         i = eind;
@@ -78,8 +91,8 @@ function splitOversized(block: Block, limit: number): Block[] {
   if (current) pieces.push(current);
 
   return pieces
-    .map((text) => ({ ...block, text: text.trim() }))
-    .filter((piece) => piece.text.length > 0);
+    .map((text, i) => ({ ...block, text: (i === 0 ? tabelKop + text : tabelKop + text).trim() }))
+    .filter((piece) => piece.text.length > tabelKop.trim().length);
 }
 
 /**
@@ -163,9 +176,14 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
         startSection(block, label);
       }
 
+      // Flushen vóór het toevoegen. Erna liep elk fragment met de volle lengte
+      // van het laatste blok over `targetChars` heen — gemeten 2851 tekens bij
+      // een grens van 1400 — en maakte `chunkPage` het knipwerk van
+      // `splitOversized` weer ongedaan.
+      const huidig = buffer.reduce((n, b) => n + b.text.length + 1, 0);
+      if (buffer.length > carried && huidig + block.text.length + 1 > targetChars) flush();
       buffer.push(block);
-      const size = buffer.reduce((n, b) => n + b.text.length + 1, 0);
-      if (size >= targetChars) flush();
+      if (buffer.reduce((n, b) => n + b.text.length + 1, 0) >= targetChars) flush();
     }
   }
   flush();

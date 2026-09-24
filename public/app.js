@@ -667,6 +667,11 @@ $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
   try {
     renderOllama(await fetch('/api/ollama/reconnect', { method: 'POST' }).then((r) => r.json()));
     await refreshStatus();
+  } catch {
+    // Zonder catch flikkerde de knop en veranderde er niets: `refreshStatus`
+    // slikt zijn eigen fout, dus het offline-paneel bleef op de oude melding
+    // staan. De knop leek kapot terwijl hij netjes zijn werk deed.
+    showError(vert('server.stil'));
   } finally {
     button.disabled = false;
     herstel();
@@ -843,7 +848,6 @@ document.addEventListener('click', (event) => {
 
 /* ---------------- bronkeuze ---------------- */
 
-/** Twee selecties zijn gelijk als ze dezelfde sleutels bevatten. `null` = alles. */
 /**
  * Het label op de knop. Drie gevallen, en het middelste is de reden dat dit
  * geen gewone `<select multiple>` is: bij precies één site wil je zién welke,

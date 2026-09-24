@@ -58,8 +58,6 @@ export interface IndexStats {
   sources: { id: string; title: string; pages: number }[];
   lastIndexedAt: number | null;
   embedModel: string | null;
-  /** False als deze Node-build geen FTS5 heeft; zoeken draait dan vector-only. */
-  keywordSearch: boolean;
 }
 
 const SCHEMA = `
@@ -163,8 +161,25 @@ export function toFtsQuery(question: string): string {
   const inhoud = alle.filter((t) => !STOPWOORDEN.has(t));
   const terms = (inhoud.length ? inhoud : alle).slice(0, 24);
   if (!terms.length) return '';
-  return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ');
+  // Geen escaping nodig: de tokenizer hierboven splitst op alles wat geen
+  // letter, cijfer, `_` of `-` is, dus een aanhalingsteken kán niet in een term
+  // zitten. De `replace` die hier stond was onbereikbaar.
+  return terms.map((t) => `"${t}"`).join(' OR ');
 }
+
+/**
+ * Blob naar vector en terug.
+ *
+ * De `byteOffset`-slice is geen detail: een `Float32Array` kan een view op een
+ * grotere buffer zijn, en die ene keer vergeten levert stil de verkeerde
+ * dimensie op. Het stond drie keer woordelijk uitgeschreven — twee keer heen,
+ * één keer terug — dus stond die val er ook drie keer.
+ */
+const naarVector = (blob: Uint8Array): Float32Array =>
+  new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+
+const naarBlob = (vec: Float32Array): Uint8Array =>
+  new Uint8Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength));
 
 /**
  * Waarmee een pagina wordt teruggevonden. `externalId` wint als hij er is; dat
@@ -185,13 +200,21 @@ export class Store {
   // Per pagina bewaren: één upload vervangt één matrix, ook bij een grote index.
   private statements = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private prepare(sql: string) {
-    let statement = this.statements.get(sql);
-    if (!statement) {
-      statement = this.db.prepare(sql);
-      if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value!);
+    const statement = this.statements.get(sql);
+    if (statement) {
+      // Echt LRU: zonder deze verplaatsing is het FIFO, en dan gooit de grens
+      // juist de statements van het startpad weg — die zijn het heetst. De
+      // SQL-variatie is onbegrensd doordat `IN`-lijsten hun placeholders in de
+      // string dragen; met het verdubbelende kandidaatbudget loopt dat tot
+      // 8192 varianten op, en compileren kost daar 0,8 ms per stuk.
+      this.statements.delete(sql);
       this.statements.set(sql, statement);
+      return statement;
     }
-    return statement;
+    const nieuw = this.db.prepare(sql);
+    if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value!);
+    this.statements.set(sql, nieuw);
+    return nieuw;
   }
   private vectorCache: {
     pages: Map<number, CachedVectors>; bytes: number;
@@ -221,29 +244,26 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA foreign_keys = ON');
-    // Controle vóór indexaanmaak: een oude site-kolom verdient de migratiemelding.
+    // Vóór `SCHEMA`, want daarna bestaat `source` altijd en is dit niet meer te
+    // zien. Een index van vóór de bronnen-omzetting draagt `pages.site`: een
+    // sleutel die uit een URL of een pad werd afgeleid, en die dus niet
+    // één-op-één op een `sources[].id` te leggen is. Raden zou hier het ergste
+    // zijn — een verkeerde gok laat de app draaien met inhoud onder een bron
+    // waar hij niet hoort. Dus één duidelijke fout die de vervolgstap noemt.
     const oldColumns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
     if (oldColumns.some((c) => c.name === 'site') && !oldColumns.some((c) => c.name === 'source')) {
       this.db.close();
-      throw new Error('De index heeft nog een kolom "site". Push de inhoud opnieuw naar de geconfigureerde sources.');
+      throw new Error(
+        `De index in ${abs} is van vóór de omzetting naar bronnen: hij heeft nog een kolom "site" ` +
+          `met een afgeleide sleutel. Die is niet automatisch op een "sources[].id" te leggen. ` +
+          `Verwijder de index (index.db, index.db-wal en index.db-shm) en push de inhoud opnieuw.`,
+      );
     }
     this.db.exec(SCHEMA);
     // Bestaande database van vóór deze kolom: toevoegen kan niet in SCHEMA,
     // want CREATE TABLE IF NOT EXISTS doet niets aan een tabel die er al is.
     const kolommen = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
     const heeft = (naam: string) => kolommen.some((k) => k.name === naam);
-    // Een index van vóór de bronnen-omzetting draagt `pages.site`: een sleutel
-    // die uit een URL of een pad werd afgeleid, en die dus niet één-op-één op
-    // een `sources[].id` te leggen is. Raden zou hier het ergste zijn — een
-    // verkeerde gok laat de app draaien met inhoud onder een bron waar hij niet
-    // hoort. Dus één duidelijke fout die de vervolgstap noemt.
-    if (heeft('site') && !heeft('source')) {
-      throw new Error(
-        `De index in ${abs} is van vóór de omzetting naar bronnen: hij heeft nog een kolom "site" ` +
-          `met een afgeleide sleutel. Die is niet automatisch op een "sources[].id" te leggen. ` +
-          `Verwijder de map met de index (index.db, index.db-wal en index.db-shm) en push de inhoud opnieuw.`,
-      );
-    }
     if (!heeft('embed_model')) {
       this.db.exec("ALTER TABLE pages ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''");
     }
@@ -386,15 +406,59 @@ export class Store {
    * Wie tussen Node-builds wisselt zou dan blijvend halve zoekresultaten
    * krijgen, zonder dat iets dat meldt. Loopt het uiteen: opnieuw opbouwen.
    */
+  /**
+   * Markeren in plaats van tellen.
+   *
+   * De oude toets vergeleek `COUNT(chunks)` met `COUNT(chunks_fts)` en miste
+   * daarmee elke divergentie met gelijk aantal — precies wat het gedocumenteerde
+   * scenario oplevert. Op een Node zónder FTS5 laat `removeChunksOfPage` de
+   * FTS-rijen staan en schrijft `upsertPage` er geen nieuwe: het aantal blijft
+   * gelijk, maar `chunks.id` wordt nooit hergebruikt, dus `chunks_fts` wijst
+   * naar dode rowids. BM25 levert dan een spook-id waar `getChunks` niets mee
+   * kan, nieuwe inhoud is blijvend onvindbaar op trefwoord, en mét bronfilter
+   * filtert de join de hele BM25-helft weg.
+   *
+   * De schrijver die deze vlag zet heeft `hasFts === false` en raakt
+   * `chunks_fts` dus nooit; de lezer die hem wist heeft FTS5. Exact in plaats
+   * van heuristisch — en het scheelt bij élke open een `BEGIN IMMEDIATE` plus
+   * twee tellingen over de volledige tabel.
+   */
+  private markeerFtsVuil(): void {
+    if (!this.hasFts) this.setMeta('ftsDirty', '1');
+  }
+
   private repairFtsIfStale(): void {
-    // Tellen binnen de transactie: buiten de lock kan een gelijktijdige
-    // indexrun tussen de twee COUNT's door committen, en dan begon de server
-    // een volledige herbouw op grond van een verschil dat niet bestond.
+    // Twee signalen, want ze dekken verschillende gevallen. De markering vangt
+    // onze eigen schrijfacties op een Node zónder FTS5: die laten het aantal
+    // gelijk maar leveren dode rowids op, en een telling ziet dat niet. De
+    // telling vangt wat buiten de app gebeurde — een ander proces, een
+    // handmatige ingreep — want daar weet geen enkele markering van.
+    //
+    // Tellen gebeurt búiten een transactie. Het stond in `BEGIN IMMEDIATE`, dus
+    // élke open pakte de schrijflock, ook als er niets te herstellen viel:
+    // gemeten 5183 ms voordat de constructor opgaf terwijl een bulk-upload de
+    // lock vasthield. Een herstart van de server of van de zoekworker viel
+    // daarmee om op iets dat verder in orde was. Verschillen de tellingen, dan
+    // worden ze binnen de transactie opnieuw vastgesteld.
+    const vuil = this.getMeta('ftsDirty') === '1';
+    const tel = () => ({
+      chunks: (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n,
+      indexed: (this.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n,
+    });
+    if (!vuil) {
+      const eerste = tel();
+      if (eerste.chunks === eerste.indexed) { this.setMeta('ftsDirty', '0'); return; }
+    }
+
     let hersteld: { chunks: number; indexed: number } | null = null;
     this.transaction(() => {
-      const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
-      const indexed = (this.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n;
-      if (chunks === indexed) return;
+      // Binnen de lock opnieuw tellen: een gelijktijdige indexrun kan tussen de
+      // controle hierboven en dit punt door gecommit hebben, en dan zou de
+      // server een volledige herbouw doen op grond van een verschil dat niet
+      // meer bestaat.
+      const { chunks, indexed } = tel();
+      this.setMeta('ftsDirty', '0');
+      if (!vuil && chunks === indexed) return;
 
       this.db.exec('DELETE FROM chunks_fts');
       this.db.exec(
@@ -570,13 +634,15 @@ export class Store {
       const insertFts = this.hasFts
         ? this.prepare('INSERT INTO chunks_fts(rowid, text, heading, title) VALUES(?, ?, ?, ?)')
         : null;
+      // Zonder FTS5 schrijven we geen trefwoordrijen, dus de index loopt achter.
+      this.markeerFtsVuil();
 
       chunks.forEach((chunk, i) => {
         const vec = embeddings[i];
         // Alleen het eigen deel van de buffer: een Float32Array kan een view op
         // een groter geheel zijn, en dan zou hier de verkeerde dimensie landen.
         const blob = vec
-          ? new Uint8Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength))
+          ? naarBlob(vec)
           : null;
         const info = insertChunk.run(
           pageId,
@@ -593,6 +659,9 @@ export class Store {
   }
 
   private removeChunksOfPage(pageId: number): void {
+    // Zonder FTS5 blijven de trefwoordrijen staan en wijzen ze straks naar
+    // rowids die niet meer bestaan.
+    this.markeerFtsVuil();
     if (this.hasFts) {
       const ids = this.prepare('SELECT id FROM chunks WHERE page_id = ?').all(pageId) as {
         id: number;
@@ -679,7 +748,7 @@ export class Store {
     const rows = this.prepare('SELECT heading,text,embedding FROM chunks WHERE page_id=? AND embedding IS NOT NULL')
       .all(page.id) as { heading: string; text: string; embedding: Uint8Array }[];
     return new Map(rows.map((row) => [embeddableText({ pageTitle: page.title, heading: row.heading, text: row.text }),
-      new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset, row.embedding.byteOffset + row.embedding.byteLength))]));
+      naarVector(row.embedding)]));
   }
 
   /**
@@ -760,36 +829,32 @@ export class Store {
     // dezelfde reden als bij `stats()`. Een bron die wél rijen heeft maar niet
     // meer in de config staat zou onzichtbaar zijn, en dat is precies het geval
     // dat je wilt zien: hij verdwijnt bij de volgende start.
+    // Eén vorm voor beide gevallen; de deling stond er anders twee keer, en dat
+    // is precies het soort regel dat bij de volgende wijziging uiteenloopt.
+    const rij = (
+      id: string,
+      title: string,
+      inConfig: boolean,
+      r: (typeof rijen)[number] | undefined,
+    ): SourceStats => ({
+      id,
+      title,
+      inConfig,
+      pages: r?.pages ?? 0,
+      chunks: r?.chunks ?? 0,
+      chunksPerPage: r && r.pages ? r.chunks / r.pages : 0,
+      oldestUpdate: r?.oudste ?? null,
+      newestUpdate: r?.nieuwste ?? null,
+      withoutDate: r?.zonderDatum ?? 0,
+      lastUpload: r?.laatstGeupload ?? null,
+    });
+
     const uit: SourceStats[] = this.declared.map((d) => {
       const r = perBron.get(d.id);
       perBron.delete(d.id);
-      return {
-        id: d.id,
-        title: d.title,
-        inConfig: true,
-        pages: r?.pages ?? 0,
-        chunks: r?.chunks ?? 0,
-        chunksPerPage: r && r.pages ? r.chunks / r.pages : 0,
-        oldestUpdate: r?.oudste ?? null,
-        newestUpdate: r?.nieuwste ?? null,
-        withoutDate: r?.zonderDatum ?? 0,
-        lastUpload: r?.laatstGeupload ?? null,
-      };
+      return rij(d.id, d.title, true, r);
     });
-    for (const r of perBron.values()) {
-      uit.push({
-        id: r.source,
-        title: r.source,
-        inConfig: false,
-        pages: r.pages,
-        chunks: r.chunks,
-        chunksPerPage: r.pages ? r.chunks / r.pages : 0,
-        oldestUpdate: r.oudste,
-        newestUpdate: r.nieuwste,
-        withoutDate: r.zonderDatum,
-        lastUpload: r.laatstGeupload,
-      });
-    }
+    for (const r of perBron.values()) uit.push(rij(r.source, r.source, false, r));
     return uit;
   }
 
@@ -822,7 +887,6 @@ export class Store {
       sources,
       lastIndexedAt: last ? Number(last) : null,
       embedModel: models.length === 1 ? models[0]!.model : null,
-      keywordSearch: this.hasFts,
     };
     this.statsCache = { version, value };
     return value;
@@ -920,7 +984,7 @@ export class Store {
         let radiusSquared = 0;
         rows.forEach((row, i) => {
           check();
-          const vec = new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset, row.embedding.byteOffset + row.embedding.byteLength));
+          const vec = naarVector(row.embedding);
           matrix.set(vec, i * dim); chunkIds[i] = row.id;
           let distance = 0;
           for (let d = 0; d < dim; d++) distance += (vec[d]! - matrix[d]!) ** 2;

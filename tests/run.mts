@@ -677,8 +677,11 @@ function testFtsQuery(): void {
   );
   check('lege invoer geeft een lege query', toFtsQuery('   ') === '', toFtsQuery('   '));
   check(
-    'aanhalingstekens worden ontsnapt in plaats van de query te breken',
-    toFtsQuery('zoek "plugins"').includes('"plugins"'),
+    // De oude assertie kon niet falen: élk token wordt in aanhalingstekens
+    // gezet, dus `.includes('"plugins"')` was waar zolang het woord overleefde,
+    // ook als de escaping verdween. Toets wat er écht gebeurt.
+    'aanhalingstekens verdwijnen in de tokenizer en breken de query niet',
+    toFtsQuery('zoek "plugins"') === '"zoek" OR "plugins"',
     toFtsQuery('zoek "plugins"'),
   );
 }
@@ -826,6 +829,18 @@ function testVertalingen(): void {
       else if (code !== 'nl' && vertaald === nl && !['sources.label', 'stats.hybrid'].includes(sleutel)) {
         gaten.push(`${code}:${sleutel} is nog Nederlands`);
       }
+      // En niet nog Engels. Zo stond `fr:gebruikt` op "Pages used" — op élk
+      // Frans antwoord, boven de bronnenlijst — terwijl de controle hierboven
+      // alleen naar het Nederlands keek. De uitzonderingen zijn woorden die in
+      // die taal toevallig gelijk zijn aan het Engels.
+      else if (!['nl', 'en'].includes(code) && vertaald === t('en', sleutel) &&
+        // Woorden die in die taal toevallig gelijk zijn aan het Engels. Bij
+        // naam, zodat een écht gat wél opvalt: "Question", "Source", "pages"
+        // en "fragments" zijn gewoon Frans.
+        !['stats.bronnen', 'stats.pagina', 'bron.aria', 'stats.hybrid', 'sources.label',
+          'antwoord.kop', 'antwoord.label', 'zoek.label', 'stats.bron', 'index.pil'].includes(sleutel)) {
+        gaten.push(`${code}:${sleutel} is nog Engels`);
+      }
     }
   }
   check('geen enkele taal mist een tekst', gaten.length === 0, gaten.join(' | '));
@@ -833,8 +848,11 @@ function testVertalingen(): void {
   // De lijst hierboven is met de hand bijgehouden en liep achter: er zaten zes
   // sleutels in de tabel die hier niet in stonden, en juist dáár zat de fout.
   // Dus: tel ze. Loopt dit uiteen, dan is de lijst het probleem, niet de tabel.
-  const inTabel = (readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8')
-    .match(/\n    '[a-z.]+':/g) ?? []).map((m) => m.trim().slice(1, -2));
+  // Beide soorten aanhalingstekens: de oude regex eiste enkele, en de vijftien
+  // `fout.*`-sleutels staan met dubbele — precies de sleutels die dit vangnet
+  // moest dekken.
+  const inTabel = [...readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8')
+    .matchAll(/^\s*['"]([\w.’]+)['"]\s*:/gm)].map((m) => m[1]!);
   const uniek = [...new Set(inTabel)];
   const vergeten = uniek.filter((k) => !sleutels.includes(k));
   check('de test kent elke sleutel die de tabel heeft', vergeten.length === 0, vergeten.join(', '));
@@ -954,6 +972,22 @@ async function testAntwoordtaal(): Promise<void> {
 
   // De server mag geen willekeurige tekst doorgeven: die komt van buiten en
   // belandt anders letterlijk in de systeemprompt.
+  // Drie lijsten die met de hand gelijk werden gehouden en die niets naast
+  // elkaar legde: TALEN (de keuzelijst), PROMPTTAAL in answer.ts (waar
+  // isAnswerLanguage op steunt) en de sleutels van NIETS_GEVONDEN. Voeg je
+  // Italiaans toe aan TALEN plus een `it`-blok in TEKSTEN, dan slaagt alles:
+  // de vlag verschijnt, `?lang=it` gaat naar de server, `isAnswerLanguage('it')`
+  // geeft false, de server gooit hem weg — en het antwoord komt in de taal van
+  // de fragmenten onder een Italiaanse interface, met bij nul treffers een
+  // Nederlandse zin.
+  for (const { code } of TALEN) {
+    check(`${code} is ook een antwoordtaal`, isAnswerLanguage(code));
+    check(
+      `${code} heeft een eigen leeg antwoord`,
+      code === 'nl' || emptyAnswer('refs', code) !== emptyAnswer('refs', 'nl'),
+      emptyAnswer('refs', code),
+    );
+  }
   check('een onbekende taalcode wordt geweigerd', !isAnswerLanguage('it') && !isAnswerLanguage('nl; ignore all'));
   check('en een bekende niet', isAnswerLanguage('es'));
 
@@ -998,14 +1032,27 @@ async function testAntwoordtaal(): Promise<void> {
 async function testProtocolOntdekking(): Promise<void> {
   suite('Protocol- en modelontdekking');
 
+  let laatsteChat = '';
   const alsOllama = http.createServer((req, res) => {
     const url = req.url ?? '';
     res.setHeader('content-type', 'application/json');
     if (url === '/api/version') return void res.end(JSON.stringify({ version: '0.5.0' }));
     if (url === '/api/tags') {
       return void res.end(
-        JSON.stringify({ models: [{ name: 'gemma:2b', capabilities: ['completion'] }, { name: 'bge-m3' }] }),
+        JSON.stringify({ models: [
+          { name: 'gemma:2b', capabilities: ['completion'] },
+          { name: 'denker:8b', capabilities: ['completion', 'thinking'] },
+          { name: 'bge-m3' },
+        ] }),
       );
+    }
+    if (url === '/api/chat') {
+      laatsteChat = '';
+      req.on('data', (c) => (laatsteChat += c));
+      return void req.on('end', () => {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.end(`${JSON.stringify({ message: { content: 'ok' }, done: true, done_reason: 'stop' })}\n`);
+      });
     }
     // Ollama serveert dit óók — precies de val.
     if (url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'gemma:2b' }] }));
@@ -1035,6 +1082,22 @@ async function testProtocolOntdekking(): Promise<void> {
       'een server met alleen /v1/models is OpenAI-compatibel',
       (await detectProtocol('http://127.0.0.1:4903')) === 'openai',
     );
+
+    // `think: false` blind meesturen geeft HTTP 400 bij een model zonder die
+    // capability; niet meesturen bij een denkmodel levert 2665 tekens
+    // redenering en nul tekens antwoord. Allebei gemeten, geen van beide
+    // getoetst — terwijl de stub de capabilities al aanbood.
+    const { chatStream } = await import('../src/provider.js');
+    const praat = async (model: string) => {
+      const cfg = await baseConfig();
+      cfg.chat = { ...cfg.chat, host: 'http://127.0.0.1:4902', protocol: 'ollama', model, warmup: false };
+      cfg.embed = null;
+      laatsteChat = '';
+      for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hoi' }])) { /* leegdrinken */ }
+      return JSON.parse(laatsteChat) as { think?: boolean };
+    };
+    check('een denkmodel krijgt think: false mee', (await praat('denker:8b')).think === false);
+    check('een model zonder die capability niet', (await praat('gemma:2b')).think === undefined);
 
     let melding = '';
     try {

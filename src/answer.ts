@@ -180,15 +180,26 @@ const PROMPTTAAL: Record<string, string> = {
  * kijkt naar een Franse interface, dus een Nederlands antwoord eronder is
  * onzin — ook als hij zijn vraag in het Nederlands typte.
  */
+/**
+ * De taal waarin het antwoord geschreven moet worden, of `undefined` voor
+ * "volg de vraag".
+ *
+ * Eén plek voor beide bronnen. `languageDemand()` stond alleen achter `?lang=`,
+ * dus zette een beheerder `"answerLanguage": "English"` in de config, dan was
+ * de enige taalregel een bullet halverwege de systeemprompt — exact de
+ * opstelling waarvan gemeten is dat hij faalt met mistral-small:24b, omdat het
+ * model de taal van de fragmenten en de vraag spiegelt.
+ */
+function antwoordtaal(cfg: AppConfig, lang?: string): string | undefined {
+  return (lang ? PROMPTTAAL[lang] : undefined)
+    ?? (cfg.answerLanguage === 'auto' ? undefined : cfg.answerLanguage);
+}
+
 function languageRule(cfg: AppConfig, lang?: string): string {
-  const gekozen = lang ? PROMPTTAAL[lang] : undefined;
-  if (gekozen) return `Write in ${gekozen}.`;
-  if (cfg.answerLanguage === 'auto') {
-    // Bewust zonder voorbeeldtaal: een genoemde taal duwt kleine modellen
-    // ernaartoe, ook als de vraag in een andere taal gesteld is.
-    return 'Write in the same language as the question.';
-  }
-  return `Write in ${cfg.answerLanguage}.`;
+  const taal = antwoordtaal(cfg, lang);
+  // Bewust zonder voorbeeldtaal als er niets gekozen is: een genoemde taal duwt
+  // kleine modellen ernaartoe, ook als de vraag in een andere taal staat.
+  return taal ? `Write in ${taal}.` : 'Write in the same language as the question.';
 }
 
 /**
@@ -295,7 +306,7 @@ export async function buildPrompt(
 ): Promise<Prompt> {
   const base = mode === 'page' ? await loadPageSkill() : REFS_SYSTEM;
   const system = `${base}\n\n${EVIDENCE_RULES}\nCurrent date (UTC): ${new Date().toISOString().slice(0, 10)}\n- ${languageRule(cfg, lang)}`;
-  const gekozen = lang ? PROMPTTAAL[lang] : undefined;
+  const gekozen = antwoordtaal(cfg, lang);
   const eis = gekozen ? `\n\n${languageDemand(gekozen)}` : '';
   // De eis telt mee in het budget: hij staat in de user-beurt en neemt dus
   // ruimte af van de fragmenten.

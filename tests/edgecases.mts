@@ -11,13 +11,11 @@ import { indexPage } from '../src/indexer.js';
 import { leesItems, inputHash } from '../src/upload.js';
 import { embedDocuments } from '../src/embed-batcher.js';
 import { ModelError, readJson } from '../src/model.js';
+import { runner } from './harness.mjs';
 
 export async function testEdgeCases(check: (name: string, ok: boolean, detail?: string) => void) {
   console.log('\nRandgevallen bij extractie, identiteit en modelresponses');
-  const run = async (name: string, work: () => unknown | Promise<unknown>) => {
-    try { await work(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+  const run = runner(check);
   const url = 'https://example.test/policy';
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-edgecases-'));
   const configFile = join(dir, 'config.json');

@@ -685,6 +685,62 @@ controleerde niets. `"serach": { "topK": 20 }` laadde zonder één woord, en
 `"dbpath"` met een kleine p zette de index stil terug op het standaardpad in
 plaats van op het volume.
 
+**De dimensie van het embedmodel ligt vast in `meta`.** `pages.embed_model` is
+een náám, en die verandert niet als het model eronder wél verandert. Komt er een
+build met 768 dimensies onder dezelfde naam, dan krijgen de gewijzigde pagina's
+768 en houden alle andere 1024; `vectorSearch` slaat afwijkende dimensies over,
+dus vectorzoeken levert vanaf dat moment alleen die handvol op. Geen fout, geen
+waarschuwing, en BM25 blijft werken — dus het ziet er gezond uit. `indexPage`
+schrijft daarom `embedDim:<model>` en weigert een afwijking mét vervolgstap.
+
+**`chunkPage` flusht vóór het toevoegen, niet erna.** Erna liep elk fragment met
+de volle lengte van het laatste blok over `targetChars` heen — gemeten 2851 bij
+een grens van 1400 — en maakte het knipwerk van `splitOversized` ongedaan. Een
+tabel die niet in één fragment past krijgt bovendien zijn kopregel plus
+scheidingsregel vóór élk stuk; zonder dat is alles ná het eerste stuk geen tabel
+meer en kan het model niet zien wat kolom 3 betekent.
+
+**`th` en `td` horen in `BLOKELEMENTEN`, en de descend-tak kijkt naar
+`pre,table,h1..h6`.** Een tabel binnen een `li` of `blockquote` ging anders via
+`$el.text()`: celtekst plakte aaneen tot "NaamStatus" en de kolomrelatie
+verdween. Een kop binnen zo'n container bereikte `headingPath` nooit —
+Confluence-panels renderen regelmatig als `blockquote` — dus miste dat fragment
+zijn kopcontext én zijn deeplink, en gold de kop-uitzondering op de ruisgrens
+niet.
+
+**`find()` mét context is kwadratisch in het aantal directe broers.** Cheerio
+sorteert dat resultaat met `compareDocumentPosition`, en dat zoekt per knoop
+zijn index op in de kinderlijst van de ouder. Gemeten: 542 ms voor een vlakke
+pagina met 8000 alinea's, tegen 192 ms met de `zoek()`-helper die documentbreed
+zoekt en filtert. Ook een selector met nul treffers kostte 67 ms, want het zit
+in het sorteren en niet in het matchen.
+
+**`/api/stats` draait op de hoofdthread-store, niet via de zoekworker.** Die
+worker handelt berichten strikt serieel af, en `detailedStats()` is een LEFT
+JOIN met GROUP BY over alle fragmenten. Zolang die liep stond élke vraag stil.
+De reden om het in de worker te doen (één connectie per database) gold niet:
+`app.ts` heeft zijn eigen store. Er zit vijf seconden cache op.
+
+**De koppelingsgeneratie bepaalt of een fout nog telt.** `noteOllamaFailure`
+keek alleen naar `ollama.ok` op het moment van de fout. Een vraag die na 120 s
+op zijn deadline liep terwijl de reconnect op t=15 s al geslaagd was, zette de
+app alsnog voor iedereen op offline — op grond van een fout die 105 seconden
+oud was. Elke route legt `koppelingGeneratie` vast vóór het werk en geeft hem
+mee.
+
+**Een SSE-afnemer die niet leest krijgt 30 seconden.** Wachten op `drain` met
+alleen het close-signaal betekende wachten tot het OS de TCP-verbinding opgaf:
+één slapende mobiele tab hield zo een van de twee antwoordslots uren bezet, en
+de hartslag merkte het niet omdat die de write overslaat zodra
+`writableNeedDrain` staat. Na de deadline volgt `destroy()`, want pas daarna
+vuurt `close` en stopt `clientAbort` het werk erachter.
+
+**Uploadbytes worden vóór het lezen begrensd.** De wachtrij begrenst het wérk;
+de 429 viel pas ná het bufferen en parsen van de body. Met vier gelijktijdige
+uploads plus zestien wachtenden konden er twintig verzoeken van
+`maxUploadBytes` tegelijk in de app zitten. De `onRequest`-hook telt de
+aangekondigde bytes; `bodyLimit` blijft de harde grens per verzoek.
+
 **De system-role is niet universeel.** Gemma-achtige chat-templates weigeren
 hem met HTTP 400 vanuit de Jinja-template. `provider.ts` probeert het één keer,
 en vouwt daarna de systeemtekst in de eerste user-beurt (`vouwSysteemIn`). Die

@@ -140,9 +140,36 @@ async function controleerModel(
  * starten (npm-script, launchd, docker-compose): de eerste seconden faalt de
  * verbinding dan nog.
  */
+/** Wat de config zegt, genormaliseerd naar iets wat `nietBereikbaarHint` kent. */
+function protocolKeuze(protocol: string): Protocol | 'auto' {
+  return protocol === 'ollama' || protocol === 'openai' ? protocol : 'auto';
+}
+
+/** Dezelfde wachtregels voor chat en embed; alleen het woord verschilt. */
+function wachtLogger(log: (line: string) => void, wat: string, host: string) {
+  return (attempt: number, waited: number) => {
+    if (attempt === 1) log(`Wachten op de ${wat} op ${host}…`);
+    else if (waited % 5000 < 1100) log(`  …nog steeds wachten (${Math.round(waited / 1000)}s)`);
+  };
+}
+
+/** De hint bij "niets luisterde", met het protocol uit de config erbij. */
+function onbereikbaarHint(cfg: AppConfig, doel: 'chat' | 'embed'): string | undefined {
+  const keuze = protocolKeuze(doel === 'chat' ? cfg.chat.protocol : (cfg.embed?.protocol ?? 'auto'));
+  return nietBereikbaarHint(keuze === 'auto' ? null : keuze);
+}
+
 async function wachtOpServer(
   host: string,
   timeoutMs: number,
+  /**
+   * Wat er in de config staat. Bij `auto` weten we het echt niet en blijft de
+   * hint algemeen; staat er `openai`, dan is "start `ollama serve`" onzin en
+   * stuurt hij de beheerder naar een programma dat hij niet draait en een
+   * document dat niet over zijn opstelling gaat. Die hint gaat bovendien
+   * onvertaald door naar élke bezoeker.
+   */
+  gekozen: Protocol | 'auto',
   onRetry?: (attempt: number, waitedMs: number) => void,
 ): Promise<Protocol> {
   const deadline = Date.now() + timeoutMs;
@@ -161,7 +188,8 @@ async function wachtOpServer(
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
-  throw last ?? new ModelError(`${host} reageerde niet binnen ${timeoutMs} ms.`, nietBereikbaarHint(null));
+  throw last ?? new ModelError(`${host} reageerde niet binnen ${timeoutMs} ms.`,
+    nietBereikbaarHint(gekozen === 'auto' ? null : gekozen));
 }
 
 /**
@@ -189,6 +217,23 @@ async function beslechten(
   } else {
     await controleerModel(endpoint.host, protocol, endpoint.model, doel);
   }
+  // De capability meteen vaststellen, uit dezelfde bron. `chatStream` deed dat
+  // met een eigen `/api/tags`-verzoek dat óók zijn mislukking onthield; die
+  // informatie ligt hier al klaar en is gegarandeerd vóór de eerste vraag
+  // opgehaald. Lukt `beslechten()` niet, dan komt `chatStream` er sowieso niet
+  // doorheen — de stille terugval op `false` bestaat daarmee niet meer.
+  if (doel === 'chat' && protocol === 'ollama') {
+    try {
+      const modellen = await ollama.listModels(endpoint.host);
+      const gevonden = modellen.find(
+        (m) => m.name === endpoint.model || m.name.split(':')[0] === endpoint.model.split(':')[0],
+      );
+      denktPerEndpoint.set(endpoint as ChatEndpoint, gevonden?.capabilities.includes('thinking') ?? false);
+    } catch {
+      // Liever niets meesturen dan een HTTP 400 riskeren.
+      denktPerEndpoint.set(endpoint as ChatEndpoint, false);
+    }
+  }
   // Eén keer per endpoint. Zonder dit kost elke vraag en elke embed-batch twee
   // extra verzoeken aan de modelserver om iets vast te stellen wat niet
   // verandert zolang het proces draait.
@@ -209,7 +254,10 @@ async function zorgVoorEndpoint(
   const pending = beslechting.get(endpoint);
   if (pending) return pending;
   const work = beslechten(endpoint, doel, (line) => {
-    if (!beslecht.has(endpoint)) console.warn(`  ℹ️  ${line}`);
+    // Geen `beslecht.has()`-wacht: die wordt pas ná álle logregels gezet, dus
+    // hij onderdrukte nooit iets. De memoïsatie hierboven zorgt er al voor dat
+    // dit per endpoint één keer draait.
+    console.warn(`  ℹ️  ${line}`);
   }).finally(() => beslechting.delete(endpoint));
   beslechting.set(endpoint, work);
   return work;
@@ -262,26 +310,17 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
 /* ---------------- chatten ---------------- */
 
 /**
- * Onthoudt of het chatmodel kan denken. `think: false` blind meesturen kan
- * niet: een model zónder die capability antwoordt met HTTP 400. Eén keer
- * opzoeken per proces is genoeg — het model verandert niet tijdens een run.
+ * Of het chatmodel kan denken. `think: false` blind meesturen kan niet: een
+ * model zónder die capability antwoordt met HTTP 400.
+ *
+ * Wordt bepaald in `beslechten()`, uit dezelfde `/api/tags`-respons die daar
+ * tóch al opgehaald wordt. Het stond hier als een eigen, gememoïseerd verzoek,
+ * en dat memoïseerde ook de míslukking: één trage `/api/tags` (Ollama leest
+ * daarvoor de manifests van elk geïnstalleerd model, en `get()` geeft na 5 s
+ * op) zette dit permanent op `false` voor de rest van de procesduur. Een
+ * denkmodel leverde dan bij élke vraag alleen redenering en geen `content`.
  */
-let denktModel: boolean | null = null;
-
-async function chatModelDenkt(ep: ChatEndpoint): Promise<boolean> {
-  if (denktModel !== null) return denktModel;
-  try {
-    const modellen = await ollama.listModels(ep.host);
-    const gevonden = modellen.find(
-      (m) => m.name === ep.model || m.name.split(':')[0] === ep.model.split(':')[0],
-    );
-    denktModel = gevonden?.capabilities.includes('thinking') ?? false;
-  } catch {
-    // Lukt het opzoeken niet, dan liever niets meesturen dan een 400 riskeren.
-    denktModel = false;
-  }
-  return denktModel;
-}
+const denktPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
 /**
  * Gemma-achtige chat-templates kennen geen system-role en weigeren het hele
@@ -316,7 +355,7 @@ export async function* chatStream(
           numCtx: ep.numCtx,
           maxTokens: ep.maxTokens,
           keepAlive: ep.keepAlive,
-          denkt: await chatModelDenkt(ep),
+          denkt: denktPerEndpoint.get(ep) ?? false,
         },
         messages,
         slot,
@@ -346,7 +385,7 @@ export async function* chatStream(
       }
     }
   } finally {
-    waarschuwOverContext(slot, ep.numCtx);
+    waarschuwOverContext(slot, ep.numCtx, protocol);
   }
   if (slot.reden !== 'stop') throw new IncompleteAnswerError(slot.reden ?? 'missing completion');
 }
@@ -369,16 +408,33 @@ export interface ProviderStatus {
   hint: string | null;
 }
 
+/**
+ * De modelinfo die drie routes tonen. Stond vier keer uitgeschreven — in
+ * `status()` hieronder, in `/api/config`, in `/api/stats` en in het beginobject
+ * van `app.ts` — en een nieuw veld moest dan op vier plekken bij, met een
+ * typecheck die dat alleen ziet als het veld verplicht is.
+ */
+export function modelInfo(cfg: AppConfig) {
+  return {
+    chatModel: cfg.chat.model,
+    embedModel: cfg.embed?.model ?? null,
+    embedProtocol: cfg.embed?.protocol ?? null,
+    searchMode: (cfg.embed ? 'hybrid' : 'keyword') as 'hybrid' | 'keyword',
+  };
+}
+
+/** De beginstand vóór de eerste koppelingspoging; `app.ts` gebruikt dezelfde vorm. */
+export function initialStatus(cfg: AppConfig, message: string): ProviderStatus {
+  return status(cfg, { message });
+}
+
 function status(cfg: AppConfig, extra: Partial<ProviderStatus>): ProviderStatus {
   return {
     ok: false,
     host: cfg.chat.host,
     version: null,
-    chatModel: cfg.chat.model,
     chatProtocol: cfg.chat.protocol,
-    embedModel: cfg.embed?.model ?? null,
-    embedProtocol: cfg.embed?.protocol ?? null,
-    searchMode: cfg.embed ? 'hybrid' : 'keyword',
+    ...modelInfo(cfg),
     message: '',
     hint: null,
     ...extra,
@@ -397,9 +453,8 @@ export async function connect(
 ): Promise<ProviderStatus> {
   if (opts.skipChat) return connectEmbedOnly(cfg, log);
   try {
-    const protocol = await wachtOpServer(cfg.chat.host, cfg.chat.startupTimeoutMs, (attempt, waited) => {
-      if (attempt === 1) log(`Wachten op de modelserver op ${cfg.chat.host}…`);
-      else if (waited % 5000 < 1100) log(`  …nog steeds wachten (${Math.round(waited / 1000)}s)`);
+    const protocol = await wachtOpServer(cfg.chat.host, cfg.chat.startupTimeoutMs, protocolKeuze(cfg.chat.protocol), (attempt, waited) => {
+      wachtLogger(log, 'modelserver', cfg.chat.host)(attempt, waited);
     });
     const versie = protocol === 'ollama' ? await ollama.version(cfg.chat.host) : null;
     log(
@@ -451,7 +506,7 @@ export async function connect(
       message: err.message,
       // De "start hem dan"-hint alleen als er écht niets luisterde. Antwoordde de
       // server met een status, dan draait hij en is die hint misleidend.
-      hint: err.hint ?? (err.status === null ? nietBereikbaarHint(null) : undefined) ?? null,
+      hint: err.hint ?? (err.status === null ? onbereikbaarHint(cfg, 'chat') : undefined) ?? null,
     });
   }
 }
@@ -474,9 +529,8 @@ async function connectEmbedOnly(
     });
   }
   try {
-    await wachtOpServer(cfg.embed.host, cfg.chat.startupTimeoutMs, (attempt, waited) => {
-      if (attempt === 1) log(`Wachten op de embed-server op ${cfg.embed!.host}…`);
-      else if (waited % 5000 < 1100) log(`  …nog steeds wachten (${Math.round(waited / 1000)}s)`);
+    await wachtOpServer(cfg.embed.host, cfg.chat.startupTimeoutMs, protocolKeuze(cfg.embed.protocol), (attempt, waited) => {
+      wachtLogger(log, 'embed-server', cfg.embed!.host)(attempt, waited);
     });
     await beslechten(cfg.embed, 'embed', log);
     log(`Embedden met ${cfg.embed.model} op ${cfg.embed.host}.`);
@@ -487,7 +541,7 @@ async function connectEmbedOnly(
     return status(cfg, {
       ok: false,
       message: err.message,
-      hint: err.hint ?? (err.status === null ? nietBereikbaarHint(null) : undefined) ?? null,
+      hint: err.hint ?? (err.status === null ? onbereikbaarHint(cfg, 'embed') : undefined) ?? null,
     });
   }
 }

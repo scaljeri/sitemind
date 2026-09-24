@@ -1,7 +1,7 @@
 import type { AppConfig } from './config.js';
 import { extractPage } from './extract.js';
 import { chunkPage, embeddableText } from './chunk.js';
-import { embedModelName, ModelError } from './provider.js';
+import { ModelError, resolveEmbedModel } from './provider.js';
 import { embedDocuments } from './embed-batcher.js';
 import type { Store } from './store.js';
 
@@ -17,12 +17,8 @@ import type { Store } from './store.js';
  */
 
 export interface IndexedPage {
-  url: string;
-  title: string;
   chunks: number;
-  /** Tijd van ontvangen HTML tot weggeschreven fragmenten. */
-  ms: number;
-  /** Daarvan besteed aan het embedden; meestal het leeuwendeel. */
+  /** Het leeuwendeel van de tijd; de uploader telt deze drie op. */
   embedMs: number;
   extractMs: number;
   storeMs: number;
@@ -36,7 +32,6 @@ export interface IndexedPage {
  */
 export interface EmptyPage {
   empty: true;
-  url: string;
 }
 
 export type IndexResult = IndexedPage | EmptyPage;
@@ -67,7 +62,6 @@ export async function indexPage(
   source: string,
   cfg: AppConfig,
   store: Store,
-  onStatus?: (bericht: string) => void,
   signal?: AbortSignal,
 ): Promise<IndexResult> {
   signal?.throwIfAborted();
@@ -78,12 +72,16 @@ export async function indexPage(
   if (!chunks.length) {
     // Een mislukte extractie is geen verwijderopdracht. Behoud de bestaande
     // versie; alleen een geslaagde indexering of expliciete DELETE vervangt die.
-    return { empty: true, url: page.url };
+    return { empty: true };
   }
 
   const extractMs = Date.now() - start;
   const embedStart = Date.now();
-  const model = embedModelName(cfg) ?? '';
+  // Eén keer, en ná het oplossen. `embedModelName()` geeft bij een lege
+  // `embed.model` (automatisch kiezen) nog '' terug, terwijl de naam verderop
+  // wél ingevuld is: de reuse-lookup zocht dan op de verkeerde naam en vond
+  // niets, waarna elke pagina bij de eerste run onnodig opnieuw embedde.
+  const model = await resolveEmbedModel(cfg);
   const reusable = cfg.embed && !page.force
     ? store.reusableEmbeddings({ source, externalId: page.externalId, url: page.url }, model)
     : new Map<string, Float32Array>();
@@ -97,7 +95,6 @@ export async function indexPage(
   });
   for (let i = 0; i < missing.length; i += cfg.server.embedBatchSize) {
     const batch = missing.slice(i, i + cfg.server.embedBatchSize);
-    onStatus?.(`Fragmenten embedden (${Math.min(i + batch.length, missing.length)}/${missing.length})`);
     const generated = await embedDocuments(cfg, batch.map((c) => c.text), signal);
     batch.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
   }
@@ -111,6 +108,26 @@ export async function indexPage(
     reusable.clear();
   }
   if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelError('Embedding dimensions differ within one document.');
+  // De indexbrede toets. Die hierboven kijkt alleen binnen één document, en
+  // `pages.embed_model` is een náám — die verandert niet als het model eronder
+  // wél verandert. Komt er een build met 768 dimensies onder dezelfde naam,
+  // dan krijgen de gewijzigde pagina's 768 en houden alle andere 1024;
+  // `vectorSearch` slaat blokken met een afwijkende dimensie over, dus
+  // vectorzoeken levert vanaf dat moment alleen die handvol pagina's op.
+  // Zonder fout, zonder waarschuwing, met BM25 dat gewoon blijft werken.
+  const dim = vectors[0]?.length ?? 0;
+  if (cfg.embed && dim) {
+    const bekend = Number(store.getMeta(`embedDim:${model}`) ?? 0);
+    if (!bekend) store.setMeta(`embedDim:${model}`, String(dim));
+    else if (bekend !== dim) {
+      throw new ModelError(
+        `Model "${model}" levert nu ${dim} dimensies terwijl de index er ${bekend} bevat. ` +
+          `Alle bestaande pagina's zouden onvindbaar worden op betekenis. Geef het model een ` +
+          `andere naam in de config, of verwijder de index (index.db, index.db-wal, index.db-shm) ` +
+          `en push opnieuw.`,
+      );
+    }
+  }
   const embedMs = Date.now() - embedStart;
   const storeStart = Date.now();
 
@@ -124,7 +141,7 @@ export async function indexPage(
       language: extracted.language,
       // Leeg als er geen embed-endpoint is: dan staan er geen vectoren bij deze
       // pagina, en `loadVectors` moet hem niet aan een model toeschrijven.
-      embedModel: embedModelName(cfg) ?? '',
+      embedModel: model,
       sourceUpdated: page.sourceUpdated ?? null,
       contentHash: page.contentHash ?? null,
       inputHash: page.inputHash ?? null,
@@ -135,10 +152,7 @@ export async function indexPage(
   );
 
   return {
-    url: extracted.url,
-    title: extracted.title,
     chunks: chunks.length,
-    ms: Date.now() - start,
     embedMs,
     extractMs,
     storeMs: Date.now() - storeStart,

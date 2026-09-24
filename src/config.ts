@@ -313,9 +313,13 @@ function controleerTypen<T extends object>(base: T, merged: T, waar: string, bro
         throw new Error(`${pad} moet tussen 0 en 1 liggen.`);
       }
     }
-    // Strings met een vrije vorm (host, userAgent, keepAlive) worden elders
-    // gecontroleerd; hier alleen dat het type niet omslaat.
-    if (typeof standaard === 'string' && typeof waarde !== 'string' && typeof waarde !== 'number') {
+    // Strings met een vrije vorm (host, keepAlive) worden elders gecontroleerd;
+    // hier alleen dat het type niet omslaat. De getal-uitzondering bestaat voor
+    // `keepAlive: string | number` en gold per ongeluk voor élk tekstveld:
+    // `"model": 3` kwam er zo doorheen en knalde pas in `provider.ts` op
+    // `.trim()` — een TypeError, dus geen ModelError, dus geen nette melding.
+    const magGetal = pad.endsWith('.keepAlive');
+    if (typeof standaard === 'string' && typeof waarde !== 'string' && !(magGetal && typeof waarde === 'number')) {
       throw new Error(`${pad} in ${bron} moet tekst zijn (kreeg: ${JSON.stringify(waarde)}).`);
     }
   }
@@ -509,16 +513,37 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   const chatModel = readEnv('CHAT_MODEL');
   if (chatModel !== undefined) chat.model = chatModel.trim();
   const embedHost = readEnv('EMBED_HOST');
+  const embedModelEnv = readEnv('EMBED_MODEL');
+  // Stil negeren is hier het ergste van drie kwaden — dezelfde redenering als
+  // bij `readEnv` en de AI_SITE_-variabelen. Een image met `"embed": null` in
+  // de gebakken config, gedeployed mét SITEMIND_EMBED_HOST (precies wat het
+  // k8s-voorbeeld zet), deed dan niets: zoeken bleef trefwoord-only en de enige
+  // knop die de container bood was een no-op.
+  if (!embed && (embedHost || embedModelEnv !== undefined)) {
+    throw new Error(
+      `SITEMIND_EMBED_HOST of SITEMIND_EMBED_MODEL is gezet, maar ${abs} heeft "embed": null — ` +
+        `dan worden er geen vectoren gemaakt en doen die variabelen niets. Haal die regel uit de ` +
+        `config, of laat de variabelen weg.`,
+    );
+  }
   if (embedHost && embed) embed.host = normalizeHost(embedHost);
-  const embedModel = readEnv('EMBED_MODEL');
-  if (embedModel !== undefined && embed) embed.model = embedModel.trim();
+  if (embedModelEnv !== undefined && embed) embed.model = embedModelEnv.trim();
 
   const server = mergeSection(DEFAULTS.server, raw.server, 'server', abs);
   // In een container is 127.0.0.1 alleen door de container zélf bereikbaar, en
   // dat leest van buiten als "de app start niet".
   const serverHost = readEnv('HOST');
+  // Leeg is een fout en geen stille terugval, net als bij SITEMIND_DB_PATH: een
+  // variabele die je zet en die niets doet, is niet te onderscheiden van een
+  // variabele die niet werkt.
+  if (serverHost !== undefined && !serverHost.trim()) {
+    throw new Error('SITEMIND_HOST is gezet maar leeg; geef een adres (bijvoorbeeld 0.0.0.0).');
+  }
   if (serverHost) server.host = serverHost.trim();
   const serverPort = readEnv('PORT');
+  if (serverPort !== undefined && !serverPort.trim()) {
+    throw new Error('SITEMIND_PORT is gezet maar leeg; geef een poortnummer.');
+  }
   if (serverPort) {
     const poort = Number(serverPort);
     if (!Number.isInteger(poort) || poort < 1 || poort > 65535) {

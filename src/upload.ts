@@ -316,6 +316,19 @@ function leesItem(waarde: unknown, index: number): UploadItem | UploadFout {
         { id, url: obj.url },
       );
     }
+    // Een getal is milliseconden. Seconden-sinds-epoch is de gangbare
+    // vergissing (veel export-API's geven dat) en landt in 1970: eindig, dus
+    // geen fout, maar het item zakt permanent naar de bodem van de
+    // leeftijdsweging en toont 1970 in de statistieken. Dat is exact wat de
+    // regel hierboven verbiedt, alleen via een andere deur. Alles vóór 1973 is
+    // hier geen echte datum.
+    if (typeof obj.lastUpdated === 'number' && Math.abs(ms) < 1e11) {
+      return fout(
+        `"lastUpdated" looks like seconds since the epoch (${obj.lastUpdated}); it must be ` +
+          `milliseconds, or an ISO-8601 string (2026-09-07T10:03:00Z)`,
+        { id, url: obj.url },
+      );
+    }
     lastUpdated = ms;
   }
 

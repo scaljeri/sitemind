@@ -71,7 +71,7 @@ export function metDeadline(signal: AbortSignal | undefined, ms: number): {
  * Dat verschil bepaalt of de app de modelserver als offline markeert, dus het
  * mag niet verloren gaan in één generieke catch.
  */
-export function isKlantAbort(signal: AbortSignal | undefined): boolean {
+function isKlantAbort(signal: AbortSignal | undefined): boolean {
   // Ook onze eigen fetch-deadline kan tijdens het uitlezen AbortError geven.
   // Alleen het oorspronkelijke afnemerssignaal bewijst een annulering.
   return signal?.aborted === true;
@@ -122,7 +122,7 @@ function hintBijStatus(status: number, protocol: Protocol): string | undefined {
   return undefined;
 }
 
-export const OLLAMA_NIET_GESTART =
+const OLLAMA_NIET_GESTART =
   'Start de server met `ollama serve` (zie OLLAMA.md) en probeer het opnieuw.';
 
 /** De hint bij "er luisterde niets": alleen bij Ollama is starten de vervolgstap. */
@@ -247,11 +247,19 @@ export interface StreamSlot {
  * het model de instructies negeert. vLLM kapt niet af maar geeft een 400 — daar
  * blijft de waarschuwing dus stil, en dat klopt.
  */
-export function waarschuwOverContext(slot: StreamSlot, numCtx: number): void {
+export function waarschuwOverContext(slot: StreamSlot, numCtx: number, protocol: Protocol): void {
   if (slot.promptTokens !== null && slot.promptTokens > 0 && slot.promptTokens >= numCtx - 512) {
+    // De diagnose én de vervolgstap verschillen per protocol. Eén tekst voor
+    // allebei was bij vLLM twee keer onjuist: die kapt niet af maar weigert met
+    // HTTP 400, en `chat.numCtx` doet daar niets aan het venster — dat is
+    // `--max-model-len`. Bovendien vuurde hij daar bij élke vraag, omdat
+    // `numCtx` bij OpenAI alleen een aanname over die server is.
     console.warn(
-      `  ⚠️  De prompt vulde ${slot.promptTokens} van ${numCtx} tokens. Verlaag "search.topK" of ` +
-        'verhoog "chat.numCtx" — hierboven kapt de server de prompt af en verdwijnt de systeemprompt.',
+      protocol === 'ollama'
+        ? `  ⚠️  De prompt vulde ${slot.promptTokens} van ${numCtx} tokens. Verlaag "search.topK" of ` +
+          'verhoog "chat.numCtx" — hierboven kapt Ollama de prompt af en verdwijnt de systeemprompt.'
+        : `  ⚠️  De prompt was ${slot.promptTokens} tokens terwijl "chat.numCtx" op ${numCtx} staat. ` +
+          'Deze server kapt niet af maar weigert met HTTP 400; zet "chat.numCtx" gelijk aan --max-model-len.',
     );
   }
   if (slot.reden && slot.reden !== 'stop') {

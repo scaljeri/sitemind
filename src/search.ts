@@ -121,11 +121,15 @@ export async function search(
 
     const ranked = [...fused.entries()];
 
-    // Eerst ophalen, dán wegen, dán afkappen. Twee redenen om in deze volgorde te
-    // werken. Een id dat inmiddels weg is (een push tussendoor) zou anders een
-    // plek in de top-K bezetten en daarna verdwijnen, waardoor er minder
-    // resultaten overblijven dan er goede kandidaten waren. En de leeftijd zit in
-    // de fragmentrij, dus vóór `getChunks` valt er niets te wegen.
+    // Eerst ophalen, dán wegen, dán afkappen: de leeftijd zit in de fragmentrij,
+    // dus vóór `getChunks` valt er niets te wegen.
+    //
+    // De tweede reden die hier stond — een id dat inmiddels weg is zou een plek
+    // in de top-K bezetten — geldt niet meer. `searchCandidates` doet alles in
+    // één snapshot, dus `chunks` bevat per definitie de unie van beide
+    // treffer-lijsten. De `if (!chunk) continue` hieronder en die in `add` zijn
+    // daarmee onbereikbaar; ze blijven staan als goedkope vangregel, maar
+    // verdedig de volgorde er niet mee.
     const { recencyBoost, recencyHalfLifeDays, minScore, topK } = cfg.search;
     const nu = Date.now();
 
@@ -182,8 +186,17 @@ export interface Citation {
   source: string;
 }
 
-/** De fragmenten die de LLM krijgt, plus de verwijzingen die de UI toont. */
-export function buildCitations(hits: Hit[]): Citation[] {
+/**
+ * De fragmenten die de LLM krijgt, plus de verwijzingen die de UI toont.
+ *
+ * `compact` laat `heading` en `snippet` weg. Die twee stammen uit de tijd dat
+ * de lijst per frágment een kaartje toonde; sinds hij per pagina groepeert
+ * leest de frontend ze niet meer. Over de SSE waren ze bij `topK: 8` ruim 2 KB
+ * per vraag die alleen verstuurd werd om weggegooid te worden. `/api/search`
+ * geeft ze wél, want dat is de losse zoek-API en daar kan een afnemer ze
+ * gebruiken.
+ */
+export function buildCitations(hits: Hit[], opties: { compact?: boolean } = {}): Citation[] {
   return hits.map((hit, i) => ({
     n: i + 1,
     pageId: hit.pageId,
@@ -191,8 +204,8 @@ export function buildCitations(hits: Hit[]): Citation[] {
     url: hit.anchorUrl,
     pageUrl: hit.url,
     title: hit.pageTitle,
-    heading: hit.heading,
-    snippet: hit.text.slice(0, 240).trim(),
+    heading: opties.compact ? '' : hit.heading,
+    snippet: opties.compact ? '' : hit.text.slice(0, 240).trim(),
     source: hit.sourceTitle,
   }));
 }

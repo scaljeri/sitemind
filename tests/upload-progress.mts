@@ -7,13 +7,11 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runner } from './harness.mjs';
 
 export async function testUploadProgress(check: (name: string, ok: boolean, detail?: string) => void) {
   console.log('\nVaste uploadvoortgang');
-  const run = async (name: string, fn: () => void | Promise<void>) => {
-    try { await fn(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+  const run = runner(check);
   const script = new URL('../scripts/upload.js', import.meta.url).pathname;
   const source = readFileSync(script, 'utf8');
   const reporting = source.slice(source.indexOf('/* ---------------- reporting'), source.indexOf('/* ---------------- main'));

@@ -131,8 +131,7 @@ function parseArgs(argv) {
 const interactive = process.stdin.isTTY && process.stdout.isTTY;
 
 /** Never ask without a TTY: a cron job would hang on the prompt forever. */
-function require_(value, field, how) {
-  if (value) return value;
+function demand(field, how) {
   throw new Error(`${field} is missing and there is no terminal to ask. Pass ${how}.`);
 }
 
@@ -638,7 +637,7 @@ async function main() {
   if (!base) {
     base = interactive
       ? await ask('Address of the app', 'http://localhost:4173')
-      : require_('', 'The address of the app', '--url or SITEMIND_URL');
+      : demand('The address of the app', '--url or SITEMIND_URL');
   }
   base = base.replace(/\/+$/, '');
   try {
@@ -651,7 +650,7 @@ async function main() {
   if (!token) {
     token = interactive
       ? await askSecret('Access token')
-      : require_('', 'The access token', '--token or SITEMIND_ACCESS_TOKEN');
+      : demand('The access token', '--token or SITEMIND_ACCESS_TOKEN');
   }
 
   // Validates the token and returns the sources in one call. That way a wrong
@@ -677,7 +676,7 @@ async function main() {
 
   let source = args.source;
   if (!source) {
-    if (!interactive) require_('', 'The source', '--source');
+    if (!interactive) demand('The source', '--source');
     console.log('\n  Sources:');
     sources.forEach((s, i) => {
       console.log(`   ${String(i + 1).padStart(2)}. ${s.id}  —  ${s.title} (${s.pages} pages)`);
@@ -712,7 +711,7 @@ async function main() {
 
   let path = args.paths[0];
   if (!path) {
-    if (!interactive) require_('', 'The path to the items', 'a file or folder as an argument');
+    if (!interactive) demand('The path to the items', 'a file or folder as an argument');
     path = await ask('File or folder with JSON items');
     if (!path) throw new Error('No path given.');
   }

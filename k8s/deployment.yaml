@@ -105,8 +105,10 @@ spec:
             periodSeconds: 10
           livenessProbe:
             httpGet: { path: /api/status, port: http }
-            # Ruim: bij het opstarten wacht de app tot chat.startupTimeoutMs
-            # (30 s) op de modelserver, plus de warmup van een groot model.
+            # Ruim, maar niet omdat de app traag antwoordt: `listen()` gaat
+            # vóór het verbinden met de modelserver, dus /api/status reageert
+            # meteen. De marge is er voor een trage eerste start van de
+            # zoekworker op een grote index.
             initialDelaySeconds: 60
             periodSeconds: 30
             timeoutSeconds: 5

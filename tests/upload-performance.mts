@@ -10,6 +10,7 @@ import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { inputHash, leesItems } from '../src/upload.js';
 import { embedDocuments } from '../src/embed-batcher.js';
+import { runner } from './harness.mjs';
 
 const child = promisify(execFile);
 const script = new URL('../scripts/upload.js', import.meta.url).pathname;
@@ -26,10 +27,7 @@ const rawVector = (text: string) => [1 + [...text].reduce((sum, char) => sum + c
 export async function testUploadPerformance(check: (name: string, ok: boolean, detail?: string) => void) {
   console.log('\nBulk-upload van script tot opslag');
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-bulk-'));
-  const run = async (name: string, fn: () => Promise<void>) => {
-    try { await fn(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+  const run = runner(check);
   const invoke = (base: string, path: string, args: string[] = []) => child(process.execPath,
     [script, '--source', 'a', path, '--url', base, '--token', 'test', '--yes', '--quiet', ...args], { timeout: 20000 });
   let embedCalls: string[][] = [];

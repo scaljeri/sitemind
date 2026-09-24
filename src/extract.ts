@@ -52,9 +52,16 @@ const CHROME_BUITEN_INHOUD = ['header', 'aside', '[role="banner"]'].join(',');
 
 const MAIN_CANDIDATES = ['main', 'article', '[role="main"]', '#content', '.content', '.markdown-body'];
 
-/** Elementen waar een regelovergang hoort; zie de toelichting in `extractPage`. */
+/**
+ * Elementen waar een regelovergang hoort; zie de toelichting in `extractPage`.
+ *
+ * `th` en `td` staan er bewust bij. Zonder die twee plakte de celtekst van een
+ * tabel binnen een `li` of `blockquote` aaneen tot "NaamStatus" — dezelfde bug
+ * als bij cheerio's `.text()` op blokkinderen, en daarmee bestonden de
+ * BM25-tokens van die cellen niet meer.
+ */
 const BLOKELEMENTEN =
-  'p,div,li,tr,dd,dt,h1,h2,h3,h4,h5,h6,pre,blockquote,figcaption,summary,section,article';
+  'p,div,li,tr,th,td,dd,dt,h1,h2,h3,h4,h5,h6,pre,blockquote,figcaption,summary,section,article';
 
 /** Containers waarvan we de tekst als geheel pakken; kinderen niet nog eens. */
 const CONTAINERS = 'pre,table,blockquote,dd,dt,figcaption';
@@ -166,10 +173,31 @@ export function extractPage(url: string, html: string): ExtractedPage {
       (el) => el.length === 1 && (bodyLengte === 0 || squash(el.text()).length >= bodyLengte / 2),
     ) ?? $('body');
 
-  root.find(NOISE).remove();
-  root.find(CHROME_ALTIJD).remove();
-  root
-    .find(CHROME_BUITEN_INHOUD)
+  /**
+   * `find()` mét context sorteert het resultaat met `compareDocumentPosition`,
+   * en dat zoekt per knoop zijn index op in de kinderlijst van de ouder:
+   * kwadratisch zodra één element duizenden directe kinderen heeft. Gemeten op
+   * een vlakke pagina met 8000 alinea's: 542 ms voor `extractPage`, tegen 77 ms
+   * met dezelfde tekst in `<section>`-groepen. Per aanroep geïsoleerd was het
+   * 67 ms tegen 1 ms — ook voor een selector met nul treffers, want de kosten
+   * zitten in het sorteren en niet in het matchen. Deze functie deed dat zes
+   * keer per pagina.
+   *
+   * `$(sel)` zoekt documentbreed en sorteert niet; de filter houdt alleen wat
+   * binnen de root valt.
+   */
+  const rootEl = root[0];
+  const zoek = (sel: string): cheerio.Cheerio<Element> =>
+    (rootEl
+      ? $(sel).filter((_, el) => {
+          for (let n: AnyNode | null = el; n; n = n.parent) if (n === rootEl) return true;
+          return false;
+        })
+      : root.find(sel)) as cheerio.Cheerio<Element>;
+
+  zoek(NOISE).remove();
+  zoek(CHROME_ALTIJD).remove();
+  zoek(CHROME_BUITEN_INHOUD)
     .filter((_, el) => $(el).parents('article,main').length === 0)
     .remove();
 
@@ -178,8 +206,8 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // de plugins</div></li>` werd "PluginsBeheer de plugins", en het trefwoord
   // waarop BM25 moet matchen bestond dan niet meer. `squash` ruimt de extra
   // regeleinden weer op, en `tableToMarkdown` maakt er in cellen spaties van.
-  root.find('br').replaceWith('\n');
-  root.find(BLOKELEMENTEN).each((_, el) => {
+  zoek('br').replaceWith('\n');
+  zoek(BLOKELEMENTEN).each((_, el) => {
     if (el.tagName !== 'pre' && $(el).parents('pre').length === 0) $(el).prepend('\n').append('\n');
   });
 
@@ -189,10 +217,14 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // verwijzing kan overnemen. Het downloadscript maakt relatieve hrefs al
   // absoluut; `new URL(..., url)` is hier een vangnet voor aanbieders die dat
   // niet doen. Absolute URL's worden inhoudelijk ongemoeid gelaten.
-  root.find('a[href]').each((_, el) => {
+  zoek('a[href]').each((_, el) => {
     const link = $(el);
     if (link.parents('pre,code').length) return;
-    const label = squash(link.text());
+    // De blokmarkeringen zijn hierboven al gezet, dus `link.text()` kan
+    // regeleinden bevatten. Een markdown-link mag niet over regels lopen; dan
+    // staat de haakjesnotatie letterlijk in het antwoord. Komt voor bij
+    // Confluence-"card"-links en teaserblokken.
+    const label = squash(link.text()).replace(/\s+/g, ' ');
     if (!label) return;
     const rawHref = link.attr('href')!;
     // Een kale fragmentlink verwijst naar een anker op dezelfde pagina; die
@@ -263,15 +295,29 @@ export function extractPage(url: string, html: string): ExtractedPage {
       continue;
     }
 
-    // Een quote of lijstitem met code mag niet als één gewone tekst worden
-    // samengevouwen: bezoek de pre-kinderen afzonderlijk met hun eigen witruimte.
-    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && $el.find('pre').length) {
+    // Een quote of lijstitem met code, een tabel of een kop mag niet als één
+    // gewone tekst worden samengevouwen: bezoek de kinderen afzonderlijk.
+    //
+    // Alleen `pre` stond hier. Een tabel binnen een `li` of `blockquote` ging
+    // daardoor via `$el.text()` in plaats van via `tableToMarkdown`: cellen
+    // plakten aaneen en de kolomrelatie verdween. En een kop binnen zo'n
+    // container bereikte `headingPath` nooit, want de kopafhandeling hierboven
+    // kwam er niet aan te pas — Confluence-panels renderen regelmatig als
+    // `blockquote`, dus dan miste het fragment zijn kopcontext én zijn
+    // deeplink, en gold de kop-uitzondering op de ruisgrens niet.
+    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && $el.find('pre,table,h1,h2,h3,h4,h5,h6').length) {
       stack.push(null);
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
       continue;
     }
     if (tag === 'table') push(tableToMarkdown($, el));
-    else if (tag === 'pre') push(fenceCode($el.text()), true);
+    else if (tag === 'pre') {
+      // Een lege `<pre>` gaf ```\n\n``` — zeven tekens die zowel de
+      // `if (clean)`-controle als de lengtefilter passeerden en zo in het
+      // fragment, de prompt en de embedding belandden.
+      const ruw = $el.text();
+      if (ruw.trim()) push(fenceCode(ruw), true);
+    }
     // Geneste lijsten komen als eigen <li> langs; hier alleen de eigen tekst.
     else if (tag === 'li') {
       push(`- ${squash($el.clone().find('ul,ol').remove().end().text())}`);

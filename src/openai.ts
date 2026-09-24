@@ -41,6 +41,13 @@ export async function embed(host: string, model: string, input: string[], signal
     }
     vectors[at] = normalize(Float32Array.from(row.embedding));
   });
+  // Dezelfde controle als de Ollama-kant. Hij ontbrak hier, terwijl de
+  // embed-batcher teksten over itemgrenzen bundelt: een batch met afwijkende
+  // dimensies kan dan over twee documenten verdeeld raken en per document
+  // consistent lijken, waarna de controle in `indexPage` niets ziet.
+  if (vectors.some((v) => v.length !== vectors[0]!.length)) {
+    throw new ModelError('De modelserver gaf vectoren met verschillende dimensies binnen één batch.');
+  }
   return vectors;
 }
 
