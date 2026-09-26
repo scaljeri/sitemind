@@ -238,10 +238,21 @@ export async function collectFiles(path) {
   return { abs, files, countable };
 }
 
+/** Inside a string only a quote or a backslash can change the scanner's state. */
+const STRING_STOP = /["\\]/g;
+
 /**
  * Frame one JSON value at a time. JSON.parse validates each complete value;
  * this scanner only tracks strings, nesting and top-level array separators.
  * Input chunks are decoded by Node's stream, including split UTF-8 characters.
+ *
+ * Inside a string it jumps to the next quote or backslash instead of looking
+ * at every character: bodies are nearly all string, and the character loop
+ * was most of the time spent reading an export. Measured on 20 MB: 430–790 ms
+ * before, 250–350 ms after; on 24 MB dense with escapes, 480 → 318 ms.
+ *
+ * Each frame carries `bytes`, the UTF-8 size of its JSON text, so the uploader
+ * can size batches without serialising every item a second time.
  */
 export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
   let state = 'start', array = false, index = 0;
@@ -256,9 +267,10 @@ export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
   const finish = () => {
     const value = oversized ? undefined : JSON.parse(pieces.join(''));
     const error = oversized ? `item exceeds ${maxItemBytes} bytes of JSON; split this item` : null;
+    const size = bytes;
     pieces = []; bytes = 0; oversized = false;
     state = array ? 'after-item' : 'end';
-    return { value, error, index: index++, array };
+    return { value, error, index: index++, array, bytes: size };
   };
   for await (const chunk of chunks) {
     let start = state === 'value' ? 0 : -1;
@@ -286,6 +298,15 @@ export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
         if (escaped) escaped = false;
         else if (c === '\\') escaped = true;
         else if (c === '"') quoted = false;
+        else {
+          // Nothing between here and the next quote or backslash matters; the
+          // loop's `i++` lands on it. Without one, the rest of the chunk is
+          // string and is appended below.
+          STRING_STOP.lastIndex = i + 1;
+          const stop = STRING_STOP.exec(chunk);
+          i = (stop ? stop.index : chunk.length) - 1;
+          continue;
+        }
       } else {
         if (c === '"') quoted = true;
         else if (c === '{' || c === '[') depth++;
@@ -378,7 +399,7 @@ export async function* readOneFile(file, abs, seen, priorError) {
       // one way duplicate content gets in, so say so instead of staying quiet.
       const sameUrl = seen.url.get(item.url);
       if (sameUrl === undefined) seen.url.set(item.url, { id: item.id, where });
-      yield { where, item, warning: sameUrl && sameUrl.id !== item.id
+      yield { where, item, bytes: frame.bytes, warning: sameUrl && sameUrl.id !== item.id
         ? `shares its URL with id "${sameUrl.id}" (${sameUrl.where}); both become separate pages` : undefined };
     }
   } catch (err) {
@@ -516,7 +537,10 @@ export function fingerprint(item) {
 async function sendBatch(base, source, token, entries, force, timeoutMs, metrics) {
   const url = `${base}/api/upload/${encodeURIComponent(source)}${force ? '?force=1' : ''}`;
   const failed = (reason, extra = {}) => entries.map(({ item }) => ({ id: item.id, status: 'failed', reason, ...extra }));
-  const payload = JSON.stringify(entries.length === 1 ? entries[0].item : entries.map((e) => e.item));
+  // Serialised once per item and kept on the entry, so the halves of a batch
+  // split after a 413 do not serialise their items again.
+  const json = (entry) => (entry.json ??= JSON.stringify(entry.item));
+  const payload = entries.length === 1 ? json(entries[0]) : `[${entries.map(json).join(',')}]`;
   for (let attempt = 0; ; attempt++) {
     if (interrupted) return failed('interrupted before the app answered', { interrupted: true });
     let res, body;
@@ -535,7 +559,9 @@ async function sendBatch(base, source, token, entries, force, timeoutMs, metrics
         // The app may well have stored part of this batch; the caller checks.
         return failed(`timed out after ${Math.round(timeoutMs / 1000)}s; rerun to resume completed items`, { timedOut: true });
       }
-      if (attempt >= BACKOFF.length) return failed(`network or response error: ${err.message}`);
+      // `noResponse`: not even a status line came back. That is what tells an
+      // app that is down apart from one that is slow or refusing.
+      if (attempt >= BACKOFF.length) return failed(`network or response error: ${err.message}`, { noResponse: res === undefined });
       metrics.retries++; await sleep(retryDelay(null, attempt)); continue;
     }
     if ((res.status === 429 || res.status >= 500) && attempt < BACKOFF.length) {
@@ -573,27 +599,54 @@ async function checkBatch(base, source, token, entries, timeoutMs, metrics) {
   } catch { return new Set(); } // Optional optimization: a full upload remains authoritative.
 }
 
+/** How many batches in a row may get no response at all before the run stops. */
+export const UNREACHABLE_AFTER = 3;
+
+/**
+ * Whether the app has stopped answering, after one more batch came back.
+ *
+ * Each batch retries for about twelve seconds before its items count as
+ * failed. With the app down, 200,000 items made 4,000 batches of that: some
+ * three hours of failures, one after another, before the closing line said
+ * what was obvious after the first minute. A batch with no HTTP response at
+ * all adds to the streak; any batch the app answered — even with an error —
+ * resets it; a batch cut short by Ctrl+C says nothing either way.
+ */
+export function reachability(streak, outcomes) {
+  const answered = outcomes.filter((o) => !o.interrupted);
+  if (!answered.length) return { streak, stop: streak >= UNREACHABLE_AFTER };
+  const next = answered.every((o) => o.noResponse) ? streak + 1 : 0;
+  return { streak: next, stop: next >= UNREACHABLE_AFTER };
+}
+
 /** At most concurrency active batches plus one bounded buffer; never collect all bodies. */
 export class BatchUploader {
   buffer = [];
   bytes = 2;
   running = new Set();
   timer = null;
+  stopped = false;
   constructor(options, processBatch) { this.options = options; this.processBatch = processBatch; }
   async add(entry) {
-    if (interrupted) return;
-    const bytes = Buffer.byteLength(JSON.stringify(entry.item));
+    if (interrupted || this.stopped) return;
+    // The scanner's count of the item's JSON, not a second serialisation. It
+    // differs slightly from what is sent (indentation, a trimmed id, a
+    // --format default), and that is harmless: a batch the app finds too
+    // large comes back as a 413 and is split.
+    const bytes = entry.bytes ?? Buffer.byteLength(JSON.stringify(entry.item));
     while (this.buffer.length && (this.buffer.length >= this.options.batchSize || this.bytes + bytes + 1 > this.options.batchBytes)) {
       if (!this.flush()) await Promise.race(this.running);
-      if (interrupted) return;
+      if (interrupted || this.stopped) return;
     }
     this.buffer.push(entry); this.bytes += bytes + 1;
     if (this.buffer.length >= this.options.batchSize || this.bytes >= this.options.batchBytes) this.flush();
     // Flush partial batches even while the next file is slow (or a FIFO).
     if (!this.timer && this.buffer.length) this.timer = setTimeout(() => { this.timer = null; this.flush(); }, 25);
   }
+  /** Nothing new goes out after this; what is in flight settles. */
+  stop() { this.stopped = true; this.flush(); }
   flush() {
-    if (interrupted) {
+    if (interrupted || this.stopped) {
       clearTimeout(this.timer); this.timer = null;
       this.buffer = []; this.bytes = 2;
       return true;
@@ -609,7 +662,7 @@ export class BatchUploader {
   async finish() {
     clearTimeout(this.timer); this.timer = null;
     // After Ctrl+C nothing new goes out; only what is in flight gets to settle.
-    if (interrupted) this.buffer = [];
+    if (interrupted || this.stopped) this.buffer = [];
     while (this.buffer.length || this.running.size) {
       this.flush();
       if (this.running.size) await Promise.race(this.running);
@@ -636,6 +689,18 @@ export function formatDuration(seconds) {
 }
 
 /**
+ * Whether a progress snapshot is due. A terminal redraws its fixed area at
+ * most ten times a second. Redirected output appends a line per snapshot, and
+ * once a second made a log of 3,600 lines per hour of upload; there it is
+ * every 10 seconds or every 5% of the total, whichever comes first.
+ */
+export function snapshotDue({ terminal, sinceMs, completed, lastCompleted, total }) {
+  if (terminal) return sinceMs >= 100;
+  if (sinceMs >= 10_000) return true;
+  return Boolean(total) && completed - lastCompleted >= total / 20;
+}
+
+/**
  * Fixed terminal area; redirected output gets occasional plain-text snapshots.
  *
  * `stream` and `now` are parameters and not globals so a test can hand it a
@@ -647,7 +712,7 @@ export function formatDuration(seconds) {
  */
 export function progress(quiet, stream = process.stdout, now = Date.now) {
   const terminal = Boolean(stream.isTTY) && process.env.TERM !== 'dumb';
-  let previous = [], state = null, last = -Infinity, started = null;
+  let previous = [], state = null, last = -Infinity, lastCompleted = 0, started = null;
   const clear = () => {
     if (!terminal || !previous.length) return;
     const width = Math.max(1, stream.columns || 80);
@@ -666,8 +731,10 @@ export function progress(quiet, stream = process.stdout, now = Date.now) {
     return lines.flatMap((text) => Array.from({ length: Math.ceil(text.length / width) }, (_, i) => text.slice(i * width, (i + 1) * width)));
   };
   const render = (force = false) => {
-    if (quiet || !state || (!force && now() - last < (terminal ? 100 : 1000))) return;
-    last = now();
+    if (quiet || !state) return;
+    if (!force && !snapshotDue({ terminal, sinceMs: now() - last, completed: state.completed,
+      lastCompleted, total: state.total })) return;
+    last = now(); lastCompleted = state.completed;
     const width = Math.max(1, (stream.columns || 80) - 1);
     const { completed, total, counts, counting } = state;
     const known = total !== null;
@@ -832,6 +899,9 @@ export async function main(argv = process.argv.slice(2)) {
   let recovered = 0;
   /** Items that stayed failed because the request timed out; they steer the hint below. */
   let timedOut = 0;
+  /** Batches in a row that got no response at all; see `reachability`. */
+  let unanswered = 0;
+  let unreachable = false;
 
   const tick = () => display.update(args.dryRun ? read + rejectedCount : STATUSES.reduce((sum, key) => sum + counts[key], 0), totalItems, counts);
   tick();
@@ -875,14 +945,17 @@ export async function main(argv = process.argv.slice(2)) {
           });
         }
         needed.forEach((e, i) => complete(e, outcomes[i]));
+        const verdict = reachability(unanswered, outcomes);
+        unanswered = verdict.streak;
+        if (verdict.stop && !unreachable) { unreachable = true; uploader.stop(); }
       }
     } catch (error) { unfinished.forEach((e) => complete(e, { status: 'failed', reason: error.message })); }
   });
   for (const file of files) {
-    if (interrupted) break;
+    if (interrupted || unreachable) break;
     let actual = 0;
     for await (const entry of readOneFile(file, abs, seen, fileErrors.get(file))) {
-      if (interrupted) break;
+      if (interrupted || unreachable) break;
       actual++;
       if (entry.reason) {
         rejectedCount++; counts.failed++;
@@ -901,7 +974,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       tick();
     }
-    if (interrupted) break;
+    if (interrupted || unreachable) break;
     if (totalItems !== null) totalItems += actual - sizes.get(file);
     sizes.set(file, actual);
     if (totalItems === null && sizes.size === files.length) totalItems = [...sizes.values()].reduce((sum, n) => sum + n, 0);
@@ -938,7 +1011,7 @@ export async function main(argv = process.argv.slice(2)) {
   const seconds = Math.round(elapsed);
   const handled = STATUSES.reduce((sum, key) => sum + counts[key], 0);
   console.log(
-    `\n  ${interrupted ? 'Interrupted' : 'Done'} in ${seconds}s: ${counts.new} new, ${counts.updated} updated, ` +
+    `\n  ${interrupted ? 'Interrupted' : unreachable ? 'Stopped' : 'Done'} in ${seconds}s: ${counts.new} new, ${counts.updated} updated, ` +
       `${counts.skipped} skipped, ${counts.failed} failed` +
       (rejectedCount ? ` (${rejectedCount} rejected before sending)` : '') +
       '.',
@@ -946,6 +1019,11 @@ export async function main(argv = process.argv.slice(2)) {
   if (interrupted) {
     const remaining = totalItems === null ? `${notSent}+` : String(Math.max(notSent, totalItems - handled));
     console.log(`  ${handled} item(s) handled, ${remaining} not sent. Rerun the same command to resume; what is stored is skipped.`);
+  }
+  if (unreachable && !interrupted) {
+    const remaining = totalItems === null ? 'the rest' : String(Math.max(0, totalItems - handled));
+    console.log(`  App unreachable at ${base}: ${UNREACHABLE_AFTER} batches in a row got no response, so reading stopped. ` +
+      `${handled} item(s) handled, ${remaining} not sent. Start the app or check the address, then rerun; what is stored is skipped.`);
   }
   if (recovered) {
     console.log(`  ${recovered} item(s) had timed out on the client but were stored by the app; counted as skipped.`);
@@ -984,7 +1062,7 @@ export async function main(argv = process.argv.slice(2)) {
   console.log('');
 
   if (interrupted) return 130;
-  return counts.failed || rejectedCount ? 1 : 0;
+  return counts.failed || rejectedCount || unreachable ? 1 : 0;
 }
 
 /**

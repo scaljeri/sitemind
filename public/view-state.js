@@ -195,3 +195,46 @@ export function citeNumber({ dataCite, href }) {
   const match = /^#source-(\d+)$/.exec(href ?? '');
   return match ? match[1] : null;
 }
+
+/**
+ * How long to wait before the next render of a streaming answer.
+ *
+ * At least 100 ms, so ten renders a second at most even with a fast model
+ * server. But a render costs more as the answer grows, and with a fixed 100 ms
+ * a long page answer on a slow device spent most of every second rendering —
+ * the page stopped responding to scrolling and clicks exactly while it was
+ * being read. Four times the last render keeps rendering to at most a fifth of
+ * the time, whatever the device.
+ */
+export const MIN_RENDER_INTERVAL_MS = 100;
+
+export function renderDelay(lastRenderMs) {
+  const cost = Number.isFinite(lastRenderMs) && lastRenderMs > 0 ? lastRenderMs : 0;
+  return Math.max(MIN_RENDER_INTERVAL_MS, Math.ceil(4 * cost));
+}
+
+/**
+ * Whether a status poll should go out now.
+ *
+ * Not from a hidden tab: nobody reads the status bar there, and every open tab
+ * polled every 15 seconds for as long as it stayed open. `visibilitychange`
+ * refreshes the moment the tab comes back. And not while the previous poll is
+ * still on its way: against a server that hangs, polls piled up one per
+ * interval, and the oldest answer could land last and draw a stale status.
+ */
+export function shouldPollStatus({ hidden, inFlight }) {
+  return !hidden && !inFlight;
+}
+
+/**
+ * The JSON body of a response, or an error if the status says it failed.
+ *
+ * `fetch` only rejects when there is no response at all; a 500 or 503 resolves
+ * like any other. Reading its body as data put an error object where the
+ * statistics or the config belonged: the statistics sheet stayed blank with an
+ * unhandled rejection in the console, and `state.config` became `{ error }`.
+ */
+export async function readJson(response) {
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}

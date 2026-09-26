@@ -161,9 +161,17 @@ export function detectFormat(body: string): UploadItem['format'] {
  * The warning from CLAUDE.md still applies: do not use `[\s\S]`, because then
  * the match runs over the next heading. Hence the negative lookahead for a
  * heading boundary instead of for every `<`.
+ *
+ * The anchor itself is taken off in a second step (`ANCHOR_AT_END`) on the
+ * trimmed content. In one regex, `(…)*?\s*\{#` tried the `\s*` from every
+ * position of a run of spaces, which is quadratic: measured, a heading with
+ * 20,000 spaces and no anchor took seconds — on content that comes from
+ * outside, in the upload path.
  */
-const HEADING_ANCHOR =
-  /<(h[1-6])>((?:(?!<\/?h[1-6][\s>])[\s\S])*?)\s*\{#([A-Za-z0-9_:.-]+)\}\s*<\/\1>/g;
+const HEADING =
+  /<(h[1-6])>((?:(?!<\/?h[1-6][\s>])[\s\S])*?)<\/\1>/g;
+
+const ANCHOR_AT_END = /\{#([A-Za-z0-9_:.-]+)\}$/;
 
 /**
  * `## Heading {#anchor}` becomes `<h2 id="anchor">Heading</h2>`, the kramdown
@@ -173,10 +181,14 @@ const HEADING_ANCHOR =
  * from "somewhere in this ticket" into a link to this comment.
  */
 export function applyHeadingAnchors(html: string): string {
-  return html.replace(
-    HEADING_ANCHOR,
-    (_m: string, tag: string, content: string, id: string) => `<${tag} id="${id}">${content}</${tag}>`,
-  );
+  return html.replace(HEADING, (whole: string, tag: string, content: string) => {
+    // `trimEnd` removes exactly what `\s` matches.
+    const trimmed = content.trimEnd();
+    const anchor = ANCHOR_AT_END.exec(trimmed);
+    if (!anchor) return whole;
+    const text = trimmed.slice(0, anchor.index).trimEnd();
+    return `<${tag} id="${anchor[1]}">${text}</${tag}>`;
+  });
 }
 
 function markdownAsHtml(text: string): string {

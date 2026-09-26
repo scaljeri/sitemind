@@ -1,8 +1,10 @@
 import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
 import {
   checkedState, citeNumber, errorText, finishState, nextSources,
-  parseI18nAttrs, pickLanguage, safeSourceHref, sourcePickLabel, stripCodeFence,
+  parseI18nAttrs, pickLanguage, readJson, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
+  stripCodeFence,
 } from './view-state.js';
+import { patchChildren } from './dom-patch.js';
 import { renderMarkdown } from './markdown.js';
 import { groupByPage } from './citations.js';
 import { sanitizeHtml } from './sanitize.js';
@@ -146,6 +148,8 @@ function ask(question) {
   state.raw = '';
   state.citations = [];
   state.mode = currentMode();
+  // A new answer starts small; the previous one's render cost says nothing.
+  lastRenderMs = 0;
   if (state.config?.sources) syncSourcePick(state.config.sources);
 
   els.body.dataset.view = 'results';
@@ -215,7 +219,7 @@ function ask(question) {
     if (event.data) {
       showError(JSON.parse(event.data));
       // The error may be that Ollama has dropped out; the bar should show that.
-      void refreshStatus();
+      void refreshStatus({ force: true });
     } else {
       showError(
         state.raw
@@ -266,46 +270,77 @@ function nodeAtOffset(root, count) {
 }
 
 /**
- * What the visitor was doing inside `root`, so it can be put back after the
- * subtree has been replaced.
+ * What the visitor was doing inside `root`, so it can be put back if the patch
+ * below had to replace the nodes it was on.
  *
- * Measured with the render timer running: within 900 ms `document.activeElement`
- * went from `A.ref` to `BODY` and the selection was empty, with `data-busy`
- * still on "true". A page answer at ~8 tok/s streams for minutes, so for those
- * minutes a reader cannot select a sentence to copy and a keyboard user cannot
- * reach a citation chip at all — every 100 ms the element under their focus was
- * thrown away.
+ * Measured with the render timer running, before the answer was patched rather
+ * than replaced: within 900 ms `document.activeElement` went from `A.ref` to
+ * `BODY` and the selection was empty, with `data-busy` still on "true". A page
+ * answer at ~8 tok/s streams for minutes, so for those minutes a reader could
+ * not select a sentence to copy and a keyboard user could not reach a citation
+ * chip at all — every 100 ms the element under their focus was thrown away.
+ * `patchChildren` keeps those nodes now, so this is the fallback for when a
+ * node changes shape (a paragraph that turns out to be a list, say).
  *
  * A citation is found again by its number and not by its position: the answer
  * grows between the two moments, so the third link is not the same link.
+ *
+ * The selection is recorded as nodes, which costs nothing; its character
+ * offsets are what the fallback needs, and computing those reads all the text
+ * in front of it — on every render, that made a long answer with a selection
+ * in it quadratic. They are computed once per selection and remembered in
+ * `selectionMemo`: while the model streams, the text before the selection does
+ * not change.
  */
+let selectionMemo = null;
+
 function captureInteraction(root) {
   const active = document.activeElement;
-  const cite = active && root.contains(active) && active !== root
+  const focusInside = Boolean(active && root.contains(active) && active !== root);
+  const cite = focusInside
     ? citeNumber({ dataCite: active.dataset?.cite, href: active.getAttribute?.('href') })
     : null;
 
   const selection = window.getSelection?.();
   const inside = selection && selection.rangeCount > 0 && !selection.isCollapsed
     && root.contains(selection.anchorNode) && root.contains(selection.focusNode);
-  return {
-    cite,
-    start: inside ? textOffset(root, selection.anchorNode, selection.anchorOffset) : null,
-    end: inside ? textOffset(root, selection.focusNode, selection.focusOffset) : null,
-  };
+  let offsets = null;
+  if (inside) {
+    const same = selectionMemo
+      && selectionMemo.anchorNode === selection.anchorNode && selectionMemo.anchorOffset === selection.anchorOffset
+      && selectionMemo.focusNode === selection.focusNode && selectionMemo.focusOffset === selection.focusOffset;
+    if (!same) {
+      selectionMemo = {
+        anchorNode: selection.anchorNode, anchorOffset: selection.anchorOffset,
+        focusNode: selection.focusNode, focusOffset: selection.focusOffset,
+        start: textOffset(root, selection.anchorNode, selection.anchorOffset),
+        end: textOffset(root, selection.focusNode, selection.focusOffset),
+      };
+    }
+    offsets = selectionMemo;
+  } else {
+    selectionMemo = null;
+  }
+  return { active: focusInside ? active : null, cite, selection: offsets };
 }
 
-/** Puts back what `captureInteraction` recorded. Anything it cannot find, it leaves. */
+/**
+ * Puts back what `captureInteraction` recorded, but only what the patch lost.
+ * Anything it cannot find, it leaves.
+ */
 function restoreInteraction(root, saved) {
-  if (saved.cite) {
+  if (saved.cite && saved.active && !saved.active.isConnected) {
     const again = $(`[data-cite="${saved.cite}"], a[href="#source-${saved.cite}"]`, root);
     // `preventScroll`, because the answer is still growing underneath: a focus
     // call that scrolls would yank the page back ten times a second.
     again?.focus?.({ preventScroll: true });
   }
-  if (saved.start === null || saved.end === null) return;
-  const from = nodeAtOffset(root, saved.start);
-  const to = nodeAtOffset(root, saved.end);
+  const sel = saved.selection;
+  if (!sel || sel.start === null || sel.end === null) return;
+  // Both ends still in the answer: the browser kept the selection itself.
+  if (root.contains(sel.anchorNode) && root.contains(sel.focusNode)) return;
+  const from = nodeAtOffset(root, sel.start);
+  const to = nodeAtOffset(root, sel.end);
   const selection = window.getSelection?.();
   if (!from || !to || !selection) return;
   const range = document.createRange();
@@ -313,6 +348,7 @@ function restoreInteraction(root, saved) {
   range.setEnd(to.node, to.offset);
   selection.removeAllRanges();
   selection.addRange(range);
+  selectionMemo = null;
 }
 
 /**
@@ -320,39 +356,52 @@ function restoreInteraction(root, saved) {
  * the sanitizer keeps only the allowed tags and layout classes. Half-received
  * markup is no problem — the parser closes open tags itself, so the page builds
  * itself up while streaming.
+ *
+ * The render goes into a detached fragment first and is then patched into the
+ * live answer (`patchChildren`) instead of replacing it: see `dom-patch.js` for
+ * why and what it measured. `streaming` is set for the renders in between; the
+ * final one in `finish()` renders the text as it really is.
  */
-function renderAnswer() {
+function renderAnswer({ streaming = false } = {}) {
   const root = state.mode === 'page' ? els.page : els.answer;
   const saved = captureInteraction(root);
+  let fragment;
   if (state.mode === 'page') {
-    els.page.replaceChildren(sanitizeHtml(stripCodeFence(state.raw)));
+    fragment = sanitizeHtml(stripCodeFence(state.raw));
   } else {
-    els.answer.innerHTML = renderMarkdown(state.raw, state.citations.length);
+    const template = document.createElement('template');
+    template.innerHTML = renderMarkdown(state.raw, state.citations.length, { streaming });
+    fragment = template.content;
   }
   // In a screen reader a citation is otherwise announced as just "link, 2". The
-  // sanitizer strips `aria-label`, so this has to happen after sanitizing.
-  for (const ref of $$('.ref, .cite')) {
+  // sanitizer strips `aria-label`, so this has to happen after sanitizing — and
+  // on the fragment, before patching: set on the live nodes afterwards, every
+  // chip would differ from its fresh copy and be replaced on every render.
+  for (const ref of $$('.ref, .cite', fragment)) {
     if (!ref.getAttribute('aria-label')) {
       ref.setAttribute('aria-label', translate('source.aria', { n: ref.textContent }));
     }
   }
+  patchChildren(root, fragment);
   // After the labels: focusing a link the screen reader has yet to be told the
   // name of announces the bare number again.
   restoreInteraction(root, saved);
 }
 
 /**
- * Parsing the full output again and replacing the DOM on every token becomes
- * noticeable on long answers; one render per frame is plenty.
+ * Parsing the full output again on every token becomes noticeable on long
+ * answers. The interval grows with the cost of a render: see `renderDelay`.
  */
 let renderTimer = null;
+let lastRenderMs = 0;
 function scheduleRender() {
   if (renderTimer !== null) return;
-  // At most ten full parses per second, even with fast model servers.
   renderTimer = setTimeout(() => {
     renderTimer = null;
-    renderAnswer();
-  }, 100);
+    const started = performance.now();
+    renderAnswer({ streaming: true });
+    lastRenderMs = performance.now() - started;
+  }, renderDelay(lastRenderMs));
 }
 
 /**
@@ -547,24 +596,43 @@ function renderStatus() {
   if (latestStats) renderIndex(latestStats);
 }
 
-async function refreshStatus() {
-  try {
-    const res = await fetch('/api/status');
-    const data = await res.json();
-    latestStats = data.index;
-    latestOllama = data.ollama;
-    renderOllama(data.ollama);
-    renderIndex(data.index);
-  } catch {
-    /* server not ready yet; the next poll corrects this by itself */
-  }
+/** The poll that is on its way, so a second one waits for it instead of racing it. */
+let statusRequest = null;
+
+/**
+ * `force` is for the moments something has just changed — an error in the
+ * stream, the Reconnect button: those poll even from a hidden tab, and after a
+ * poll already on its way rather than sharing its answer, which may predate
+ * the change. The interval polls only a visible tab and never twice at once.
+ */
+function refreshStatus({ force = false } = {}) {
+  const inFlight = statusRequest !== null;
+  if (force && inFlight) return statusRequest.then(() => refreshStatus({ force }));
+  if (!force && !shouldPollStatus({ hidden: document.hidden, inFlight })) return statusRequest ?? Promise.resolve();
+  statusRequest = (async () => {
+    try {
+      const data = await readJson(await fetch('/api/status'));
+      latestStats = data.index;
+      latestOllama = data.ollama;
+      renderOllama(data.ollama);
+      renderIndex(data.index);
+    } catch {
+      /* server not ready yet, or it answered with an error; the next poll corrects this by itself */
+    } finally {
+      statusRequest = null;
+    }
+  })();
+  return statusRequest;
 }
 
 // Two things change while the page is open: the model server can come up and
 // drop out, and content can be pushed. For both of these this is the only
 // signal — there is no progress stream any more, because the app does not index
 // by itself.
-setInterval(refreshStatus, 15_000);
+setInterval(() => void refreshStatus(), 15_000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void refreshStatus();
+});
 
 /* ---------------- statistics ---------------- */
 
@@ -718,7 +786,7 @@ async function showStats() {
   setHash('stats');
   $('.sheet-card', els.stats)?.focus();
   try {
-    state.statsData = await fetch('/api/stats').then((r) => r.json());
+    state.statsData = await readJson(await fetch('/api/stats'));
   } catch {
     state.statsData = null;
   }
@@ -784,7 +852,7 @@ $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
   button.textContent = translate('reconnect.working');
   try {
     renderOllama(await fetch('/api/ollama/reconnect', { method: 'POST' }).then((r) => r.json()));
-    await refreshStatus();
+    await refreshStatus({ force: true });
   } catch {
     // Without a catch the button flickered and nothing changed: `refreshStatus`
     // swallows its own error, so the offline panel kept showing the old message.
@@ -1098,7 +1166,7 @@ route();
 // If this fails, the rest of the page must not be left as a blank screen:
 // searching works without the config too, only without a title and site list.
 try {
-  const config = await fetch('/api/config').then((r) => r.json());
+  const config = await readJson(await fetch('/api/config'));
   state.config = config;
   setText('title', config.title);
   setText('subtitle', config.subtitle);

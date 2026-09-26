@@ -82,4 +82,37 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
       assert(requests > 0 && requests < 4);
     } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); }
   });
+  await run('An app that stops answering ends the run after three silent batches, with a summary', async () => {
+    // Each batch retries for about twelve seconds. Without a stop, 200,000
+    // items against an app that is down meant some three hours of failures.
+    const dir = mkdtempSync(join(tmpdir(), 'sitemind-unreachable-'));
+    let posts = 0;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'GET') {
+        res.setHeader('content-type', 'application/json');
+        return res.end(JSON.stringify({ sources: [{ id: 'a', title: 'A', pages: 0 }] }));
+      }
+      // The app went away after the probe: no status line at all.
+      posts++;
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const items = Array.from({ length: 40 }, (_, i) => ({ id: `I-${i}`, url: `https://example.test/${i}`, body: 'A valid document.' }));
+    writeFileSync(join(dir, 'items.json'), JSON.stringify(items));
+    try {
+      let output = '';
+      await assert.rejects(promisify(execFile)(process.execPath, [script, '--source', 'a', dir, '--url', base,
+        '--token', 'test', '--yes', '--batch-size', '1', '--concurrency', '2'], { timeout: 90_000 }), (err: unknown) => {
+        output = (err as { stdout: string }).stdout;
+        return (err as { code: number }).code === 1;
+      });
+      assert.match(output, /Stopped in \d+s/);
+      assert.match(output, new RegExp(`App unreachable at ${base.replace(/[.]/g, '\\.')}: 3 batches in a row got no response`));
+      // Three or four batches, four attempts each; never all forty.
+      assert(posts <= 4 * 4, `${posts} requests`);
+      const notSent = /(\d+) not sent/.exec(output);
+      assert(notSent && Number(notSent[1]) >= 36, output);
+    } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); }
+  });
 }

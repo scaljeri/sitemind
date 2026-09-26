@@ -13,8 +13,10 @@ import {
 } from '../public/route-state.js';
 import {
   allSelected, checkedState, citeNumber, errorText, finishState, nextSources,
-  parseI18nAttrs, pickLanguage, safeSourceHref, sourcePickLabel, stripCodeFence,
+  MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, renderDelay, safeSourceHref,
+  shouldPollStatus, sourcePickLabel, stripCodeFence,
 } from '../public/view-state.js';
+import { renderMarkdown } from '../public/markdown.js';
 import { DEFAULT_LANGUAGE, browserLanguage, isLanguage } from '../public/i18n.js';
 import { type Check, runner } from './harness.mjs';
 
@@ -299,5 +301,106 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(citeNumber({ dataCite: undefined, href: '#somewhere-else' }), null);
     assert.equal(citeNumber({ dataCite: undefined, href: null }), null);
     assert.equal(citeNumber({ dataCite: undefined, href: undefined }), null);
+  });
+
+  await run('renderDelay: at least 100 ms, and four times the last render beyond that', () => {
+    // A fixed 100 ms spent most of every second rendering once a long page
+    // answer cost more than that to render on a slow device.
+    assert.equal(MIN_RENDER_INTERVAL_MS, 100);
+    assert.equal(renderDelay(0), 100);
+    assert.equal(renderDelay(10), 100);
+    assert.equal(renderDelay(25), 100);
+    assert.equal(renderDelay(40), 160);
+    assert.equal(renderDelay(133), 532);
+    assert.equal(renderDelay(NaN), 100);
+    assert.equal(renderDelay(-5), 100);
+    assert.equal(renderDelay(undefined), 100);
+  });
+
+  await run('shouldPollStatus: never from a hidden tab and never twice at once', () => {
+    assert.equal(shouldPollStatus({ hidden: false, inFlight: false }), true);
+    assert.equal(shouldPollStatus({ hidden: true, inFlight: false }), false);
+    assert.equal(shouldPollStatus({ hidden: false, inFlight: true }), false);
+    assert.equal(shouldPollStatus({ hidden: true, inFlight: true }), false);
+  });
+
+  await run('readJson: an error status is a failure, not data', async () => {
+    // A 500 from /api/stats left the sheet blank with an unhandled rejection,
+    // and one from /api/config made `state.config` the error object.
+    const response = (status: number, body: unknown) => ({
+      ok: status >= 200 && status < 300, status, json: async () => body,
+    });
+    assert.deepEqual(await readJson(response(200, { a: 1 })), { a: 1 });
+    await assert.rejects(readJson(response(500, { error: 'boom' })), /HTTP 500/);
+    await assert.rejects(readJson(response(404, { error: 'gone' })), /HTTP 404/);
+  });
+
+  /* ================= markdown.js ================= */
+
+  await run('renderMarkdown streaming: an unclosed fence is code to the end, not markdown', () => {
+    // Rendered literally, the contents of a code block still being typed became
+    // markdown for a moment — `# comment` a heading, `[2]` a citation chip —
+    // and jumped into a <pre> as soon as the fence closed.
+    const text = 'Run this:\n\n```sh\n# install first\nnpm ci [2]\n';
+    const html = renderMarkdown(text, 3, { streaming: true });
+    assert.equal(html, '<p>Run this:</p>\n<pre><code># install first\nnpm ci [2]</code></pre>');
+  });
+
+  await run('renderMarkdown streaming: a closed fence and the text after it are unchanged', () => {
+    const text = '```\nnpm test\n```\n\n## Next [1]\n\nMore **text**.';
+    assert.equal(renderMarkdown(text, 2, { streaming: true }), renderMarkdown(text, 2));
+  });
+
+  await run('renderMarkdown final: an unclosed fence stays literal text, as in the upload path', () => {
+    // The final render and the upload path keep the rule that a stray fence
+    // does not swallow the sections below it.
+    const text = '```\n# Heading\n\ntext';
+    const html = renderMarkdown(text, 0);
+    assert(!html.includes('<pre>'), html);
+    assert(html.includes('<h2>Heading</h2>'), html);
+  });
+
+  await run('renderMarkdown streaming: an unclosed fence inside a quote runs to the end of the quote', () => {
+    const html = renderMarkdown('> ```\n> # not a heading', 0, { streaming: true });
+    assert.equal(html, '<blockquote><pre><code># not a heading</code></pre></blockquote>');
+  });
+
+  // Each of these was quadratic or worse, and the upload path runs this renderer
+  // on content from outside. Measured before the fix on a Raspberry Pi 5 at the
+  // sizes below: 1.2 s, 2 s, 1.9 s and 1.6 s. The bounds are loose on purpose —
+  // linear code does these in a few milliseconds even on a busy machine.
+  const renderWithin = (label: string, input: string, check: (html: string) => void) =>
+    run(`renderMarkdown is not quadratic: ${label}`, () => {
+      const started = performance.now();
+      const html = renderMarkdown(input, 3);
+      const ms = performance.now() - started;
+      check(html);
+      assert(ms < 300, `took ${ms.toFixed(0)} ms`);
+    });
+
+  await renderWithin('16,000 unclosed ** openers', '**a '.repeat(16_000), (html) => {
+    assert(!html.includes('<strong>'));
+  });
+  await renderWithin('32,000 [ without a link', '['.repeat(32_000) + ']', (html) => {
+    assert(!html.includes('<a '));
+  });
+  await renderWithin('a table separator of 20,000 dashes and a stray letter', `a|b\n|${'-'.repeat(20_000)}x`, (html) => {
+    assert(!html.includes('<table>'));
+  });
+  await renderWithin('8,000 unclosed fences', '```x\n'.repeat(8_000), (html) => {
+    assert(!html.includes('<pre>'));
+  });
+
+  await run('renderMarkdown: bold and links keep their exact old behaviour', () => {
+    // The regexes were replaced by scanners; these are the edges the regexes
+    // defined, checked against their output before the change.
+    assert.equal(renderMarkdown('**a ** b**', 0), '<p><strong>a ** b</strong></p>');
+    assert.equal(renderMarkdown('***x***', 0), '<p><strong>*x</strong>*</p>');
+    assert.equal(renderMarkdown('** a** b**', 0), '<p>** a** b**</p>');
+    assert.equal(renderMarkdown('[x [y](http://a)', 0),
+      '<p><a href="http://a" target="_blank" rel="noopener">x [y</a></p>');
+    assert.equal(renderMarkdown('![i](https://x "t") and [l](http://y)', 0),
+      '<p><em>i</em> and <a href="http://y" target="_blank" rel="noopener">l</a></p>');
+    assert.equal(renderMarkdown('[a] (http://x) [b](ftp://y)', 0), '<p>[a] (http://x) [b](ftp://y)</p>');
   });
 }

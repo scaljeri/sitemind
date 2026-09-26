@@ -147,6 +147,16 @@ function appFixture(): string {
   }
   return `${html}
 <pre id="out"></pre>
+<script>
+// Every API call answers HTTP 500 with an error body, before app.js loads: a
+// server that answers badly, not one that is absent. The body was read as
+// data — a blank statistics sheet with an unhandled rejection, and an error
+// object as the config.
+window.rejections = [];
+window.addEventListener('unhandledrejection', (event) => window.rejections.push(String(event.reason)));
+window.fetch = async () => new Response(JSON.stringify({ error: 'boom' }),
+  { status: 500, headers: { 'content-type': 'application/json' } });
+</script>
 <script type="module">
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const $ = (sel) => document.querySelector(sel);
@@ -161,6 +171,7 @@ try {
   opener.focus();
   opener.click();
   await sleep(150);
+  out.statsText = $('[data-field="stats-body"]').textContent;
   out.sheet = {
     focusInDialog: $('[role="dialog"]').contains(document.activeElement),
     headerInert: $('.topbar').inert,
@@ -207,6 +218,8 @@ try {
 
   // ---- the error boxes ----
   out.errors = [...document.querySelectorAll('.error')].map((el) => el.getAttribute('role'));
+  out.homeMeta = $('[data-field="home-meta"]')?.textContent ?? null;
+  out.rejections = window.rejections;
 } catch (err) {
   out.error = err.message;
 }
@@ -468,12 +481,28 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     langpick: Record<string, unknown>;
     sourcepick: Record<string, unknown>;
     errors: (string | null)[];
+    statsText: string;
+    homeMeta: string | null;
+    rejections: string[];
   };
 
   await run('the app runs in the fixture at all', () => {
     // Without this the three tests below all fail with "cannot read property of
     // undefined" and none of them says that app.js threw on line one.
     assert.equal(app.error, undefined, String(app.error));
+  });
+
+  await run('an HTTP 500 from /api/stats says so on the sheet, without an unhandled rejection', () => {
+    // The body of the 500 was read as the statistics: the sheet stayed blank.
+    assert.equal(app.statsText, 'The statistics could not be loaded.');
+    assert.deepEqual(app.rejections, []);
+  });
+
+  await run('an HTTP 500 from /api/config is a failure, not a config', () => {
+    // `state.config` became the error object. The home screen ended up right
+    // anyway, only because iterating its missing `sources` threw into the same
+    // catch; this pins the outcome now that the status is checked first.
+    assert.equal(app.homeMeta, 'The server is not responding yet; reload the page in a moment.');
   });
 
   await run('the statistics sheet is modal for the keyboard too, not only for a label', () => {

@@ -29,9 +29,42 @@ function citations(html, sourceCount) {
  * goes: the model writes `**`, and an export writes identifiers.
  */
 function emphasis(escaped) {
-  return escaped
-    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[\s(])([*_])(?=\S)([^*_]*?\S)\2/g, '$1<em>$3</em>');
+  return strong(escaped).replace(/(^|[\s(])([*_])(?=\S)([^*_]*?\S)\2/g, '$1<em>$3</em>');
+}
+
+const isNonSpace = (ch) => ch !== undefined && /\S/.test(ch);
+
+/**
+ * `**text**` becomes `<strong>text</strong>`: exactly what
+ * `/\*\*(?=\S)([\s\S]*?\S)\*\*` / g did, without its cost.
+ *
+ * That regex was quadratic on an unclosed `**`: every opener scanned to the end
+ * of the text looking for a closer, and then the next opener did it again.
+ * Measured: 4000 openers took 87 ms, four times as long per doubling — and the
+ * upload path runs this renderer on content from outside. The observation that
+ * makes it linear: an opener without a closer after it means no later opener
+ * has one either, so the search stops there instead of starting over.
+ */
+function strong(text) {
+  let out = '';
+  let copied = 0;
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf('**', from);
+    if (open === -1) break;
+    if (!isNonSpace(text[open + 2])) {
+      from = open + 1;
+      continue;
+    }
+    // A closer is `**` right after a non-space, with at least one character of
+    // content between it and the opener.
+    let close = text.indexOf('**', open + 3);
+    while (close !== -1 && !isNonSpace(text[close - 1])) close = text.indexOf('**', close + 1);
+    if (close === -1) break;
+    out += `${text.slice(copied, open)}<strong>${text.slice(open + 2, close)}</strong>`;
+    copied = from = close + 2;
+  }
+  return out + text.slice(copied);
 }
 
 /** Formatting + citations on a piece of plain text. */
@@ -39,7 +72,42 @@ function styleText(raw, sourceCount) {
   return citations(emphasis(escapeHtml(raw)), sourceCount);
 }
 
-const LINK = /(!?)\[([^\]]*)\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/g;
+/** The `(url "title")` half of a link, tried right after the `]`. */
+const LINK_TARGET = /\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/y;
+
+/**
+ * The next `[label](url)` or `![alt](url)` from `from` on: what
+ * `/(!?)\[([^\]]*)\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/g` found, without
+ * its cost.
+ *
+ * That regex was quadratic on brackets: every `[` scanned ahead to the next
+ * `]`, and when the `(url)` was not there the next `[` scanned the same stretch
+ * again — a run of `[` without a closing one is enough. Every `[` before the
+ * same `]` fails the same way, so after a failure the search continues past
+ * that `]`.
+ */
+function nextLink(raw, from) {
+  let open = raw.indexOf('[', from);
+  while (open !== -1) {
+    const close = raw.indexOf(']', open + 1);
+    if (close === -1) return null;
+    LINK_TARGET.lastIndex = close + 1;
+    const target = LINK_TARGET.exec(raw);
+    if (target) {
+      const bang = open > from && raw[open - 1] === '!';
+      const index = bang ? open - 1 : open;
+      return {
+        index,
+        length: LINK_TARGET.lastIndex - index,
+        image: bang,
+        label: raw.slice(open + 1, close),
+        url: target[1],
+      };
+    }
+    open = raw.indexOf('[', close + 1);
+  }
+  return null;
+}
 
 /**
  * Processes plain text, but keeps link URLs out of the formatting and citation
@@ -49,16 +117,15 @@ const LINK = /(!?)\[([^\]]*)\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/g;
 function renderText(raw, sourceCount) {
   const out = [];
   let last = 0;
-  LINK.lastIndex = 0;
-  for (let m = LINK.exec(raw); m !== null; m = LINK.exec(raw)) {
+  for (let m = nextLink(raw, 0); m !== null; m = nextLink(raw, last)) {
     out.push(styleText(raw.slice(last, m.index), sourceCount));
-    const label = styleText(m[2], sourceCount);
+    const label = styleText(m.label, sourceCount);
     out.push(
-      m[1] === '!'
+      m.image
         ? `<em>${label}</em>`
-        : `<a href="${escapeHtml(m[3])}" target="_blank" rel="noopener">${label}</a>`,
+        : `<a href="${escapeHtml(m.url)}" target="_blank" rel="noopener">${label}</a>`,
     );
-    last = m.index + m[0].length;
+    last = m.index + m.length;
   }
   out.push(styleText(raw.slice(last), sourceCount));
   return out.join('');
@@ -102,10 +169,32 @@ const MAX_QUOTE_DEPTH = 50;
 /** The underline of a setext heading: `Installation` with `---` or `===` below it. */
 const SETEXT = /^\s*(=+|-{2,})\s*$/;
 
-export function renderMarkdown(markdown, sourceCount = 0, depth = 0) {
+/** A line that closes a code block: only the fence, nothing after it. */
+const FENCE_CLOSE = /^\s*```\s*$/;
+
+/**
+ * `streaming` is for a text that is still arriving, and only the UI's renders
+ * in between pass it. There, an opening ``` without a closing one yet is the
+ * normal state of a code block being typed: rendered as literal text, its
+ * contents became markdown for a moment — `# comment` a heading, `[2]` a
+ * citation chip — and then jumped into a `<pre>` as soon as the fence closed.
+ * With `streaming` the open block runs to the end of the text. The final render
+ * and the upload path leave it out: for a finished text the literal rule below
+ * is the right one.
+ */
+export function renderMarkdown(markdown, sourceCount = 0, { streaming = false } = {}) {
+  return render(markdown, sourceCount, streaming, 0);
+}
+
+function render(markdown, sourceCount, streaming, depth) {
   const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
   const html = [];
   let i = 0;
+  // Every closing fence, found once. Searching for it from each opening fence
+  // was quadratic on a text full of unclosed ones: each scanned to the end.
+  const closers = [];
+  for (let n = 0; n < lines.length; n += 1) if (FENCE_CLOSE.test(lines[n])) closers.push(n);
+  let nextCloser = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -122,10 +211,13 @@ export function renderMarkdown(markdown, sourceCount = 0, depth = 0) {
     // fence with nothing to close it is therefore read as literal text and the
     // rest of the document is scanned again as normal.
     if (/^\s*```/.test(line)) {
-      let end = i + 1;
-      while (end < lines.length && !/^\s*```\s*$/.test(lines[end])) end += 1;
-      if (end < lines.length) {
-        html.push(`<pre><code>${escapeHtml(lines.slice(i + 1, end).join('\n'))}</code></pre>`);
+      while (nextCloser < closers.length && closers[nextCloser] <= i) nextCloser += 1;
+      const end = nextCloser < closers.length ? closers[nextCloser] : lines.length;
+      if (end < lines.length || streaming) {
+        const code = lines.slice(i + 1, end);
+        // The line the model has only just begun is not code yet.
+        if (end === lines.length && code.at(-1) === '') code.pop();
+        html.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`);
         i = end + 1;
         continue;
       }
@@ -160,7 +252,7 @@ export function renderMarkdown(markdown, sourceCount = 0, depth = 0) {
       html.push(
         depth >= MAX_QUOTE_DEPTH
           ? `<blockquote><p>${escapeHtml(content)}</p></blockquote>`
-          : `<blockquote>${renderMarkdown(content, sourceCount, depth + 1)}</blockquote>`,
+          : `<blockquote>${render(content, sourceCount, streaming, depth + 1)}</blockquote>`,
       );
       continue;
     }
@@ -168,8 +260,12 @@ export function renderMarkdown(markdown, sourceCount = 0, depth = 0) {
     // Table: header row + separator row + rows. The separator row must itself
     // contain a `|` as well, otherwise a `---` under an ordinary paragraph with
     // a pipe in it reads as a table instead of as a horizontal rule.
+    //
+    // Two tests instead of `/^\s*\|?[\s:|-]*-[\s:|-]*$/`, which means the same —
+    // only pipes, colons, dashes and spaces, at least one dash — but backtracked
+    // quadratically on a long run of dashes followed by anything else.
     const separator = lines[i + 1] ?? '';
-    if (line.includes('|') && separator.includes('|') && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(separator)) {
+    if (line.includes('|') && separator.includes('|') && separator.includes('-') && /^[\s:|-]*$/.test(separator)) {
       const head = tableRow(line);
       i += 2;
       const rows = [];

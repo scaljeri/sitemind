@@ -14,8 +14,9 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
-  BatchUploader, fingerprint, formatDuration, newSeen, normalizeBase,
-  parseArgs, pickSource, probeError, progress, report, retryDelay, validate,
+  BatchUploader, UNREACHABLE_AFTER, fingerprint, formatDuration, newSeen, normalizeBase,
+  parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
+  snapshotDue, validate,
 } from '../scripts/upload.js';
 import { type Check, runner } from './harness.mjs';
 
@@ -454,6 +455,140 @@ export async function testUnitScript(check: Check): Promise<void> {
   });
 
   /* ---------------- the property that keeps the script usable on its own ---------------- */
+
+  /* ---------------- parseJsonItems: skipping through strings ---------------- */
+
+  const frames = async (chunks: string[]) => {
+    const out: { value: unknown; bytes: number }[] = [];
+    for await (const frame of parseJsonItems(chunks)) out.push({ value: frame.value, bytes: frame.bytes });
+    return out;
+  };
+
+  // Strings the scanner must not misread: escaped quotes and backslashes at
+  // every position, brackets and commas inside strings, and strings as keys.
+  const tricky = [
+    '[{"a":"x\\"y","b":"\\\\","c":"\\\\\\"","d":"]},[{","e":["\\"]\\"",{"f":"\\\\\\\\"}]},"s\\\\"]',
+    '{"body":"line\\nnext \\u0022quoted\\u0022 \\\\n not a newline","k\\"ey":{"n":[1,"2",{"3":"}"}]}}',
+    '[ "é😀\\"" , {"x":""} , "" , "\\\\" ]',
+    '["\\"","\\\\","\\/","\\b\\f\\n\\r\\t","\\ud83d\\ude00"]',
+  ];
+
+  await run('parseJsonItems: the string skip frames escapes and brackets inside strings exactly', async () => {
+    for (const json of tricky) {
+      const expected = JSON.parse(json);
+      const values = (await frames([json])).map((f) => f.value);
+      assert.deepEqual(values, Array.isArray(expected) ? expected : [expected], json);
+    }
+  });
+
+  await run('parseJsonItems: a chunk boundary anywhere, also inside an escape or on a quote, changes nothing', async () => {
+    // The skip jumps to the next quote or backslash within one chunk; a
+    // boundary right after a backslash or right on a quote is where a jump
+    // could land wrong.
+    for (const json of tricky) {
+      const expected = await frames([json]);
+      for (let cut = 1; cut < json.length; cut++) {
+        // Node's decoder never splits a surrogate pair; a string slice can, and
+        // then each half counts as three bytes.
+        if (/[\ud800-\udbff]/.test(json[cut - 1]!)) continue;
+        assert.deepEqual(await frames([json.slice(0, cut), json.slice(cut)]), expected, `cut at ${cut}: ${json}`);
+      }
+      for (const size of [1, 2, 3]) {
+        const points = [...json];
+        const chunks = Array.from({ length: Math.ceil(points.length / size) }, (_, i) => points.slice(i * size, (i + 1) * size).join(''));
+        assert.deepEqual(await frames(chunks), expected, `size ${size}: ${json}`);
+      }
+    }
+  });
+
+  await run('parseJsonItems: every frame carries the UTF-8 size of its own JSON text', async () => {
+    const items = [{ id: 'é', body: '😀 "x"' }, { id: 'b', body: '' }];
+    const json = `[${items.map((i) => JSON.stringify(i)).join(',')}]`;
+    const got = await frames([json]);
+    assert.deepEqual(got.map((f) => f.bytes), items.map((i) => Buffer.byteLength(JSON.stringify(i))));
+  });
+
+  /* ---------------- stopping when the app is gone ---------------- */
+
+  await run('reachability: three batches in a row without any response stop the run', () => {
+    const none = [{ noResponse: true }, { noResponse: true }];
+    let verdict = { streak: 0, stop: false };
+    for (let i = 1; i <= 2; i++) {
+      verdict = reachability(verdict.streak, none);
+      assert.deepEqual(verdict, { streak: i, stop: false });
+    }
+    assert.deepEqual(reachability(verdict.streak, none), { streak: 3, stop: true });
+    assert.equal(UNREACHABLE_AFTER, 3);
+  });
+
+  await run('reachability: any answer resets the streak, an HTTP error included', () => {
+    // A 500 or a timeout means the app is there; only silence counts.
+    assert.deepEqual(reachability(2, [{ noResponse: true }, { status: 'failed', reason: 'HTTP 500' }]), { streak: 0, stop: false });
+    assert.deepEqual(reachability(2, [{ status: 'failed', timedOut: true }]), { streak: 0, stop: false });
+    assert.deepEqual(reachability(2, [{ status: 'new' }]), { streak: 0, stop: false });
+  });
+
+  await run('reachability: a batch cut short by Ctrl+C counts neither way', () => {
+    assert.deepEqual(reachability(2, [{ interrupted: true }]), { streak: 2, stop: false });
+    assert.deepEqual(reachability(1, []), { streak: 1, stop: false });
+  });
+
+  await run('BatchUploader: stop() drops what is waiting and takes nothing new', async () => {
+    const batches: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const uploader = new BatchUploader({ batchSize: 2, batchBytes: 1e9, concurrency: 1 },
+      async (batch: unknown[]) => { batches.push(batch.length); await gate; });
+    await uploader.add({ item: { id: '1' } });
+    await uploader.add({ item: { id: '2' } }); // first batch goes out and blocks
+    await uploader.add({ item: { id: '3' } }); // waits in the buffer
+    uploader.stop();
+    await uploader.add({ item: { id: '4' } });
+    release();
+    await uploader.finish();
+    assert.deepEqual(batches, [2]);
+  });
+
+  await run('BatchUploader: uses the scanner byte count instead of serialising again', async () => {
+    const batches: number[] = [];
+    const uploader = new BatchUploader({ batchSize: 1000, batchBytes: 1000, concurrency: 4 },
+      async (batch: unknown[]) => { batches.push(batch.length); });
+    // Tiny items that claim 400 bytes each: only the claim can split them.
+    for (let i = 0; i < 6; i++) await uploader.add({ item: { id: String(i) }, bytes: 400 });
+    await uploader.finish();
+    assert(batches.every((n) => n <= 2), JSON.stringify(batches));
+    assert.equal(batches.reduce((a, b) => a + b, 0), 6);
+  });
+
+  /* ---------------- redirected progress ---------------- */
+
+  await run('snapshotDue: a terminal every 100 ms, redirected output every 10 s or every 5%', () => {
+    const base = { completed: 0, lastCompleted: 0, total: 1000 };
+    assert.equal(snapshotDue({ ...base, terminal: true, sinceMs: 99 }), false);
+    assert.equal(snapshotDue({ ...base, terminal: true, sinceMs: 100 }), true);
+    assert.equal(snapshotDue({ ...base, terminal: false, sinceMs: 1000 }), false);
+    assert.equal(snapshotDue({ ...base, terminal: false, sinceMs: 9999 }), false);
+    assert.equal(snapshotDue({ ...base, terminal: false, sinceMs: 10_000 }), true);
+    assert.equal(snapshotDue({ terminal: false, sinceMs: 1, completed: 549, lastCompleted: 500, total: 1000 }), false);
+    assert.equal(snapshotDue({ terminal: false, sinceMs: 1, completed: 550, lastCompleted: 500, total: 1000 }), true);
+    // Without a known total only the clock counts.
+    assert.equal(snapshotDue({ terminal: false, sinceMs: 1, completed: 5000, lastCompleted: 0, total: null }), false);
+  });
+
+  await run('progress: redirected output writes a line per 10 s or 5%, not one per second', () => {
+    // Once a second made a log of 3,600 progress lines per hour of upload.
+    let clock = 0;
+    const stream = fakeStream({ isTTY: false });
+    const bar = progress(false, stream, () => clock);
+    for (let second = 0; second <= 120; second++) {
+      clock = second * 1000;
+      bar.update(second, 100_000, { new: second, updated: 0, skipped: 0, failed: 0 });
+    }
+    const snapshots = stream.text().split('\n').filter((line) => line.startsWith('[')).length;
+    assert(snapshots >= 12 && snapshots <= 14, `${snapshots} snapshots in two minutes`);
+    bar.finish();
+    assert.match(stream.text().trimEnd().split('\n').slice(-3)[0]!, /\(120 out of 100000\)/);
+  });
 
   await run('The script imports nothing from src/ and so stays copyable on its own', () => {
     const require = createRequire(import.meta.url);

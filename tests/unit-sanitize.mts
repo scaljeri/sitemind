@@ -36,6 +36,43 @@ function findChrome(): string | null {
   return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
+/**
+ * Runs `body` as a module script in headless Chrome and returns what it put in
+ * `out` (a JSON-serialisable value). `imports` maps a name to a file under
+ * `public/`; the body can use each one as a namespace.
+ */
+async function inChrome(chrome: string, imports: Record<string, string>, body: string): Promise<unknown> {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-chrome-'));
+  try {
+    const lines = Object.entries(imports).map(([name, file]) => {
+      const path = fileURLToPath(new URL(`../public/${file}`, import.meta.url));
+      return `import * as ${name} from ${JSON.stringify(`file://${path}`)};`;
+    });
+    const fixture = join(dir, 'fixture.html');
+    writeFileSync(fixture, `<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="out"></pre>
+<script type="module">
+${lines.join('\n')}
+let out;
+try {
+${body}
+} catch (err) {
+  out = { threw: String(err && err.stack || err) };
+}
+document.getElementById('out').textContent = JSON.stringify(out);
+</script>`);
+    const { stdout } = await promisify(execFile)(chrome, [
+      '--headless', '--disable-gpu', '--no-sandbox', '--virtual-time-budget=5000',
+      '--allow-file-access-from-files', '--dump-dom', `file://${fixture}`,
+    ], { timeout: 90_000, maxBuffer: 32 * 1024 * 1024 });
+    const match = /<pre id="out">([\s\S]*?)<\/pre>/.exec(stdout);
+    if (!match) throw new Error(`no output from Chrome:\n${stdout.slice(0, 500)}`);
+    const json = match[1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    return JSON.parse(json);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** One case: HTML in, and whatever the sanitizer leaves of it out. */
 interface Case { name: string; html: string }
 
@@ -218,5 +255,138 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.match(html, /<h2>yes<\/h2>/);
     assert.doesNotMatch(html, /<h4>/);
     assert.match(html, /no styling of its own/);
+  });
+
+  /* ================= dom-patch.js ================= */
+
+  // All cases in one browser start: the page records per case what it saw.
+  const patchBody = String.raw`
+const { patchChildren } = patch;
+const root = document.getElementById('root');
+const frag = (html) => { const t = document.createElement('template'); t.innerHTML = html; return t.content; };
+const set = (html) => { root.replaceChildren(frag(html)); };
+const res = {};
+
+// 1. The result is the fresh render, for every kind of difference.
+const pairs = [
+  ['<p>a</p>', '<p>a</p><p>b</p>'],
+  ['<p>a</p><p>b</p><p>c</p>', '<p>a</p>'],
+  ['<p>ab</p>', '<p>abc <strong>d</strong></p>'],
+  ['<p>x</p>', '<ul><li>x</li></ul>'],
+  ['<div class="card">x</div>', '<div class="callout">x</div>'],
+  ['<a href="#source-1" aria-label="S 1">1</a>', '<a href="#source-2">2</a>'],
+  ['<p>one<br>two</p>', '<p>one</p>'],
+  ['text<!--c--><p>x</p>', '<p>x</p>text'],
+  ['', '<table><tbody><tr><td colspan="2">x</td></tr></tbody></table>'],
+  ['<p>a</p>', ''],
+];
+res.pairs = pairs.map(([from, to]) => {
+  set(from);
+  patchChildren(root, frag(to));
+  const want = document.createElement('div');
+  want.append(frag(to));
+  return root.innerHTML === want.innerHTML ? 'ok' : root.innerHTML + ' != ' + want.innerHTML;
+});
+
+// 2. Random trees: whatever the two sides are, the outcome equals the target.
+let seed = 42;
+const rnd = (n) => { seed = (seed * 16807) % 2147483647; return seed % n; };
+const tags = ['p', 'div', 'span', 'strong', 'a', 'li', 'ul'];
+const classes = ['', 'card', 'ref', 'tag'];
+const tree = (depth) => {
+  let html = '';
+  const n = rnd(4);
+  for (let i = 0; i < n; i++) {
+    if (depth > 3 || rnd(3) === 0) { html += ['a', 'b', 'ab', 'abc', ' '][rnd(5)]; continue; }
+    const tag = tags[rnd(tags.length)];
+    const cls = classes[rnd(classes.length)];
+    const attr = rnd(3) === 0 ? ' data-x="' + rnd(3) + '"' : '';
+    html += '<' + tag + (cls ? ' class="' + cls + '"' : '') + attr + '>' + tree(depth + 1) + '</' + tag + '>';
+  }
+  return html;
+};
+let bad = 0;
+for (let i = 0; i < 2000; i++) {
+  const a = tree(0), b = tree(0);
+  set(a);
+  patchChildren(root, frag(b));
+  const want = document.createElement('div');
+  want.append(frag(b));
+  if (root.innerHTML !== want.innerHTML && bad++ < 3) res['random' + bad] = [a, b, root.innerHTML, want.innerHTML];
+}
+res.randomBad = bad;
+
+// 3. Growth at the tail keeps the nodes in front of it.
+set('<h2>Head</h2><p>First <a href="#source-1">1</a> sentence.</p><p>Sec');
+const head = root.firstChild;
+const link = root.querySelector('a');
+const growing = root.lastChild.firstChild;
+patchChildren(root, frag('<h2>Head</h2><p>First <a href="#source-1">1</a> sentence.</p><p>Second one.</p><ul><li>x</li></ul>'));
+res.kept = [root.firstChild === head, root.querySelector('a') === link, root.children[2].firstChild === growing];
+
+// 4. Focus and selection survive a render.
+set('<p>Alpha beta gamma <a href="#source-1">1</a></p><p>Delta');
+const chip = root.querySelector('a');
+chip.focus();
+const text = root.firstChild.firstChild;
+const range = document.createRange();
+range.setStart(text, 6);
+range.setEnd(text, 10);
+getSelection().removeAllRanges();
+getSelection().addRange(range);
+patchChildren(root, frag('<p>Alpha beta gamma <a href="#source-1">1</a></p><p>Delta epsilon</p><p>Zeta</p>'));
+res.focus = document.activeElement === chip;
+res.selection = getSelection().toString();
+
+// 5. A text node that changes after the selection keeps the selection's offsets.
+set('<p>Alpha beta gamma **del</p>');
+const t2 = root.firstChild.firstChild;
+const r2 = document.createRange();
+r2.setStart(t2, 6);
+r2.setEnd(t2, 10);
+getSelection().removeAllRanges();
+getSelection().addRange(r2);
+patchChildren(root, frag('<p>Alpha beta gamma <strong>delta</strong></p>'));
+res.selectionInChangedText = getSelection().toString();
+
+// 6. Attributes are synced on a kept element.
+set('<a class="ref" href="#source-1" aria-label="old" data-x="1">1</a>');
+const kept = root.firstChild;
+patchChildren(root, frag('<a class="ref" href="#source-2" aria-label="new">2</a>'));
+res.attrs = [root.firstChild === kept, kept.getAttribute('href'), kept.getAttribute('aria-label'), kept.hasAttribute('data-x')];
+
+out = res;
+`;
+
+  const patchResult = await inChrome(chrome, { patch: 'dom-patch.js' }, patchBody) as Record<string, unknown>;
+  assert(!patchResult.threw, String(patchResult.threw));
+
+  await run('patchChildren: the outcome is the fresh render, for every kind of difference', () => {
+    for (const outcome of patchResult.pairs as string[]) assert.equal(outcome, 'ok');
+  });
+
+  await run('patchChildren: random trees always end up equal to the target', () => {
+    assert.equal(patchResult.randomBad, 0, JSON.stringify([patchResult.random1, patchResult.random2]));
+  });
+
+  await run('patchChildren: growth at the tail keeps the nodes in front of it', () => {
+    // Replacing everything cost 133 ms per render on an 18 KB page answer, and
+    // threw away the node under the visitor's focus ten times a second.
+    assert.deepEqual(patchResult.kept, [true, true, true]);
+  });
+
+  await run('patchChildren: a focused citation chip and a selection survive a streaming render', () => {
+    assert.equal(patchResult.focus, true);
+    assert.equal(patchResult.selection, 'beta');
+  });
+
+  await run('patchChildren: a selection before a change inside the same text node keeps its place', () => {
+    // Assigning `nodeValue` moves every range boundary in the node back to 0;
+    // `replaceData` from the first differing character leaves the front alone.
+    assert.equal(patchResult.selectionInChangedText, 'beta');
+  });
+
+  await run('patchChildren: attributes follow on an element that is kept', () => {
+    assert.deepEqual(patchResult.attrs, [true, '#source-2', 'new', false]);
   });
 }
