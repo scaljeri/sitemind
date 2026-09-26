@@ -4,6 +4,9 @@ import type { Store } from './store.js';
 import { QueueFullError } from './work-queue.js';
 
 type Candidates = ReturnType<Store['searchCandidates']>;
+type Passages = ReturnType<Store['searchPassages']>;
+type Chunks = ReturnType<Store['getChunks']>;
+type Refs = ReturnType<Store['passageRefs']>;
 
 /** One worker owns the vector copy; do not send large matrices over the HTTP thread. */
 /** How often we restart a dead worker before we give up. */
@@ -136,6 +139,19 @@ export class SearchWorker {
   searchCandidates(question: string, vector: Float32Array | null, limit: number, model: string,
     sources: Set<string> | null, signal?: AbortSignal): Promise<Candidates> {
     return this.request('search', { question, vector, limit, model, sources }, signal);
+  }
+
+  searchPassages(question: string, vector: Float32Array | null, limit: number, model: string,
+    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal): Promise<Passages> {
+    return this.request('passages', { question, vector, limit, model, sources, refsFor }, signal);
+  }
+
+  passageRefs(ids: number[], signal?: AbortSignal): Promise<Refs> {
+    return this.request('refs', { ids }, signal);
+  }
+
+  getChunks(ids: number[], signal?: AbortSignal): Promise<Chunks> {
+    return this.request('chunks', { ids }, signal);
   }
 
   async close(): Promise<void> {

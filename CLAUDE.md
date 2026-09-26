@@ -93,9 +93,24 @@ cost 16 % on the real function at 100,000 vectors, plus a second full pass over
 every vector at load time to compute the radii. A centroid centre only starts
 paying when a page's chunks are near-duplicates of each other. The bound is
 gone; what stays is the test in `tests/audit-store.mts` that runs random data
-past a full sort and demands exactly the same top-K. Leave that comparison in
+past a full sort and demands the same top-K. Leave that comparison in
 place — a wrong bound makes correct hits disappear silently, with no error and
-only a worse answer to show for it.
+only a worse answer to show for it. Since the dot product runs in a wasm SIMD
+kernel that sums in f32, near-ties may swap against an f64 reference;
+`assertSameTopK` in `tests/harness.mts` allows exactly that and nothing else.
+Do not go back to `deepEqual` on scores.
+
+**The cached vectors live in wasm memory (`src/vector-kernel.ts`).** Measured on
+the Pi at 100,000 × 1024: 259 ms per scan in JS, 34 ms in the kernel. Two
+traps: `memory.grow()` detaches every view on the old buffer, so an
+`ArenaBlock` keeps its slot and builds `matrix` per access; and compaction
+moves data, so it runs only at the start of a scan (`compactIfWorthIt`),
+never while a block may be scored. Freed slots of a page that was not saved
+(cancellation, page too large) must be released, or the arena leaks until a
+reset — `tests/vector-search.mts` sweeps cancellation points for that. A list
+of ids or sources goes into SQL as one JSON parameter
+(`IN (SELECT value FROM json_each(?))`), not as `IN (?,?,…)`: every length was
+its own statement.
 
 A warning for whoever re-measures this: a weak PRNG will lie to you. A linear
 congruential generator repeated the same vector every 26,165 rows, which made
@@ -1203,7 +1218,12 @@ in one of the two — two places that claim the same thing drift apart.
 - Retrieval fuses the rank numbers of unique passages. When there are too few
   unique hits, the candidate budget doubles up to at most eight times the
   starting value (ceiling 4096, or the explicitly higher starting value). This
-  remains a bounded top-up, not a full scan on modification date.
+  remains a bounded top-up, not a full scan on modification date. Both lists
+  are fetched once, at the ceiling; each round (`rankCandidates`) takes a
+  prefix — the old loop redid the whole vector scan per round. Fusion works on
+  text-free `PassageRef`s (a digest stands in for the text); full rows are
+  fetched for the top-K only and checked against those digests, because a
+  rowid can be reused between the two reads.
 
 - `scripts/upload.js` streams both read passes, within a single JSON array as
   well. The exact total is preserved. Keep JSON framing (strings/escapes/nesting)

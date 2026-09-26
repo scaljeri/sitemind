@@ -15,10 +15,22 @@ parentPort!.on('message', ({ id, method, args, cancellation }) => {
     // stood still. `src/app.ts` asks its own main-thread store for those
     // numbers, so the branch was dead as well; an unknown method must say so
     // rather than quietly answer something else.
-    if (method !== 'search') throw new Error(`Unknown search worker method "${method}".`);
-    const value = store.searchCandidates(
-      args.question, args.vector, args.limit, args.model, args.sources, undefined, cancelled,
-    );
+    let value: unknown;
+    if (method === 'search') {
+      value = store.searchCandidates(
+        args.question, args.vector, args.limit, args.model, args.sources, undefined, cancelled,
+      );
+    } else if (method === 'passages') {
+      value = store.searchPassages(
+        args.question, args.vector, args.limit, args.model, args.sources, args.refsFor, undefined, cancelled,
+      );
+    } else if (method === 'refs') {
+      value = store.passageRefs(args.ids);
+    } else if (method === 'chunks') {
+      value = store.getChunks(args.ids);
+    } else {
+      throw new Error(`Unknown search worker method "${method}".`);
+    }
     parentPort!.postMessage({ id, value });
   } catch (err) {
     parentPort!.postMessage({ id, error: { message: (err as Error).message, name: (err as Error).name } });

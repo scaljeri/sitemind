@@ -11,8 +11,8 @@ import { retryDelayMs, maySplit, takeBatch } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
 import { ModelError, hintForStatus, unwrapError } from '../src/model.js';
 import { looksLikeSystemRoleError, modelAvailable } from '../src/provider.js';
-import { isExhausted, passageKey, rrfFuse } from '../src/search.js';
-import { cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild } from '../src/store.js';
+import { attachChunks, isExhausted, passageKey, rankCandidates, rrfFuse } from '../src/search.js';
+import { cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild, passageDigest, type PassageRef, type StoredChunk } from '../src/store.js';
 import { restartDecision } from '../src/search-worker-client.js';
 import { checkTypes, readSources, mergeSection, normalizeHost } from '../src/config.js';
 import { applyHeadingAnchors } from '../src/upload.js';
@@ -312,6 +312,68 @@ export async function testUnitCore(check: Check): Promise<void> {
     // A full vector list where hits fell away on minVectorScore: fetching more
     // is pointless, because those score lower by definition.
     assert.equal(isExhausted(5, 10, 4, 10), true);
+  });
+
+  // Page 7 section 'k' holds the same text twice (ids 1 and 2); 3..6 are distinct.
+  const ref = (pageId: number, text: string, sourceUpdated: number | null = null): PassageRef =>
+    ({ pageId, source: 'a', heading: 'k', digest: passageDigest(text), sourceUpdated });
+  const refs = () => new Map<number, PassageRef>([
+    [1, ref(7, 'same')], [2, ref(7, 'same')], [3, ref(8, 'three')], [4, ref(9, 'four')],
+    [5, ref(10, 'five')], [6, ref(11, 'six')],
+  ]);
+  const hitsOf = (...ids: number[]) => ids.map((id, i) => ({ id, score: 100 - i }));
+  const rank = { topK: 2, minScore: 0, minVectorScore: 0, recencyBoost: 0, recencyHalfLifeDays: 180, candidates: 2, ceiling: 8 };
+
+  await run('rankCandidates: a widening round reads a prefix, not a new search', () => {
+    // The old loop asked the store again per round, redoing the vector scan up
+    // to four times. Round 1 (limit 2) sees ids 1 and 2 — one passage, fewer
+    // than topK and not exhausted; round 2 (limit 4) reaches id 3.
+    const out = rankCandidates({ vectorHits: [], keywordHits: hitsOf(1, 2, 3, 4) }, refs(), rank);
+    assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [1, 3]);
+    // The duplicate did not consume a rank: 3 is keyword rank 2.
+    assert.equal('hits' in out && out.hits[1]!.keyword, 2);
+  });
+
+  await run('rankCandidates: the budget stays bounded when every candidate is redundant', () => {
+    const out = rankCandidates({ vectorHits: [], keywordHits: hitsOf(1, 2, 1, 2, 1, 2, 1, 2) }, refs(), rank);
+    assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [1]);
+  });
+
+  await run('rankCandidates: a round without refs names what it misses; a gone id is not missing', () => {
+    const partial = new Map([...refs()].filter(([id]) => id <= 2));
+    const lists = { vectorHits: [], keywordHits: hitsOf(1, 2, 3, 4) };
+    assert.deepEqual(rankCandidates(lists, partial, rank), { missing: [3, 4] });
+    const out = rankCandidates(lists, partial, rank, Date.now(), new Set([3, 4]));
+    // Nothing further to find: the prefix grows to the ceiling and stops.
+    assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [1]);
+  });
+
+  await run('rankCandidates: minVectorScore before fusion, minScore before the recency weighting', () => {
+    const now = Date.parse('2026-09-26');
+    const dated = refs();
+    dated.set(4, ref(9, 'four', now));
+    const lists = { vectorHits: [{ id: 3, score: 0.9 }, { id: 5, score: 0.2 }], keywordHits: hitsOf(4) };
+    const out = rankCandidates(lists, dated, { ...rank, topK: 3, minVectorScore: 0.3, recencyBoost: 0.5 }, now);
+    // 5 fell away on its cosine; 4 and 3 tie on rank 1, and the fresh 4 wins.
+    assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [4, 3]);
+    // minScore on the fused 1/61: the weighting (x1.5) must not lift 4 over it.
+    const strict = rankCandidates(lists, dated, { ...rank, minScore: 1 / 60, recencyBoost: 0.5 }, now);
+    assert.deepEqual('hits' in strict && strict.hits, []);
+  });
+
+  await run('attachChunks: a chunk id that now holds other text is stale, not cited', () => {
+    // SQLite hands the highest rowids out again after a delete, so between the
+    // ranking and the fetch an id can come to mean another passage.
+    const chunk = (id: number, pageId: number, text: string): StoredChunk => ({
+      id, pageId, url: 'u', anchorUrl: 'u', pageTitle: 't', heading: 'k', text, source: 'a', sourceTitle: 'A', sourceUpdated: null,
+    });
+    const ranked = [3, 4, 5].map((id) => ({ id, score: 1, keyword: 1, vector: null }));
+    const fine = attachChunks(ranked, refs(), new Map([[3, chunk(3, 8, ' three ')], [4, chunk(4, 9, 'four')], [5, chunk(5, 10, 'five')]]));
+    assert.equal(fine.stale, false);
+    assert.deepEqual(fine.hits.map((h) => h.id), [3, 4, 5]);
+    const changed = attachChunks(ranked, refs(), new Map([[3, chunk(3, 8, 'other')], [4, chunk(4, 99, 'four')]]));
+    assert.equal(changed.stale, true);
+    assert.deepEqual(changed.hits, []);
   });
 
   /* ================= store.ts ================= */
