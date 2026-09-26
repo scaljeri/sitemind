@@ -1,10 +1,12 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { hash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { Chunk } from './chunk.js';
 import { embeddableText } from './chunk.js';
-import { ArenaBlock, SCORE_ROWS, createArena, scratchArenaFor, type VectorArena } from './vector-kernel.js';
+import { LruMap } from './lru-map.js';
+import { migrateSchema, openDatabase, openKeywordIndex, type SchemaHost } from './store-schema.js';
+import { VectorCache, topKFromBlocks } from './vector-cache.js';
 
 export interface StoredChunk {
   id: number;
@@ -87,104 +89,12 @@ export interface IndexStats {
   embedModel: string | null;
 }
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pages (
-  id          INTEGER PRIMARY KEY,
-  url         TEXT NOT NULL,
-  source      TEXT NOT NULL,
-  title       TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  language    TEXT,
-  fetched_at  INTEGER NOT NULL,
-  -- What the source itself says about the last change (lastUpdated in an
-  -- upload item), in ms since epoch. NULL when the source sends no date.
-  -- Two users: the recency weighting in search, and the skipping of an
-  -- unchanged item when pushing — without that last one a nightly run
-  -- embeds everything again for a handful of changes.
-  source_updated INTEGER,
-  -- SHA-256 over exactly what determines the result: the content, the
-  -- format and the title. This makes "has this already been done?" a fact
-  -- instead of a claim by the source. That is what lets an aborted upload
-  -- resume without embedding everything again, and what recognizes a real
-  -- change even when the source does not update its lastUpdated.
-  content_hash TEXT,
-  input_hash TEXT,
-  -- The id the source gives this item, unique within that source. It is the
-  -- identity, not the URL: renaming a Confluence page changes the URL (the
-  -- title is in it), and comparing on the URL then gave a second page with the
-  -- same content while the old one stayed — both citable. NULL when the
-  -- source sends no id; the comparison then falls back to the URL.
-  external_id TEXT,
-  -- Which model the vectors of this page were made with. Without this field a
-  -- half model switch (run aborted, then a different embed model) could leave
-  -- old and new vectors mixed together: with an equal dimension they were
-  -- simply compared with each other, with a different dimension loadVectors
-  -- silently dropped the minority. Both times without any notice.
-  embed_model TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS chunks (
-  id         INTEGER PRIMARY KEY,
-  page_id    INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
-  ordinal    INTEGER NOT NULL,
-  heading    TEXT NOT NULL DEFAULT '',
-  anchor_url TEXT NOT NULL,
-  text       TEXT NOT NULL,
-  embedding  BLOB
-);
-CREATE INDEX IF NOT EXISTS chunks_page_idx ON chunks(page_id);
--- stats() groups by source and is requested every 15 seconds by every open
--- tab. Without this index that is a full scan: on 800,000 pages 95 ms per
--- call, and that for every visitor.
-CREATE INDEX IF NOT EXISTS pages_source_idx ON pages(source);
-CREATE INDEX IF NOT EXISTS pages_source_url_idx ON pages(source, url);
-CREATE INDEX IF NOT EXISTS pages_model_source_idx ON pages(embed_model, source);
-CREATE INDEX IF NOT EXISTS pages_fetched_idx ON pages(fetched_at);
-CREATE TABLE IF NOT EXISTS vector_changes (
-  page_id INTEGER PRIMARY KEY,
-  revision INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS vector_changes_revision_idx ON vector_changes(revision);
-`;
-
-/**
- * The BM25 half of search. Not every Node build has FTS5 in its built-in
- * SQLite; that is why this is a separate step that is allowed to fail.
- *
- * Contentless where SQLite allows it. Nothing reads a text column back out of
- * `chunks_fts` — search wants the rowid and `bm25()`, and the text itself comes
- * from `chunks` — so storing it a second time only cost disk and page cache:
- * measured 51.6 MB against 10.3 MB for the keyword index on 20,000 chunks.
- * `contentless_delete=1` is what keeps deleting by rowid possible, and that
- * option only exists from SQLite 3.43 onwards; an older build keeps the old
- * table. Never add `highlight()` or `snippet()` on this table: on a contentless
- * table they return NULL, without an error.
- */
-export function ftsSchema(sqliteVersion: string): { sql: string; contentless: boolean } {
-  const [major = 0, minor = 0] = sqliteVersion.split('.').map(Number);
-  const contentless = major > 3 || (major === 3 && minor >= 43);
-  const options = contentless ? ", content='', contentless_delete=1" : '';
-  return {
-    sql: `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, heading, title, tokenize='unicode61'${options});`,
-    contentless,
-  };
-}
-
-/**
- * Does the existing keyword table have to be dropped and recreated?
- *
- * `CREATE ... IF NOT EXISTS` does nothing to a table that is already there, so
- * an index from before the contentless schema would keep its 5x larger copy of
- * the text forever. Dropping is safe: the table is derived from `chunks`, and
- * the open path rebuilds it (`repairFtsIfStale`).
- */
-export function ftsNeedsRecreate(existingSql: string | null, contentless: boolean): boolean {
-  if (!existingSql) return false;
-  return /content\s*=\s*''/i.test(existingSql) !== contentless;
-}
+// Opening and migrating lives in `store-schema.ts`, the vector cache and the
+// top-K in `vector-cache.ts`. What they export that callers and tests know
+// from this module stays importable from here.
+export { SCHEMA_VERSION, ftsNeedsRecreate, ftsSchema, needsFtsRebuild, schemaIsCurrent } from './store-schema.js';
+export { cacheDecision, mayCache, topKFromBlocks, type CacheDecision, type VectorBlock } from './vector-cache.js';
+export { LruMap } from './lru-map.js';
 
 /**
  * Words BM25 has no use for. On a docs site "ik", "wil" and "weten" are in
@@ -285,9 +195,6 @@ export interface PageKey {
   externalId?: string | null;
 }
 
-export type VectorBlock = { ids: Float64Array; matrix: Float32Array; dim: number };
-type CachedVectors = { blocks: VectorBlock[]; bytes: number };
-
 /**
  * How many pages `removeSource` deletes per transaction.
  *
@@ -306,18 +213,6 @@ type CachedVectors = { blocks: VectorBlock[]; bytes: number };
  * it stays flat. See `removeSource`.
  */
 export const PAGES_PER_REMOVE_BATCH = 256;
-
-/**
- * Does the keyword index have to be rebuilt?
- *
- * Two independent reasons. The `ftsDirty` flag is there when *we* stopped
- * halfway through a write. The count difference catches the other side: a
- * writer outside this app. The old version looked only at the counts and
- * thereby missed every divergence with an equal number of rows.
- */
-export function needsFtsRebuild(dirty: boolean, chunks: number, indexed: number): boolean {
-  return dirty || chunks !== indexed;
-}
 
 /**
  * Which stored chunk rows survive a re-index of their page.
@@ -407,65 +302,6 @@ export function indexFingerprintAction(stored: string | null, current: string): 
 }
 
 /**
- * What should happen to the vector cache when a search opens.
- *
- * `reset` is for everything that makes the cache unusable: a different embed
- * model, a revision that went backwards (a rebuilt database), or a writer
- * outside this app — because then we do not know what changed.
- *
- * `invalidate` is the normal route: our own writes raise the revision and name
- * in `vector_changes` which pages it concerns, so only that has to go. A write
- * that touches only metadata should therefore use `bumpRevision` and not
- * `recordChange` — when it did not, every question during a resumed run read
- * the complete cache from disk again.
- *
- * A foreign writer is recognized in two places, and the second one was missing.
- *
- * The first is `data_version` moving while `vectorRevision` stands still: that
- * is a commit nobody accounted for. But it only fires when our own revision did
- * not move, and that turned out to be the weaker half of the test: measured,
- * `PRAGMA data_version` does not count commits, it counts *observations* of a
- * change — 20 commits by another connection with no read in between move it by
- * 1, not by 20. So a foreign write that lands in the same window as one of our
- * own is indistinguishable there, and the old predicate then said `invalidate`
- * — which evicts only what `vector_changes` names, and a foreign writer names
- * nothing. Those pages kept their stale vectors for as long as the process ran.
- *
- * Hence `foreignWrites`, the second place: a *writing* connection sees its own
- * `data_version` stand still for its own commits (measured: 20 of our own
- * commits, delta 0) and move for somebody else's, so it can count strangers
- * where a reader cannot tell them apart. `Store.noteForeignWrites` publishes
- * that count and a reader resets as soon as it moves.
- *
- * That closes the window as far as it can be closed: a foreign write that lands
- * *after* our last write is caught by the first test only if our revision stood
- * still, and otherwise not until the next write of our own marks it. The cache
- * is then stale for one write cycle instead of indefinitely.
- */
-export type CacheDecision = 'reset' | 'invalidate' | 'reuse';
-export function cacheDecision(
-  cache: { model: string; revision: number; dataVersion: number; foreignWrites?: number } | null,
-  model: string,
-  revision: number,
-  dataVersion: number,
-  foreignWrites = 0,
-): CacheDecision {
-  if (!cache || cache.model !== model || revision < cache.revision) return 'reset';
-  if ((cache.foreignWrites ?? 0) !== foreignWrites) return 'reset';
-  if (cache.dataVersion !== dataVersion && cache.revision === revision) return 'reset';
-  return revision === cache.revision ? 'reuse' : 'invalidate';
-}
-
-/**
- * Does this page still fit? Full is full: nothing is evicted to make room.
- * See the explanation at `loadVectors` — under a sequential scan LRU throws
- * away exactly what is due again shortly.
- */
-export function mayCache(used: number, pageBytes: number, maxBytes: number): boolean {
-  return pageBytes > 0 && used + pageBytes <= maxBytes;
-}
-
-/**
  * The anchor URL of a chunk after the page has moved.
  *
  * If the stored anchor does not start with the old URL, there is no `#fragment`
@@ -509,140 +345,8 @@ export function pageQueries(key: PageKey): { sql: string; params: (string | numb
   return out;
 }
 
-/**
- * A Map with an upper bound, which moves an entry on read.
- *
- * Real LRU then, and not FIFO: without that move the bound throws away exactly
- * the statements of the startup path, and those are the hottest. The SQL
- * variation used to be unbounded because `IN` lists carried their placeholders
- * in the string — up to 8192 variants with the doubling candidate budget, at
- * 0.8 ms of compiling each. The read paths now pass a list as one JSON
- * parameter (`IN (SELECT value FROM json_each(?))`); the bound stays as the
- * guard against the next string that varies.
- */
-export class LruMap<K, V> {
-  private readonly items = new Map<K, V>();
-  constructor(private readonly max: number) {}
-  get size(): number { return this.items.size; }
-  keys(): Iterable<K> { return this.items.keys(); }
-  clear(): void { this.items.clear(); }
-  get(key: K): V | undefined {
-    const value = this.items.get(key);
-    if (value === undefined) return undefined;
-    this.items.delete(key);
-    this.items.set(key, value);
-    return value;
-  }
-  set(key: K, value: V): void {
-    this.items.delete(key);
-    if (this.items.size >= this.max) this.items.delete(this.items.keys().next().value!);
-    this.items.set(key, value);
-  }
-}
-
-/**
- * The highest scoring `limit` vectors out of a series of blocks.
- *
- * No full sort: creating and sorting 800,000 objects to keep 60 of them cost
- * more than the cosine itself. Two flat arrays with an insertion sort instead.
- *
- * There used to be a Cauchy-Schwarz bound in front of it as well: every vector
- * of a block lies within `radius` of a centre, so a whole block could be
- * skipped when `centreDot + radius * |q|` did not reach the K-th score. It is
- * gone, because a block here is a *page* and the chunks of a page do not sit
- * anywhere near each other. Measured on 20,000 blocks of 5 rows at 512
- * dimensions, K = 60, five queries, share of blocks pruned and time per query:
- *
- *   mean cosine within a block   centre = first row      centre = centroid
- *   0.00 .. 0.83 (real pages)    0.0% pruned, 39.4 ms    0.0% pruned, 40.5 ms
- *   0.95                         0.0% pruned, 38.8 ms    5.0% pruned, 38.6 ms
- *   0.99                        23.8% pruned, 46.7 ms   71.4% pruned, 25.5 ms
- *   no bound at all                            33.4 ms
- *
- * So at every spread a real page has, both centres prune nothing and cost 18%
- * (first row) or 21% (centroid); the same holds at K = 8, 500 and 4096. It only
- * starts paying when the chunks of a page are near-duplicates of each other,
- * which is the case in which the page should not have been cut up at all. On
- * top of that the radius cost a second full pass over every vector at load
- * time: 31.8 ms per cold load of 100,000 rows.
- *
- * On this function itself, 100,000 vectors at 1024 dimensions: 78.3 ms with the
- * bound against 65.8 ms without at K = 60, and an identical top-K at K = 8, 60,
- * 500 and 4096 — which is what `tests/audit-store.mts` keeps checking against a
- * full sort, because a bound that comes out too low drops correct hits without
- * any error: just a worse answer.
- *
- * The dot product itself runs in a wasm SIMD kernel (`vector-kernel.ts`):
- * 259 ms in JS against 34 ms per 100,000 × 1024 on a Raspberry Pi 5. Cached
- * blocks live in the store's arena and are scored in place; any other block is
- * copied into scratch first (still about 2.7× faster than JS, measured under
- * load). The kernel sums in f32, so near-ties can order differently than the
- * JS loop — the tests compare with a tolerance for exactly that.
- */
-export function topKFromBlocks(
-  query: Float32Array,
-  blocks: Iterable<VectorBlock>,
-  limit: number,
-  check: () => void = () => {},
-  // `undefined` takes the shared scratch arena; `null` forces the JS loop (the
-  // fallback when this build has no WebAssembly SIMD, and the reference the
-  // tests compare the kernel against).
-  arena: VectorArena | null | undefined = undefined,
-): { id: number; score: number }[] {
-  if (limit <= 0) return [];
-  const ids = new Float64Array(limit);
-  const scores = new Float64Array(limit).fill(-Infinity);
-  let filled = 0;
-  const insert = (dot: number, id: number) => {
-    if (filled === limit && dot <= scores[filled - 1]!) return;
-    let pos = Math.min(filled, limit - 1);
-    while (pos > 0 && scores[pos - 1]! < dot) {
-      scores[pos] = scores[pos - 1]!;
-      ids[pos] = ids[pos - 1]!;
-      pos--;
-    }
-    scores[pos] = dot;
-    ids[pos] = id;
-    if (filled < limit) filled++;
-  };
-  const kernel = arena === undefined ? scratchArenaFor() : arena;
-  const simd = kernel !== null && kernel.setQuery(query);
-  for (const page of blocks) {
-    check();
-    // A block from a different embed model has a different dimension; comparing
-    // those would give a number that means nothing.
-    if (page.dim !== query.length) continue;
-    const rows = page.ids.length;
-    if (simd) {
-      // Scored in place when the block already lives in this arena (the cached
-      // path); copied into scratch otherwise. Views on wasm memory are taken
-      // fresh per call: the arena may have grown since the last block.
-      const inPlace = page instanceof ArenaBlock && page.arena === kernel;
-      const step = inPlace ? SCORE_ROWS : kernel.copyRows(page.dim);
-      const matrix = inPlace ? null : page.matrix;
-      for (let from = 0; from < rows; from += step) {
-        const n = Math.min(step, rows - from);
-        const out = inPlace
-          ? kernel.scoreAt(page.slot.offset + from * page.dim * 4, n, page.dim)
-          : kernel.scoreCopy(matrix!, from, n, page.dim);
-        for (let i = 0; i < n; i++) insert(out[i]!, page.ids[from + i]!);
-      }
-      continue;
-    }
-    const matrix = page.matrix;
-    for (let i = 0; i < rows; i++) {
-      let dot = 0;
-      const offset = i * page.dim;
-      for (let d = 0; d < page.dim; d++) dot += matrix[offset + d]! * query[d]!;
-      insert(dot, page.ids[i]!);
-    }
-  }
-  return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
-}
-
 export class Store {
   private readonly db: DatabaseSync;
-  // Keep it per page: one upload replaces one matrix, even with a large index.
   private statements = new LruMap<string, ReturnType<DatabaseSync['prepare']>>(128);
   private prepare(sql: string) {
     const statement = this.statements.get(sql);
@@ -651,29 +355,10 @@ export class Store {
     this.statements.set(sql, created);
     return created;
   }
-  private vectorCache: {
-    pages: Map<number, CachedVectors>; bytes: number;
-    revision: number; dataVersion: number; foreignWrites: number; model: string;
-    /**
-     * The ordered page ids per source selection, as scanned. Without this the
-     * `SELECT id FROM pages … ORDER BY id` ran on every search even with a warm
-     * cache: 25 ms per 20,000 pages, a temp b-tree sort included. It is only
-     * valid while nothing was written, so it lives and dies with the cache
-     * decision: kept on 'reuse', cleared on 'invalidate', gone on 'reset'.
-     */
-    pageIds: LruMap<string, Float64Array>;
-  } | null = null;
-  /** Wasm memory for the cached matrices; `null` without SIMD or without a cache budget. */
-  private arena: VectorArena | null | undefined;
-  private readonly maxVectorCacheBytes: number;
+  /** The cached matrices and their arena; see `vector-cache.ts`. */
+  private readonly vectors: VectorCache;
   vectorCacheStats() {
-    const arena = this.arena?.usage();
-    return {
-      pages: this.vectorCache?.pages.size ?? 0, bytes: this.vectorCache?.bytes ?? 0, maxBytes: this.maxVectorCacheBytes,
-      pageIdLists: this.vectorCache?.pageIds.size ?? 0,
-      // Matrix bytes held in wasm memory by live slots; what a leak would grow.
-      arenaLiveBytes: arena ? arena.top - arena.freed : 0,
-    };
+    return this.vectors.stats();
   }
   private statsCache: { version: number; at: number; stale: boolean; value: IndexStats } | null = null;
 
@@ -702,110 +387,29 @@ export class Store {
     /** Interval of the passive WAL checkpoint; 0 turns the timer off. */
     checkpointMs?: number;
   } = {}) {
-    this.maxVectorCacheBytes = options.vectorCacheBytes ?? 512 * 1024 * 1024;
+    // Validates the budget before any file is touched.
+    this.vectors = new VectorCache(options.vectorCacheBytes ?? 512 * 1024 * 1024, {
+      prepare: (sql) => this.prepare(sql),
+      dataVersion: () => this.dataVersion(),
+      getMeta: (key) => this.getMeta(key),
+    });
     this.ftsPruneMinDocs = options.ftsPruneMinDocs ?? FTS_PRUNE_MIN_DOCS;
-    if (!Number.isFinite(this.maxVectorCacheBytes) || this.maxVectorCacheBytes < 0) throw new Error('Invalid vector cache size.');
     const abs = resolve(process.cwd(), dbPath);
     mkdirSync(dirname(abs), { recursive: true });
-    // Without a busy timeout a write immediately throws "database is locked"
-    // as soon as the CLI and the server work on the same index at once.
-    this.db = new DatabaseSync(abs, { timeout: 5000 });
-    // The option above only exists since Node 24.0 (and 22.16) and is silently
-    // ignored before that — so the promise held exactly not on the versions
-    // where it is needed most. The PRAGMA works on every build; setting it
-    // twice can do no harm.
-    this.db.exec('PRAGMA busy_timeout = 5000');
-    this.db.exec('PRAGMA journal_mode = WAL');
-    // NORMAL instead of FULL: in WAL mode that skips the fsync per commit and
-    // only syncs at a checkpoint. Measured 5-10x faster per-item commit on an SD
-    // card. The price: a power cut or an OS crash can lose the last commits —
-    // never corrupt the database — and the hash-based resume re-sends exactly
-    // those on the next push. A crash of the process alone loses nothing.
-    this.db.exec('PRAGMA synchronous = NORMAL');
-    // The automatic checkpoint runs inside whichever commit crosses the
-    // threshold, which put 118-130 ms spikes on the p99 of an upload. The timer
-    // below does that work between commits; this higher threshold (~40 MiB at
-    // 4 KiB pages) stays as the backstop for a burst faster than the timer.
-    // Not 0: then a timer that falls behind lets the WAL grow without bound.
-    this.db.exec('PRAGMA wal_autocheckpoint = 10000');
-    this.db.exec('PRAGMA foreign_keys = ON');
-    // Before `SCHEMA`, because after that `source` always exists and this can
-    // no longer be seen. An index from before the conversion to sources carries
-    // `pages.site`: a key that was derived from a URL or a path, and which
-    // therefore cannot be mapped one-to-one onto a `sources[].id`. Guessing
-    // would be the worst thing here — a wrong guess leaves the app running with
-    // content under a source where it does not belong. So one clear error that
-    // names the next step.
-    const oldColumns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
-    if (oldColumns.some((c) => c.name === 'site') && !oldColumns.some((c) => c.name === 'source')) {
-      this.db.close();
-      throw new Error(
-        `The index in ${abs} predates the conversion to sources: it still has a column "site" ` +
-          `with a derived key. That cannot be mapped onto a "sources[].id" automatically. ` +
-          `Remove the index (index.db, index.db-wal and index.db-shm) and push the content again.`,
-      );
-    }
-    this.db.exec(SCHEMA);
-    // An existing database from before this column: adding it cannot happen in
-    // SCHEMA, because CREATE TABLE IF NOT EXISTS does nothing to a table that
-    // already exists.
-    const columns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
-    const has = (name: string) => columns.some((c) => c.name === name);
-    if (!has('embed_model')) {
-      this.db.exec("ALTER TABLE pages ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''");
-    }
-    if (!has('source_updated')) {
-      this.db.exec('ALTER TABLE pages ADD COLUMN source_updated INTEGER');
-    }
-    if (!has('content_hash')) {
-      this.db.exec('ALTER TABLE pages ADD COLUMN content_hash TEXT');
-    }
-    if (!has('input_hash')) this.db.exec('ALTER TABLE pages ADD COLUMN input_hash TEXT');
-    if (!has('external_id')) {
-      this.db.exec('ALTER TABLE pages ADD COLUMN external_id TEXT');
-    }
-    this.migratePageIdentity();
-    this.dedupeIdentities();
-    // Unique per source, not globally: "PROJ-123" in Jira and "PROJ-123" in a
-    // wiki are two things. A partial index, because NULL means "this source
-    // sends no id" and that may occur as often as it likes.
-    try {
-      this.db.exec(
-        `CREATE UNIQUE INDEX IF NOT EXISTS pages_source_extid_idx
-         ON pages(source, external_id) WHERE external_id IS NOT NULL`,
-      );
-    } catch (err) {
-      // Never let a bare SQLite line escape: this is the path an existing index
-      // falls over on, and then a next step belongs with it.
-      this.db.close();
-      throw new Error(
-        `The index in ${abs} contains two items with the same id within one source and cannot be ` +
-          `converted. Remove the index (index.db, index.db-wal and index.db-shm) and push the content ` +
-          `again. (${(err as Error).message})`,
-      );
-    }
-
-    // A Node without FTS5 must not block the app: the semantic half of search
-    // simply works, only exact terms then count for less.
-    const version = (this.prepare('SELECT sqlite_version() AS v').get() as { v: string }).v;
-    const fts = ftsSchema(version);
-    try {
-      this.db.exec(fts.sql);
-      this.hasFts = true;
-    } catch (err) {
-      if (!/no such module: fts5/i.test((err as Error).message)) throw err;
-      this.hasFts = false;
-    }
-
-    if (this.hasFts) {
-      this.migrateFtsSchema(fts);
-      this.repairFtsIfStale();
-      // Temporary, so per connection: it writes nothing to the database file,
-      // and the search worker — which runs the keyword queries — may create it
-      // too. Created here and not on first use, because DDL inside the read
-      // snapshot of `searchCandidates` would invalidate its statements.
-      this.db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS temp.chunks_fts_vocab USING fts5vocab(main, chunks_fts, 'row')");
-    }
+    this.db = openDatabase(abs);
+    const host: SchemaHost = {
+      db: this.db,
+      prepare: (sql) => this.prepare(sql),
+      transaction: (work) => this.transaction(work),
+      getMeta: (key) => this.getMeta(key),
+      setMeta: (key, value) => this.setMeta(key, value),
+      // Runs before `hasFts` is known, as it always has: `markFtsDirty` then
+      // marks the keyword index and `openKeywordIndex` rebuilds it right after.
+      deletePage: (id) => this.deletePage(id),
+      clearStatements: () => this.statements.clear(),
+    };
+    migrateSchema(host, abs);
+    this.hasFts = openKeywordIndex(host);
     // The baseline for `noteForeignWrites`: from here on every movement of our
     // own `data_version` is somebody else's commit. A read, deliberately — the
     // whole point of the branch above is that opening writes nothing.
@@ -833,89 +437,6 @@ export class Store {
       this.checkpoints++;
     } catch (err) {
       console.warn(`  ⚠️  WAL checkpoint failed: ${(err as Error).message}`);
-    }
-  }
-
-  /**
-   * Replaces a keyword table whose schema is not the one this SQLite should
-   * have (see `ftsSchema`). Checked again under the write lock, because the
-   * search worker opens the same file.
-   */
-  private migrateFtsSchema(fts: { sql: string; contentless: boolean }): void {
-    const existing = () => (this.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'")
-      .get() as { sql: string } | undefined)?.sql ?? null;
-    if (!ftsNeedsRecreate(existing(), fts.contentless)) return;
-    this.transaction(() => {
-      if (!ftsNeedsRecreate(existing(), fts.contentless)) return;
-      this.db.exec('DROP TABLE chunks_fts');
-      this.db.exec(fts.sql);
-      // An explicit mark rather than relying on the count difference: the
-      // rebuild in `repairFtsIfStale` must happen even on an empty index.
-      this.setMeta('ftsDirty', '1');
-    });
-    this.statements.clear();
-  }
-
-  /** SQLite cannot drop the old UNIQUE(url) without rebuilding the table. */
-  /**
-   * Cleans up the phantom duplicate that the old `UNIQUE(url)` could create.
-   *
-   * Under that index a renamed page produced a second row: same `external_id`,
-   * different URL. That is exactly why the identity moved to
-   * `(source, external_id)` — but the unique index that enforces it then failed
-   * on those duplicates. Measured: the table rebuild committed, the index
-   * creation threw, and at the *next* start `migratePageIdentity` saw no
-   * `UNIQUE(url)` any more, skipped, and failed identically. The database was
-   * thereby permanently unstartable.
-   *
-   * The newest row wins: that is the version the source delivered last.
-   */
-  private dedupeIdentities(): void {
-    const duplicates = this.prepare(
-      `SELECT source, external_id FROM pages WHERE external_id IS NOT NULL
-       GROUP BY source, external_id HAVING COUNT(*) > 1`,
-    ).all() as { source: string; external_id: string }[];
-    if (!duplicates.length) return;
-    let removed = 0;
-    this.transaction(() => {
-      const sameId = this.prepare(
-        `SELECT id FROM pages WHERE source=? AND external_id=? ORDER BY fetched_at DESC, id DESC`,
-      );
-      for (const row of duplicates) {
-        const ids = sameId.all(row.source, row.external_id) as { id: number }[];
-        for (const { id } of ids.slice(1)) { this.deletePage(id); removed++; }
-      }
-    });
-    console.warn(
-      `  ℹ️  ${removed} duplicate page(s) cleaned up: ${duplicates.length} item id(s) were in there more\n` +
-        `      than once, a remnant of the old URL identity. The newest version has been kept.`,
-    );
-  }
-
-  private migratePageIdentity(): void {
-    const indexes = this.prepare('PRAGMA index_list(pages)').all() as { name: string; unique: number }[];
-    const globalUrl = indexes.some((index) => {
-      if (!index.unique) return false;
-      const columns = this.prepare('SELECT name FROM pragma_index_info(?)').all(index.name) as { name: string }[];
-      return columns.length === 1 && columns[0]?.name === 'url';
-    });
-    if (!globalUrl) return;
-    this.db.exec('PRAGMA foreign_keys = OFF');
-    try {
-      this.transaction(() => {
-        const definition = SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS pages ('), SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS chunks ('));
-        this.db.exec(definition.replace('IF NOT EXISTS pages', 'pages_new'));
-        this.db.exec(`INSERT INTO pages_new(id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model)
-          SELECT id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model FROM pages;
-          DROP TABLE pages;
-          ALTER TABLE pages_new RENAME TO pages;`);
-        this.db.exec(SCHEMA);
-        if (this.prepare('PRAGMA foreign_key_check').all().length) {
-          throw new Error('Page identity migration broke a reference; changes rolled back.');
-        }
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON');
     }
   }
 
@@ -957,12 +478,6 @@ export class Store {
   }
 
   /**
-   * Chunks that were written by a Node without FTS5 have no keyword rows, and
-   * deletions without FTS5 leave orphans behind instead. Anyone who switches
-   * between Node builds would then permanently get half search results, without
-   * anything reporting it. If they diverge: rebuild.
-   */
-  /**
    * Marking instead of counting.
    *
    * The old test compared `COUNT(chunks)` with `COUNT(chunks_fts)` and thereby
@@ -981,67 +496,6 @@ export class Store {
    */
   private markFtsDirty(): void {
     if (!this.hasFts) this.setMeta('ftsDirty', '1');
-  }
-
-  private repairFtsIfStale(): void {
-    // Two signals, because they cover different cases. The marker catches our
-    // own writes on a Node without FTS5: those leave the count the same but
-    // produce dead rowids, and a count does not see that. The count catches
-    // what happened outside the app — another process, a manual intervention —
-    // because no marker knows about that.
-    //
-    // Counting happens outside a transaction. It used to be inside `BEGIN
-    // IMMEDIATE`, so every open grabbed the write lock, even when there was
-    // nothing to repair: measured 5183 ms before the constructor gave up while
-    // a bulk upload held the lock. A restart of the server or of the search
-    // worker thereby fell over on something that was otherwise fine. If the
-    // counts differ, they are established again inside the transaction.
-    const dirty = this.getMeta('ftsDirty') === '1';
-    const count = () => ({
-      chunks: (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n,
-      // `_docsize` has exactly one row per indexed chunk and is a plain table;
-      // counting the FTS table itself walks the index. Measured 42 ms at
-      // 100,000 chunks against 1 ms (old schema; 10 ms contentless).
-      indexed: (this.prepare('SELECT COUNT(*) n FROM chunks_fts_docsize').get() as { n: number }).n,
-    });
-    // And nothing is written on the clean path. Clearing a flag that is already
-    // clear still takes the write lock, because `setMeta` runs in autocommit:
-    // measured with another connection holding `BEGIN IMMEDIATE`, the
-    // constructor gave up after 5233 ms with "database is locked" while a plain
-    // read on the same file took 0 ms throughout. The search worker is supposed
-    // to restart after an OOM, and an OOM is most likely *during* a bulk
-    // upload — exactly when that lock is held.
-    if (!dirty) {
-      const first = count();
-      if (!needsFtsRebuild(dirty, first.chunks, first.indexed)) return;
-    }
-
-    let repaired: { chunks: number; indexed: number } | null = null;
-    this.transaction(() => {
-      // Count again inside the lock: a concurrent index run may have committed
-      // between the check above and this point, and then the server would do a
-      // full rebuild on the basis of a difference that no longer exists.
-      const { chunks, indexed } = count();
-      this.setMeta('ftsDirty', '0');
-      if (!needsFtsRebuild(dirty, chunks, indexed)) return;
-
-      this.db.exec('DELETE FROM chunks_fts');
-      this.db.exec(
-        `INSERT INTO chunks_fts(rowid, text, heading, title)
-         SELECT c.id, c.text, c.heading, p.title
-         FROM chunks c JOIN pages p ON p.id = c.page_id`,
-      );
-      repaired = { chunks, indexed };
-    });
-
-    // Report outside the transaction: writing to the console while you hold the
-    // write lock holds up a concurrent index run unnecessarily.
-    const h = repaired as { chunks: number; indexed: number } | null;
-    if (h) {
-      console.warn(
-        `  ℹ️  Keyword index was out of step (${h.indexed} of ${h.chunks} chunks); rebuilt.`,
-      );
-    }
   }
 
   /**
@@ -1099,8 +553,7 @@ export class Store {
     if (this.checkpointTimer) clearInterval(this.checkpointTimer);
     this.checkpointTimer = null;
     this.statements.clear();
-    this.vectorCache = null;
-    this.arena = null;
+    this.vectors.close();
     this.statsCache = null;
     this.db.close();
   }
@@ -1655,168 +1108,11 @@ export class Store {
     return reset;
   }
 
-  /**
-   * Source filter before vector I/O; the budget bounds the matrices, large
-   * pages stream.
-   */
-  private *loadVectors(model: string, sources: Set<string> | null, cancelled: () => boolean): Generator<VectorBlock> {
-    const check = () => { if (cancelled()) throw new DOMException('Search cancelled', 'AbortError'); };
-    check();
-    if (sources && !sources.size) return;
-    const dataVersion = this.dataVersion();
-    const revision = Number(this.getMeta('vectorRevision') ?? 0);
-    // Published by whichever connection writes; see `noteForeignWrites`. A
-    // reader cannot see a stranger by itself once one of our own writes lands
-    // in the same window.
-    const foreignWrites = Number(this.getMeta('foreignWrites') ?? 0);
-    if (this.arena === undefined) this.arena = this.maxVectorCacheBytes > 0 ? createArena(this.maxVectorCacheBytes) : null;
-    const arena = this.arena;
-    const release = (blocks: VectorBlock[]) => {
-      for (const block of blocks) if (block instanceof ArenaBlock) block.arena.free(block.slot);
-    };
-    let cache = this.vectorCache;
-    const decision = cacheDecision(cache, model, revision, dataVersion, foreignWrites);
-    // `|| !cache` is there for the type check: with an empty cache
-    // `cacheDecision` always returns 'reset', but `tsc` does not know that.
-    if (decision === 'reset' || !cache) {
-      arena?.reset();
-      cache = this.vectorCache = {
-        model, revision, dataVersion, foreignWrites, pages: new Map(), bytes: 0, pageIds: new LruMap(16),
-      };
-    } else if (decision === 'invalidate') {
-      for (const row of this.prepare('SELECT page_id FROM vector_changes WHERE revision > ?').iterate(cache.revision)) {
-        check();
-        const id = Number(row.page_id);
-        const old = cache.pages.get(id);
-        if (old) { cache.bytes -= old.bytes; cache.pages.delete(id); release(old.blocks); }
-      }
-      cache.revision = revision;
-      cache.dataVersion = dataVersion;
-      cache.pageIds.clear();
-    }
-    // Only here, before the first block is handed out: compaction moves
-    // matrices, and a block that is being scored must not move under the kernel.
-    arena?.compactIfWorthIt();
-    // Full is full: do *not* evict to make room.
-    //
-    // The scan below runs on every search in `ORDER BY id`, and that is the
-    // worst case for LRU. Measured with a cache that could hold exactly half of
-    // the pages: a 5% hit rate instead of 50%, because every miss threw away
-    // exactly the page that was due again a few steps later. At scale (3.3 GB
-    // of vectors against `vectorCacheMiB: 512`) that meant a full cold scan for
-    // every question, plus the retention and GC pressure of half a gigabyte
-    // that yielded nothing.
-    //
-    // By keeping what is there, the head of the scan stays permanently resident
-    // and scores on *every* question. Room comes free via the revision
-    // invalidation above; that is the only thing that should evict on
-    // substantive grounds.
-    const save = (id: number, blocks: VectorBlock[], bytes: number) => {
-      if (mayCache(cache.bytes, bytes, this.maxVectorCacheBytes)) {
-        cache.pages.set(id, { blocks, bytes }); cache.bytes += bytes;
-      } else release(blocks);
-    };
-    const read = function* (this: Store, ids: number[]): Generator<VectorBlock> {
-      // `json_each` and not `IN (?,?,…)`: a placeholder list makes every length
-      // a different SQL string, and each one a statement to compile and cache.
-      const sql = `SELECT id,page_id,embedding FROM chunks WHERE page_id IN (SELECT value FROM json_each(?))
-        AND embedding IS NOT NULL ORDER BY page_id,id`;
-      let pageId = -1, dim = 0, rows: { id: number; embedding: Uint8Array }[] = [];
-      let blocks: VectorBlock[] = [], bytes = 0, retain = true, finished = false;
-      const pageBudget = Math.min(this.maxVectorCacheBytes, 8 * 1024 * 1024);
-      const block = (): VectorBlock => {
-        const n = rows.length, matrixBytes = n * dim * 4, blockBytes = matrixBytes + n * 8;
-        const chunkIds = new Float64Array(n);
-        // Straight into the arena when this page can still be cached, so the
-        // cached path is scored in place; the check mirrors `save` exactly.
-        const slot = arena && retain && bytes + blockBytes <= pageBudget &&
-          mayCache(cache.bytes, bytes + blockBytes, this.maxVectorCacheBytes) ? arena.alloc(matrixBytes) : null;
-        const plain = slot ? null : new Uint8Array(matrixBytes);
-        try {
-          // One copy, from the SQLite blob into the matrix. `toVector` first
-          // made a Float32Array of its own and `matrix.set` then copied that
-          // again: measured 19% of a cold load. The arena view is taken after
-          // `alloc`, because a `grow` detaches older ones.
-          const target = slot ? new Uint8Array(arena!.memory.buffer, slot.offset, matrixBytes) : plain!;
-          rows.forEach((row, i) => {
-            check();
-            target.set(row.embedding, i * dim * 4);
-            chunkIds[i] = row.id;
-          });
-        } catch (err) {
-          if (slot) arena!.free(slot);
-          throw err;
-        }
-        // No radius any more: it fed the block bound in `topKFromBlocks`, which
-        // pruned nothing, and computing it was a second full pass over every
-        // vector — 31.8 ms per cold load of 100,000 rows at 512 dimensions.
-        const value: VectorBlock = slot
-          ? new ArenaBlock(chunkIds, dim, slot, arena!)
-          : { ids: chunkIds, matrix: new Float32Array(plain!.buffer), dim };
-        bytes += blockBytes;
-        // Freeing only marks the slot: the data stays put until the next
-        // compaction, which never runs in the middle of a search, so the block
-        // can still be scored after this.
-        if (bytes > pageBudget) { retain = false; release(blocks); blocks = []; }
-        if (retain) blocks.push(value);
-        else release([value]);
-        rows = [];
-        return value;
-      };
-      try {
-        for (const raw of this.prepare(sql).iterate(JSON.stringify(ids))) {
-          check();
-          const row = raw as unknown as { id: number; page_id: number; embedding: Uint8Array };
-          const nextDim = row.embedding.byteLength / 4;
-          if (!Number.isInteger(nextDim) || nextDim <= 0) continue;
-          if (rows.length && (row.page_id !== pageId || dim !== nextDim || rows.length >= 128 || (rows.length + 1) * dim * 4 > 1024 * 1024)) yield block();
-          if (row.page_id !== pageId) {
-            if (retain && pageId !== -1) save(pageId, blocks, bytes);
-            pageId = row.page_id; blocks = []; bytes = 0; retain = true;
-          }
-          dim = nextDim; rows.push(row);
-        }
-        if (rows.length) yield block();
-        if (retain && pageId !== -1) save(pageId, blocks, bytes);
-        finished = true;
-      } finally {
-        // Cancelled halfway through a page: its arena slots belong to nobody.
-        if (!finished) release(blocks);
-      }
-    }.bind(this);
-    const key = sources?.size ? JSON.stringify([...sources].sort()) : '*';
-    let pageIds = cache.pageIds.get(key);
-    if (!pageIds) {
-      const sql = `SELECT id FROM pages WHERE embed_model=?${sources?.size ? ' AND source IN (SELECT value FROM json_each(?))' : ''} ORDER BY id`;
-      const rows = this.prepare(sql).all(...(sources?.size ? [model, JSON.stringify([...sources])] : [model])) as { id: number }[];
-      pageIds = Float64Array.from(rows, (row) => Number(row.id));
-      check();
-      cache.pageIds.set(key, pageIds);
-    }
-    const pending: number[] = [];
-    for (const id of pageIds) {
-      check();
-      const hit = cache.pages.get(id);
-      if (hit) {
-        // Handle earlier ids first: equal scores keep a stable order.
-        if (pending.length) { yield* read(pending); pending.length = 0; }
-        // Do not reorder: the order *is* the scan order, and on a sequential
-        // scan LRU reordering makes the cache worthless (see `save`). The Map
-        // therefore stays as it was filled.
-        yield* hit.blocks;
-      } else {
-        pending.push(id);
-        if (pending.length >= 128) { yield* read(pending); pending.length = 0; }
-      }
-    }
-    if (pending.length) yield* read(pending);
-  }
-
   /** Top-K without a full sort. The server runs this in its search worker. */
   vectorSearch(query: Float32Array, limit: number, model = '', sources: Set<string> | null = null,
     cancelled: () => boolean = () => false): { id: number; score: number }[] {
     if (limit <= 0) return [];
-    return topKFromBlocks(query, this.loadVectors(model, sources, cancelled), limit, () => {
+    return topKFromBlocks(query, this.vectors.loadVectors(model, sources, cancelled), limit, () => {
       if (cancelled()) throw new DOMException('Search cancelled', 'AbortError');
     });
   }

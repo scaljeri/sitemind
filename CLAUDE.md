@@ -141,7 +141,8 @@ decision down straight away.
 sat behind `--experimental-sqlite` up to 22.13 (before that:
 `ERR_UNKNOWN_BUILTIN_MODULE` on import, so the app does not start), and the
 `timeout` option of `DatabaseSync` only arrived in 24.0 and is silently ignored
-before that — which is why `store.ts` also sets `PRAGMA busy_timeout`. Do not
+before that — which is why `openDatabase()` in `store-schema.ts` also sets
+`PRAGMA busy_timeout`. Do not
 lower `engines`.
 
 `tsx` is required in order to run: the code uses TypeScript parameter properties
@@ -676,6 +677,20 @@ Terms in at least half the chunks are pruned from the OR query
 anyway. A re-index writes only the chunk rows that differ (`planChunkRewrite`);
 a kept row keeps its id and its FTS row, except after a title change, because
 the FTS row carries the title.
+
+**The store is three files, one facade.** `src/store.ts` is the `Store` class
+and its write and read paths; `src/store-schema.ts` opens a database (pragmas,
+`SCHEMA`, column and identity migrations, the keyword-index migration and
+repair); `src/vector-cache.ts` is the vector cache, the page-id lists, the arena
+use and `topKFromBlocks`. Everything the tests import stays re-exported from
+`store.ts`. `migrateSchema` stamps `PRAGMA user_version` with `SCHEMA_VERSION`
+once every step has succeeded, and a stamped database skips the introspection
+and the duplicate scan: open time 10.5 → 3 ms at 20,000 pages / 100,000 chunks
+on the Pi 5. **Bump `SCHEMA_VERSION` with every new migration step**, or the
+step never runs on an index that was opened before. The stamp is written with
+`busy_timeout = 0` and left for the next open when the lock is held — opening
+never waits for the write lock. The keyword-index checks run on every open
+regardless: they depend on the SQLite build, not on the file.
 
 **The interface is available in five languages, the server's messages are not.**
 `public/i18n.js` carries all the UI text (nl, en, de, fr, es) plus the list of

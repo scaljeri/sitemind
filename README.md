@@ -426,7 +426,9 @@ needed. The HTTP integration tests also check upload decisions, metadata updates
 deletions, migration preservation and incomplete answers.
 
 `src/server.ts` starts the process; `src/app.ts` builds the testable Fastify app.
-`src/ingest.ts` decides about reuse and updates. `src/store.ts` manages SQLite,
+`src/ingest.ts` decides about reuse and updates. `src/store.ts` manages SQLite
+(opening and migrations in `src/store-schema.ts`, the vector cache in
+`src/vector-cache.ts`),
 `src/search-worker*` the worker and `src/search.ts` the ranking.
 
 ## Docker and backups
