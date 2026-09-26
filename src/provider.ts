@@ -9,7 +9,7 @@
  */
 import type { AppConfig, ChatEndpoint, EmbedEndpoint } from './config.js';
 import type { ChatMessage, Protocol, StreamSlot } from './model.js';
-import { ModelError, unreachableHint, warnAboutContext } from './model.js';
+import { ModelError, isCompleteFinish, unreachableHint, warnAboutContext } from './model.js';
 import * as ollama from './ollama.js';
 import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
@@ -33,21 +33,31 @@ const protocolCache = new Map<string, Protocol>();
  * breaking, so without anybody noticing.
  */
 export async function detectProtocol(host: string): Promise<Protocol> {
+  return (await detectServer(host)).protocol;
+}
+
+/**
+ * Detection plus the Ollama version it read on the way. `connect()` used to ask
+ * `/api/version` a second time right after detection had just read it. On a
+ * cache hit no request goes out and `version` is `null`: the version can change
+ * with a server upgrade, the protocol cannot.
+ */
+export async function detectServer(host: string): Promise<{ protocol: Protocol; version: string | null }> {
   const cached = protocolCache.get(host);
-  if (cached) return cached;
+  if (cached) return { protocol: cached, version: null };
 
   const reasons: string[] = [];
   try {
-    await ollama.version(host);
+    const version = await ollama.version(host);
     protocolCache.set(host, 'ollama');
-    return 'ollama';
+    return { protocol: 'ollama', version };
   } catch (err) {
     reasons.push(`/api/version: ${(err as Error).message}`);
   }
   try {
     await openai.listModels(host);
     protocolCache.set(host, 'openai');
-    return 'openai';
+    return { protocol: 'openai', version: null };
   } catch (err) {
     reasons.push(`/v1/models: ${(err as Error).message}`);
   }
@@ -59,11 +69,47 @@ export async function detectProtocol(host: string): Promise<Protocol> {
   );
 }
 
-/** The models this server offers, in the shape the protocol gives them. */
-async function availableModels(host: string, protocol: Protocol): Promise<string[]> {
-  return protocol === 'ollama'
-    ? (await ollama.listModels(host)).map((m) => m.name)
-    : openai.listModels(host);
+/**
+ * The models this server offers, with capabilities where the protocol has
+ * them (OpenAI has none). One fetch per host per connect: resolving chat and
+ * embed on the same Ollama used to cost three `/api/tags` requests — one for
+ * the model check, one for the thinking capability, one for embed — and Ollama
+ * reads the manifest of every installed model for each of them.
+ */
+type ModelList = ollama.OllamaModel[];
+type ModelMemo = Map<string, Promise<ModelList>>;
+
+function availableModels(host: string, protocol: Protocol, memo: ModelMemo = new Map()): Promise<ModelList> {
+  const key = `${protocol} ${host}`;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = protocol === 'ollama'
+      ? ollama.listModels(host)
+      : openai.listModels(host).then((ids) => ids.map((name) => ({ name, capabilities: [] })));
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+/** Ollama calls a model without a tag `latest`; compare the two spellings as one. */
+function withTag(name: string): string {
+  return name.includes(':') ? name : `${name}:latest`;
+}
+
+/**
+ * The entry for this model in `/api/tags`, for its capabilities.
+ *
+ * Exact first. Comparing only the family (`qwen3` of `qwen3:32b`) made the
+ * first variant in the list decide for all of them: with `qwen3:8b` (no
+ * thinking) listed before the configured `qwen3:32b-thinking`, the thinking
+ * model got no `think: false` and delivered only reasoning. The family match
+ * remains the fallback for a model the list names differently.
+ */
+export function findModel<T extends { name: string }>(models: readonly T[], wanted: string): T | undefined {
+  const exact = models.find((m) => withTag(m.name) === withTag(wanted));
+  if (exact) return exact;
+  const family = wanted.split(':')[0];
+  return models.find((m) => m.name.split(':')[0] === family);
 }
 
 /**
@@ -74,13 +120,13 @@ async function availableModels(host: string, protocol: Protocol): Promise<string
  * the terminal. A wrongly guessed embed model produces usable-looking vectors
  * that mean nothing, after all, and that costs a full reindex.
  */
-async function pickModel(
+function pickModel(
   host: string,
   protocol: Protocol,
+  models: readonly string[],
   purpose: 'chat' | 'embed',
   log: (line: string) => void,
-): Promise<string> {
-  const models = await availableModels(host, protocol);
+): string {
   if (!models.length) {
     throw new ModelError(
       `${host} serves no model at all, so there is nothing to choose for "${purpose}".`,
@@ -117,13 +163,13 @@ export function modelAvailable(available: readonly string[], wanted: string): bo
 }
 
 /** Does the requested model exist on this server? Saves a 404 on the first question. */
-async function checkModel(
+function checkModel(
   host: string,
   protocol: Protocol,
+  available: readonly string[],
   model: string,
   purpose: 'chat' | 'embed',
-): Promise<void> {
-  const available = await availableModels(host, protocol);
+): void {
   if (protocol === 'openai') {
     // vLLM serves under the name it was started with (`--served-model-name`),
     // and that is often a whole path. So an exact match, but with the list
@@ -180,7 +226,7 @@ async function waitForServer(
    */
   chosen: Protocol | 'auto',
   onRetry?: (attempt: number, waitedMs: number) => void,
-): Promise<Protocol> {
+): Promise<{ protocol: Protocol; version: string | null }> {
   const deadline = Date.now() + timeoutMs;
   const started = Date.now();
   let attempt = 0;
@@ -189,7 +235,7 @@ async function waitForServer(
   while (Date.now() <= deadline) {
     attempt += 1;
     try {
-      return await detectProtocol(host);
+      return await detectServer(host);
     } catch (err) {
       last = err as ModelError;
       if (Date.now() >= deadline) break;
@@ -214,6 +260,8 @@ async function resolveEndpoint(
   endpoint: ChatEndpoint | EmbedEndpoint,
   purpose: 'chat' | 'embed',
   log: (line: string) => void,
+  /** Shares one model list per host across the endpoints of one connect. */
+  memo: ModelMemo = new Map(),
 ): Promise<Protocol> {
   if (resolved.has(endpoint)) return endpoint.protocol as Protocol;
 
@@ -222,28 +270,22 @@ async function resolveEndpoint(
     log(`${purpose}: ${endpoint.protocol === 'ollama' ? 'Ollama' : 'OpenAI-compatible'} at ${endpoint.host}.`);
   }
   const protocol = endpoint.protocol as Protocol;
+  const models = await availableModels(endpoint.host, protocol, memo);
+  const names = models.map((m) => m.name);
   if (!endpoint.model.trim()) {
-    endpoint.model = await pickModel(endpoint.host, protocol, purpose, log);
+    endpoint.model = pickModel(endpoint.host, protocol, names, purpose, log);
   } else {
-    await checkModel(endpoint.host, protocol, endpoint.model, purpose);
+    checkModel(endpoint.host, protocol, names, endpoint.model, purpose);
   }
-  // Establish the capability right away, from the same source. `chatStream` did
+  // Establish the capability right away, from the same list. `chatStream` did
   // that with its own `/api/tags` request that *also* remembered its failure;
   // that information is already available here and is guaranteed to have been
-  // fetched before the first question. If `resolveEndpoint()` fails, then
-  // `chatStream` will not get through anyway — which means the silent fallback
-  // to `false` no longer exists.
+  // fetched before the first question. If the list cannot be fetched,
+  // `resolveEndpoint()` fails and `chatStream` does not get through anyway —
+  // so there is no silent fallback to `false`.
   if (purpose === 'chat' && protocol === 'ollama') {
-    try {
-      const models = await ollama.listModels(endpoint.host);
-      const found = models.find(
-        (m) => m.name === endpoint.model || m.name.split(':')[0] === endpoint.model.split(':')[0],
-      );
-      thinkingPerEndpoint.set(endpoint as ChatEndpoint, found?.capabilities.includes('thinking') ?? false);
-    } catch {
-      // Better to send nothing along than to risk an HTTP 400.
-      thinkingPerEndpoint.set(endpoint as ChatEndpoint, false);
-    }
+    const found = findModel(models, endpoint.model);
+    thinkingPerEndpoint.set(endpoint as ChatEndpoint, found?.capabilities.includes('thinking') ?? false);
   }
   // Once per endpoint. Without this, every question and every embed batch costs
   // two extra requests to the model server to establish something that does not
@@ -340,8 +382,13 @@ const thinkingPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
  * recognizable by anything other than that 400, so: try once, and on a 400 fold
  * the system text into the first user turn and do it again. The 400 falls
  * before the first token, so at that moment nothing has been streamed yet.
+ *
+ * Per endpoint, like `thinkingPerEndpoint`. It was one process-wide flag, so a
+ * single 400 from one model also folded the system prompt for every other
+ * config in the process — a second app instance, a test, a reconfigured
+ * endpoint.
  */
-let foldSystem = false;
+const foldSystemPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
 export function looksLikeSystemRoleError(err: unknown): boolean {
   if (!(err instanceof ModelError) || err.status !== 400) return false;
@@ -368,6 +415,7 @@ export async function* chatStream(
           maxTokens: ep.maxTokens,
           keepAlive: ep.keepAlive,
           thinking: thinkingPerEndpoint.get(ep) ?? false,
+          firstTokenMs: ep.firstTokenTimeoutMs,
         },
         messages,
         slot,
@@ -379,13 +427,14 @@ export async function* chatStream(
         model: ep.model,
         temperature: ep.temperature,
         maxTokens: ep.maxTokens,
-        foldSystem: ep.foldSystemPrompt || foldSystem,
+        foldSystem: ep.foldSystemPrompt || (foldSystemPerEndpoint.get(ep) ?? false),
+        firstTokenMs: ep.firstTokenTimeoutMs,
       };
       try {
         yield* openai.chatStream(options, messages, slot, signal);
       } catch (err) {
         if (!options.foldSystem && looksLikeSystemRoleError(err)) {
-          foldSystem = true;
+          foldSystemPerEndpoint.set(ep, true);
           console.warn(
             `  ⚠️  ${ep.model} refuses a separate system role; from now on the system text goes along in the ` +
               'first user turn. Set "chat.foldSystemPrompt": true to skip this attempt.',
@@ -399,7 +448,52 @@ export async function* chatStream(
   } finally {
     warnAboutContext(slot, ep.numCtx, protocol);
   }
-  if (slot.reason !== 'stop') throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
+  if (!isCompleteFinish(slot.reason)) throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
+}
+
+/**
+ * May a question start loading the chat model? Only on Ollama, which unloads a
+ * model after `keepAlive`; an OpenAI-compatible server keeps its model loaded
+ * and has no load-only request.
+ */
+export function shouldPreload(ep: ChatEndpoint): boolean {
+  return ep.preload && ep.protocol === 'ollama';
+}
+
+const preloading = new WeakMap<ChatEndpoint, Promise<void>>();
+
+/**
+ * Fire and forget: loads the chat model while the question is still being
+ * searched, with the same `keep_alive` and `num_ctx` as the answer (otherwise
+ * Ollama reloads it anyway). One at a time per endpoint. Errors are swallowed
+ * and never touch the online status: this is an optimization, and the answer
+ * itself will report a real problem.
+ */
+export function preloadChat(cfg: AppConfig): Promise<void> {
+  const ep = cfg.chat;
+  if (!shouldPreload(ep)) return Promise.resolve();
+  const pending = preloading.get(ep);
+  if (pending) return pending;
+  const work = ollama.preload(ep.host, ep.model, ep.keepAlive, ep.numCtx, ep.firstTokenTimeoutMs)
+    .catch(() => {})
+    .finally(() => preloading.delete(ep));
+  preloading.set(ep, work);
+  return work;
+}
+
+/**
+ * Does the chat server answer at all right now? A cheap GET, for deciding
+ * whether a timed-out answer means an outage or only a slow model.
+ */
+export async function chatServerAnswers(cfg: AppConfig): Promise<boolean> {
+  const ep = cfg.chat;
+  try {
+    if (ep.protocol === 'openai') await openai.listModels(ep.host);
+    else await ollama.version(ep.host);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /* ---------------- startup ---------------- */
@@ -465,19 +559,22 @@ export async function connect(
 ): Promise<ProviderStatus> {
   if (opts.skipChat) return connectEmbedOnly(cfg, log);
   try {
-    const protocol = await waitForServer(cfg.chat.host, cfg.chat.startupTimeoutMs, protocolChoice(cfg.chat.protocol), (attempt, waited) => {
+    const detected = await waitForServer(cfg.chat.host, cfg.chat.startupTimeoutMs, protocolChoice(cfg.chat.protocol), (attempt, waited) => {
       waitLogger(log, 'model server', cfg.chat.host)(attempt, waited);
     });
-    const version = protocol === 'ollama' ? await ollama.version(cfg.chat.host) : null;
+    const protocol = detected.protocol;
+    // Only a cached detection comes back without a version.
+    const version = protocol === 'ollama' ? (detected.version ?? await ollama.version(cfg.chat.host)) : null;
     log(
       protocol === 'ollama'
         ? `Connected to Ollama ${version} at ${cfg.chat.host}`
         : `Connected to an OpenAI-compatible server at ${cfg.chat.host}`,
     );
 
-    await resolveEndpoint(cfg.chat, 'chat', log);
+    const models: ModelMemo = new Map();
+    await resolveEndpoint(cfg.chat, 'chat', log, models);
     if (cfg.embed) {
-      await resolveEndpoint(cfg.embed, 'embed', log);
+      await resolveEndpoint(cfg.embed, 'embed', log, models);
     } else {
       // Silently leaving this out would make the difference between "hybrid"
       // and "keyword only" invisible, and that is exactly the difference the
@@ -561,7 +658,12 @@ async function connectEmbedOnly(
   }
 }
 
+/**
+ * A probe loads the model just like the first answer does, so it gets the same
+ * first-token budget — and on Ollama the same `num_ctx`, or the first real
+ * question reloads the model with the other window.
+ */
 async function probe(ep: ChatEndpoint, model: string): Promise<void> {
-  if (ep.protocol === 'ollama') await ollama.chatProbe(ep.host, model, ep.keepAlive);
-  else await openai.chatProbe(ep.host, model);
+  if (ep.protocol === 'ollama') await ollama.chatProbe(ep.host, model, ep.keepAlive, ep.numCtx, ep.firstTokenTimeoutMs);
+  else await openai.chatProbe(ep.host, model, ep.firstTokenTimeoutMs);
 }

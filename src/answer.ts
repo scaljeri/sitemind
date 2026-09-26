@@ -82,37 +82,53 @@ export function stripSkillPreamble(raw: string): string {
  * minified JSON 1.89 — exactly the content that a Confluence or Jira export
  * produces. Underestimating costs you the system prompt (Ollama truncates the
  * prompt at the front, or vLLM refuses with HTTP 400); overestimating costs one
- * chunk. With a lot of punctuation we therefore count double.
+ * chunk.
+ *
+ * The factor rises smoothly from 1 to 2 with the density. It used to jump from
+ * 1× to 2× at 20 % punctuation: an id list at exactly 20 % counted as prose
+ * (a 30 % underestimate), one comma more doubled it, and a hex list without any
+ * punctuation was counted as prose. Digits therefore count half: tokenizers
+ * split them into short pieces too. The anchors — prose ≥ 1.0, table ≥ 1.12,
+ * id list ≥ 1.44, JSON ≥ 1.59 (3 / measured bytes per token) — are tests in
+ * `unit-core.mts`.
  */
-const DENSE_CHARS = /[^\p{L}\p{N}\s]/gu;
+const PUNCTUATION = /[^\p{L}\p{N}\s]/gu;
+const DIGITS = /\p{N}/gu;
+/** Density at which the factor reaches 2. */
+const FULLY_DENSE = 0.35;
 export function tokenCost(text: string): number {
   const bytes = Buffer.byteLength(text);
   if (!text.length) return bytes;
-  const dense = (text.match(DENSE_CHARS)?.length ?? 0) / text.length;
-  return dense > 0.2 ? bytes * 2 : bytes;
+  const dense = ((text.match(PUNCTUATION)?.length ?? 0) + 0.5 * (text.match(DIGITS)?.length ?? 0)) / text.length;
+  return Math.ceil(bytes * (1 + Math.min(1, dense / FULLY_DENSE)));
 }
 
 /**
  * One chunk that exceeds the budget all by itself, reduced to what does fit.
  *
- * First on bytes, per code point, so that a multi-byte character is not cut in
- * half. Then halving until `tokenCost` also falls within the budget: it counts
- * double with a lot of punctuation, and without this second step the gain of
- * that estimate is lost precisely here. If we leave the chunk whole, Ollama
- * truncates it itself — and that may hit exactly the instructions at the top.
+ * Per code point, so that a multi-byte character is not cut in half, and
+ * measured with `tokenCost` rather than bytes alone: that counts up to double
+ * for dense text, and without it the gain of the estimate is lost precisely
+ * here. If we leave the chunk whole, Ollama truncates it itself — and that may
+ * hit exactly the instructions at the top.
+ *
+ * A binary search for the longest prefix that fits. It used to halve until the
+ * cost fitted, which threw away up to half of a chunk that was only a few
+ * bytes over.
  */
 export function truncateToBudget(text: string, available: number): string {
-  let out = '';
-  let bytes = 0;
-  for (const char of text) {
-    bytes += Buffer.byteLength(char);
-    if (bytes > available) break;
-    out += char;
+  const chars = [...text];
+  const fits = (n: number) => tokenCost(chars.slice(0, n).join('')) <= available;
+  if (fits(chars.length)) return text;
+  // `fits(lo)` always holds: 0 costs 0, and `lo` only moves to a length that fitted.
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
   }
-  while (out && tokenCost(out) > available) {
-    out = out.slice(0, Math.max(0, Math.floor(out.length / 2)));
-  }
-  return out;
+  return chars.slice(0, lo).join('');
 }
 
 function sourceDate(value: number | null): string {

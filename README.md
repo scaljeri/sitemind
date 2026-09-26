@@ -216,7 +216,9 @@ IDs.
     "startupTimeoutMs": 30000,
     "keepAlive": "10m",
     "warmup": true,
-    "foldSystemPrompt": false
+    "foldSystemPrompt": false,
+    "firstTokenTimeoutMs": 600000,
+    "preload": true
   },
   "embed": {
     "host": "http://127.0.0.1:11434",
@@ -267,7 +269,15 @@ IDs.
   date weigh in neutrally.
 - `maxUploadBytes`: upper bound for the whole HTTP upload request, 8 MiB by
   default.
+- `firstTokenTimeoutMs`: how long an answer may take to its first token (model
+  load, queueing, prompt evaluation); 10 minutes by default. After the first token
+  a minute of silence ends the answer. A timeout while the model server still
+  answers does not put the app offline.
+- `preload`: Ollama only. Starts loading the chat model, with the same
+  `keepAlive` and `numCtx`, while the search for a question runs.
 - `questionConcurrency` and `uploadConcurrency`: maximum active work per category.
+  `questionConcurrency` bounds searches (site, `/api/search`, MCP) and, as a
+  separate queue, streaming answers: a long answer no longer blocks a search.
   Changes to the same item are always serialized.
 - `uploadItemConcurrency`: maximum active items per upload request (8 by default).
   With four active requests that means at most 32 items being processed at once.

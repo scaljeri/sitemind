@@ -86,6 +86,19 @@ export interface ChatEndpoint extends Endpoint {
    * one HTTP 400.
    */
   foldSystemPrompt: boolean;
+  /**
+   * How long an answer may take to its first token: model load, queueing and
+   * prompt evaluation. Separate from the 120 s per-request deadline because a
+   * long prompt on a CPU easily takes longer, and Ollama sends no headers
+   * before the first token. After the first token the idle limit applies.
+   */
+  firstTokenTimeoutMs: number;
+  /**
+   * Ollama only: when a question comes in, start loading the chat model while
+   * the search runs, so a model that was unloaded after `keepAlive` is not
+   * loaded only after retrieval. Errors are ignored.
+   */
+  preload: boolean;
 }
 
 export type EmbedEndpoint = Endpoint;
@@ -191,6 +204,8 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
     warmup: true,
     maxTokens: 1500,
     foldSystemPrompt: false,
+    firstTokenTimeoutMs: 600_000,
+    preload: true,
   },
   embed: {
     host: 'http://127.0.0.1:11434',
@@ -274,6 +289,7 @@ const AT_LEAST_ONE = new Set([
   'chat.numCtx',
   'chat.startupTimeoutMs',
   'chat.maxTokens',
+  'chat.firstTokenTimeoutMs',
   'server.port',
   'server.maxUploadBytes',
   'server.questionConcurrency',

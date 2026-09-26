@@ -1,0 +1,270 @@
+/**
+ * The answer path against a model server that behaves like Ollama: queues,
+ * first-token budget, preloading and the SSE writes.
+ *
+ * Over real HTTP where the socket matters (the SSE write count) and via
+ * `app.inject` elsewhere. The stub keeps its streaming answers open on a gate,
+ * so a test can hold two answers "in generation" for as long as it needs.
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { loadConfig } from '../src/config.js';
+import { createApp } from '../src/app.js';
+import { chatStream } from '../src/provider.js';
+import { ModelError } from '../src/model.js';
+import { type Check, close, listen, runner } from './harness.mjs';
+
+type ChatMode = 'gate' | 'burst' | 'stall';
+
+function fakeOllama() {
+  const state = {
+    mode: 'burst' as ChatMode,
+    /** Streaming chat requests that are waiting on `release()`. */
+    waiting: [] as (() => void)[],
+    preloads: 0,
+    streams: 0,
+    burstTokens: 50,
+  };
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (url === '/api/version') return void res.end(JSON.stringify({ version: '0.9.0' }));
+      if (url === '/api/tags') {
+        return void res.end(JSON.stringify({ models: [{ name: 'chat:latest', capabilities: [] }, { name: 'embed:latest' }] }));
+      }
+      const body = raw ? JSON.parse(raw) : {};
+      if (url === '/api/embed') {
+        return void res.end(JSON.stringify({ embeddings: (body.input as string[]).map(() => [1, 0]) }));
+      }
+      if (url !== '/api/chat') { res.statusCode = 404; return void res.end('{}'); }
+      if (Array.isArray(body.messages) && body.messages.length === 0) {
+        state.preloads++;
+        return void res.end(JSON.stringify({ done: true, done_reason: 'load' }));
+      }
+      if (!body.stream) return void res.end(JSON.stringify({ message: { content: 'ok' }, done: true }));
+      state.streams++;
+      const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+      const finish = (tokens: number) => {
+        res.setHeader('content-type', 'application/x-ndjson');
+        let out = '';
+        for (let i = 0; i < tokens; i++) out += line({ message: { content: `t${i} ` }, done: false });
+        out += line({ message: { content: '' }, done: true, done_reason: 'stop' });
+        res.end(out);
+      };
+      // Ollama sends no headers before the first token: a stalled stream is silent.
+      if (state.mode === 'stall') return;
+      if (state.mode === 'gate') return void state.waiting.push(() => finish(3));
+      finish(state.burstTokens);
+    });
+  });
+  const release = () => state.waiting.splice(0).forEach((go) => go());
+  return { server, state, release };
+}
+
+async function until(condition: () => boolean, ms = 5_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > end) throw new Error('timed out waiting for a condition');
+    await delay(10);
+  }
+}
+
+function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([
+    promise,
+    delay(ms).then(() => { throw new Error(`${what} did not finish within ${ms} ms`); }),
+  ]);
+}
+
+/**
+ * An OpenAI-compatible server whose behavior depends on the model name:
+ * `gemma` refuses a system role, `tgi` ends on `eos_token`, `slow` sends its
+ * headers and a role-only delta at once and then evaluates "forever".
+ */
+function fakeOpenAi() {
+  const bodies: { model: string; messages: { role: string }[] }[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      if (req.url === '/v1/models') {
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ data: [{ id: 'gemma' }, { id: 'plain' }, { id: 'tgi' }, { id: 'slow' }] }));
+      }
+      const body = JSON.parse(raw || '{}');
+      bodies.push(body);
+      if (body.model === 'gemma' && body.messages.some((m: { role: string }) => m.role === 'system')) {
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: 'System role not supported' } }));
+      }
+      res.setHeader('content-type', 'text/event-stream');
+      const data = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
+      res.write(data({ choices: [{ delta: { role: 'assistant' } }] }));
+      if (body.model === 'slow') return; // prompt evaluation that never ends
+      res.write(data({ choices: [{ delta: { content: 'Hi' } }] }));
+      res.write(data({ choices: [{ delta: {}, finish_reason: body.model === 'tgi' ? 'eos_token' : 'stop' }] }));
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  return { server, bodies };
+}
+
+export async function testAnswerModel(check: Check): Promise<void> {
+  const run = runner(check);
+  await testOpenAiSide(run);
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-answer-'));
+  const fake = fakeOllama();
+  const port = await listen(fake.server);
+  const host = `http://127.0.0.1:${port}`;
+  const configFile = join(dir, 'config.json');
+  writeFileSync(configFile, JSON.stringify({
+    sources: [{ id: 'a', title: 'A' }],
+    chat: { host, protocol: 'ollama', model: 'chat', warmup: false, firstTokenTimeoutMs: 400 },
+    embed: { host, protocol: 'ollama', model: 'embed' },
+    dbPath: join(dir, 'app.db'),
+  }));
+  const cfg = await loadConfig(configFile);
+  const { app, connectModels } = await createApp(cfg, 'token');
+  try {
+    assert((await connectModels()).ok, 'connect');
+    const pushed = await app.inject({
+      method: 'POST', url: '/api/upload/a', headers: { authorization: 'Bearer token' },
+      payload: { id: '1', url: 'https://example.test/plugins', title: 'Plugins', format: 'markdown',
+        body: '## Plugins\n\nYou can configure and use plugins for the documentation site.' },
+    });
+    assert.equal(pushed.json().new, 1, pushed.body);
+
+    await run('A search completes while two answers are streaming', async () => {
+      // The `questions` slot was held for the whole generation: with two
+      // answers of a few minutes each, /api/search and every MCP call waited
+      // minutes for a retrieval of milliseconds.
+      fake.state.mode = 'gate';
+      const before = fake.state.streams;
+      const asks = [app.inject('/api/ask?q=plugins&refs=true'), app.inject('/api/ask?q=plugins&refs=true')];
+      try {
+        await until(() => fake.state.streams - before === 2 && fake.state.waiting.length === 2);
+        const found = await within(app.inject('/api/search?q=plugins'), 3_000, '/api/search');
+        assert.equal(found.statusCode, 200, found.body);
+        assert(found.json().hits.length > 0);
+      } finally {
+        fake.release();
+        fake.state.mode = 'burst';
+      }
+      for (const done of await Promise.all(asks)) assert.match(done.body, /event: done/);
+    });
+
+    await run('A question starts loading the chat model while it searches, unless preload is off', async () => {
+      // An Ollama model unloaded after keepAlive was only loaded after the
+      // search, adding the load time to every first question.
+      const before = fake.state.preloads;
+      const answer = await app.inject('/api/ask?q=plugins&refs=true');
+      assert.match(answer.body, /event: done/);
+      assert.equal(fake.state.preloads - before, 1);
+      cfg.chat.preload = false;
+      try {
+        await app.inject('/api/ask?q=plugins&refs=true');
+        assert.equal(fake.state.preloads - before, 1);
+      } finally { cfg.chat.preload = true; }
+    });
+
+    await run('A missing first token is a timeout error, not an outage while the server answers', async () => {
+      // On a CPU a long prompt takes minutes before Ollama sends its first
+      // token (and with it the headers). That was a null-status timeout after
+      // 120 s, and it put the app offline for every visitor while the server
+      // was simply busy.
+      fake.state.mode = 'stall';
+      try {
+        let caught: unknown;
+        try {
+          for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        } catch (err) { caught = err; }
+        assert(caught instanceof ModelError && caught.timedOut, String(caught));
+        const answer = await app.inject('/api/ask?q=plugins&refs=true');
+        assert.match(answer.body, /event: error/);
+        assert.doesNotMatch(answer.body, /event: done/);
+        // The liveness check runs in the background; give it the time.
+        await delay(300);
+        assert.equal((await app.inject('/api/status')).json().ollama.ok, true);
+      } finally { fake.state.mode = 'burst'; }
+    });
+
+    await run('Tokens from one read of the model stream leave as one SSE frame, in order', async () => {
+      // One `token` event per token: ~40 bytes of frame around a token of
+      // four, 200 times, and 200 events for the browser to parse.
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      fake.state.burstTokens = 200;
+      try {
+        const res = await fetch(`${address}/api/ask?q=plugins&refs=true`);
+        const body = await res.text();
+        const frames = [...body.matchAll(/event: token\ndata: (.*)\n/g)].map((m) => JSON.parse(m[1]!).text as string);
+        assert(frames.length >= 1 && frames.length <= 3, `${frames.length} token frames for 200 tokens`);
+        assert.equal(frames.join(''), Array.from({ length: 200 }, (_, i) => `t${i} `).join(''));
+        // The order of events stays sources → tokens → done.
+        assert(body.indexOf('event: sources') < body.indexOf('event: token'));
+        assert(body.indexOf('event: token') < body.indexOf('event: done'));
+      } finally { fake.state.burstTokens = 50; }
+    });
+  } finally {
+    await app.close();
+    await close(fake.server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testOpenAiSide(run: ReturnType<typeof runner>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-openai-'));
+  const fake = fakeOpenAi();
+  const port = await listen(fake.server);
+  const configFor = async (model: string) => {
+    const file = join(dir, `${model}-${Math.random().toString(36).slice(2)}.json`);
+    writeFileSync(file, JSON.stringify({
+      sources: [{ id: 'a', title: 'A' }],
+      chat: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model, warmup: false, firstTokenTimeoutMs: 300 },
+      embed: null,
+      dbPath: join(dir, 'x.db'),
+    }));
+    return loadConfig(file);
+  };
+  const talk = async (cfg: Awaited<ReturnType<typeof configFor>>) => {
+    let text = '';
+    for await (const token of chatStream(cfg, [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'hi' }])) text += token;
+    return text;
+  };
+  try {
+    await run('Folding the system role is remembered per endpoint, not for the whole process', async () => {
+      // One 400 from a Gemma template switched folding on process-wide, so
+      // every other endpoint lost its system role too.
+      assert.equal(await talk(await configFor('gemma')), 'Hi');
+      const before = fake.bodies.length;
+      assert.equal(await talk(await configFor('plain')), 'Hi');
+      const sent = fake.bodies.slice(before);
+      assert.equal(sent.length, 1);
+      assert(sent[0]!.messages.some((m) => m.role === 'system'), JSON.stringify(sent[0]!.messages));
+    });
+
+    await run('A TGI answer ending on eos_token is complete, not error.incomplete', async () => {
+      assert.equal(await talk(await configFor('tgi')), 'Hi');
+    });
+
+    await run('The first-token budget keeps running after early headers and a role-only delta', async () => {
+      // vLLM sends its headers at once and evaluates the prompt afterwards: the
+      // wait for the first token must be bounded by the first-token budget,
+      // not by a fresh idle clock that starts at the headers.
+      const started = Date.now();
+      await assert.rejects(talk(await configFor('slow')), (err: unknown) =>
+        err instanceof ModelError && err.timedOut && /first token/.test(err.message));
+      assert(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+    });
+  } finally {
+    await close(fake.server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
