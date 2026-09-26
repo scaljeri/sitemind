@@ -494,3 +494,101 @@ export function uploadSummary<T extends ItemOutcome>(
     },
   };
 }
+
+/** Which token guards a routed path, if any. */
+export type MachineGuard = 'upload' | 'mcp' | null;
+
+/**
+ * Which of the two tokens a machine-facing route demands.
+ *
+ * One decision for both, evaluated in `onRequest`, ahead of the body. The MCP
+ * guard used to sit in `preHandler`: a POST to `/mcp` with a broken body and no
+ * token got a 400 from the JSON parser instead of a 401, so an anonymous client
+ * could make the server buffer and parse a body of `maxUploadBytes` — and it
+ * walked past the admission counter as well.
+ */
+export function machineGuard(path: string): MachineGuard {
+  if (path === '/mcp') return 'mcp';
+  if (path.startsWith('/api/upload')) return 'upload';
+  return null;
+}
+
+export interface ErrorReply {
+  status: number;
+  headers: Record<string, string>;
+  body: Omit<ClientError, 'intern'>;
+  /** Unexpected: the real error belongs in the server log. */
+  intern: boolean;
+}
+
+/**
+ * An error as an HTTP reply: status, headers and the body the client may see.
+ *
+ * This was written out four times in `app.ts` and the copies had drifted: the
+ * upload routes sent `Retry-After` with their 429, DELETE and `/api/search` sent
+ * theirs without it — so a well-behaved client had nothing to wait on.
+ * `fallback` is what any other error becomes: 500 for our own work, 502 where
+ * the model server sits behind the route.
+ */
+export function errorReply(err: unknown, fallback = 500): ErrorReply {
+  const { intern, ...body } = describeError(err);
+  if (err instanceof QueueFullError) {
+    return { status: 429, headers: { 'retry-after': '1' }, body, intern };
+  }
+  return { status: fallback, headers: {}, body, intern };
+}
+
+/**
+ * The security headers on every response, of both instances.
+ *
+ * A backstop behind `sanitizeHtml`: this app renders a language model's output,
+ * written about content from somewhere else, straight into the DOM. The
+ * sanitizer is the real boundary, but one allowlist regression should not
+ * become script execution. There is no inline script and no external origin in
+ * this page, so the policy can be this strict. `frame-ancestors` keeps the
+ * answer out of somebody else's frame; `nosniff` keeps an uploaded body from
+ * being re-interpreted.
+ */
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'content-security-policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+
+/**
+ * The options of *every* Fastify instance this app builds.
+ *
+ * One object for both, because the machine port used to be built from a copy
+ * of its own that had fallen behind: no `requestTimeout`, no
+ * `connectionTimeout`, and therefore exactly the stalled-body lockout the main
+ * port had been fixed for — on the port that carries the uploads.
+ *
+ * No instance-wide `bodyLimit`: Fastify's 1 MB default stays for everything
+ * that does not expect a large body, and only the upload POST routes and `/mcp`
+ * get `maxUploadBytes`, per route. An instance-wide 8 MB let any anonymous
+ * client make the public port buffer 8 MB on its way to a 404.
+ */
+export function instanceOptions(logLevel: string | undefined) {
+  return {
+    // With a `SITEMIND_` prefix like every other variable of this app: a chart
+    // that sets LOG_LEVEL=debug globally should not change this log level unasked.
+    logger: { level: logLevel ?? 'warn' },
+    // Without this, `app.close()` keeps waiting for the hijacked SSE sockets,
+    // and then Ctrl+C does not respond as long as a tab is open somewhere.
+    forceCloseConnections: true,
+    /**
+     * Reclaim a socket that announces a body and then never sends it.
+     *
+     * Fastify disables Node's own request timeout, so a client that sends
+     * headers with a `content-length` and then stalls holds its announced bytes
+     * in the admission counter for as long as the TCP connection lives. Four
+     * such sockets were enough to lock out every real upload indefinitely. The
+     * SSE routes hijack their reply before this can bite, so a long-running
+     * answer is unaffected.
+     */
+    requestTimeout: 60_000,
+    connectionTimeout: 60_000,
+  } as const;
+}

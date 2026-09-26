@@ -59,9 +59,22 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
   const cfg = await loadConfig(cfgFile);
   const { app, store } = await createApp(cfg, 'test');
   let uploads = 0, checks = 0;
+  // Items per request, next to the request counts. How *many* requests a run
+  // makes depends on timing: the uploader sends a partial batch after 25 ms
+  // without a new file, so on a loaded machine 80 files arrive in more, smaller
+  // batches. `checks < 10` failed that way in two full runs. What batching
+  // promises does not depend on the clock: every item exactly once, and at
+  // least one request carrying more than one.
+  let uploadedItems: number[] = [], checkedItems: number[] = [];
   app.addHook('preHandler', async (req) => {
-    if (req.method === 'POST') req.url.endsWith('/check') ? checks++ : uploads++;
+    if (req.method !== 'POST') return;
+    const size = Array.isArray(req.body) ? req.body.length : 1;
+    if (req.url.endsWith('/check')) { checks++; checkedItems.push(size); } else { uploads++; uploadedItems.push(size); }
   });
+  const batched = (sizes: number[], total: number) => {
+    assert.equal(sizes.reduce((sum, n) => sum + n, 0), total, `items per request: ${sizes.join(', ')}`);
+    assert(Math.max(...sizes) > 1, `no request carried more than one item: ${sizes.join(', ')}`);
+  };
   const base = await app.listen({ host: '127.0.0.1', port: 0 });
   const headers = { authorization: 'Bearer test' };
   const upload = async (body: object, force = false, source = 'a') =>
@@ -74,7 +87,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
     await run('The real script batches files; vectors stay with the right items', async () => {
       const result = await invoke(base, folder);
       assert.match(result.stdout, /80 new/); assert.match(result.stdout, /items\/s/);
-      assert(uploads < 10, `${uploads} uploads`);
+      batched(uploadedItems, 80);
       assert(embedCalls.length < 40, `${embedCalls.length} model requests`);
       assert(embedCalls.some((batch) => batch.length > 1));
       assert(embedCalls.every((batch) => batch.length <= 32 && batch.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= 2048));
@@ -88,10 +101,10 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       }
     });
     await run('A repeat run sends only fingerprints; force bypasses the checks and vector reuse', async () => {
-      uploads = 0; checks = 0; embedCalls = [];
+      uploads = 0; checks = 0; embedCalls = []; checkedItems = [];
       const result = await invoke(base, folder);
       assert.match(result.stdout, /80 skipped/);
-      assert.equal(uploads, 0); assert(checks > 0 && checks < 10); assert.equal(embedCalls.length, 0);
+      assert.equal(uploads, 0); batched(checkedItems, 80); assert.equal(embedCalls.length, 0);
       checks = 0;
       const forced = await invoke(base, join(folder, '0.json'), ['--force']);
       assert.match(forced.stdout, /1 updated/); assert.equal(checks, 0); assert.equal(embedCalls.length, 1);

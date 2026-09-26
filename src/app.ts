@@ -6,7 +6,7 @@ import type { AppConfig } from './config.js';
 import { Store } from './store.js';
 import { ingestItem, withItemLock, indexFingerprint } from './ingest.js';
 import { SearchWorker } from './search-worker-client.js';
-import { WorkQueue, QueueFullError } from './work-queue.js';
+import { WorkQueue } from './work-queue.js';
 import { once } from 'node:events';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
@@ -22,8 +22,26 @@ import {
   AppError, SSE_WRITE_TIMEOUT_MS, announcedBytes, abortOnClose, describeError,
   ftsWarning, authorized, ageLabel, readSourceFilter, readLanguage, readQuestion, routePath, uploadRoute,
   emptyIndexHint, mayAdmit, mayHeartbeat, sseComment, sseFrame, sseAfterWrite, outageVerdict, outageAfterCheck,
-  uploadSummary, tokenCoalescer,
+  uploadSummary, tokenCoalescer, machineGuard, errorReply, instanceOptions, SECURITY_HEADERS,
 } from './request.js';
+
+/**
+ * `SECURITY_HEADERS` on every response of the instance it is registered on.
+ *
+ * A plugin shared by both instances rather than a hook written out per
+ * instance: the machine port had none at all. `skip-override` is what
+ * `fastify-plugin` sets — without it Fastify encapsulates the plugin and the
+ * hook would only cover routes registered inside it, which is none.
+ */
+export const securityHeaders: FastifyPluginAsync = Object.assign(
+  async (instance: Parameters<FastifyPluginAsync>[0]) => {
+    instance.addHook('onSend', async (_req, reply, payload) => {
+      reply.headers(SECURITY_HEADERS);
+      return payload;
+    });
+  },
+  { [Symbol.for('skip-override')]: true },
+);
 
 export async function createApp(
   cfg: AppConfig,
@@ -91,48 +109,10 @@ export async function createApp(
   /** Status of the connection with the model server(s); filled at startup. */
   let ollama: ProviderStatus = initialStatus(cfg, 'Not yet connected to the model server.');
 
-  const app = Fastify({
-    // With a `SITEMIND_` prefix like every other variable of this app: a chart
-    // that sets LOG_LEVEL=debug globally should not change this log level
-    // unasked.
-    logger: { level: process.env.SITEMIND_LOG_LEVEL ?? 'warn' },
-    // See `server.maxUploadBytes` in the config: Fastify's default of 1 MB is
-    // too little for a long page, and the right limit depends on your content.
-    bodyLimit: cfg.server.maxUploadBytes,
-    // Without this, `app.close()` keeps waiting for the hijacked SSE sockets,
-    // and then Ctrl+C does not respond as long as a tab is open somewhere.
-    forceCloseConnections: true,
-    /**
-     * Reclaim a socket that announces a body and then never sends it.
-     *
-     * Fastify disables Node's own request timeout, so a client that sends
-     * headers with a `content-length` and then stalls holds its announced bytes
-     * in the admission counter below for as long as the TCP connection lives.
-     * Four such sockets were enough to lock out every real upload
-     * indefinitely. The SSE routes hijack their reply before this can bite, so
-     * a long-running answer is unaffected.
-     */
-    requestTimeout: 60_000,
-    connectionTimeout: 60_000,
-  });
-  /**
-   * A backstop behind `sanitizeHtml`.
-   *
-   * This app renders a language model's output, written about content from
-   * somewhere else, straight into the DOM. The sanitizer is the real boundary,
-   * but one allowlist regression should not become script execution. There is
-   * no inline script and no external origin in this page, so the policy can be
-   * this strict. `frame-ancestors` keeps the answer out of somebody else's
-   * frame; `nosniff` keeps an uploaded body from being re-interpreted.
-   */
-  app.addHook('onSend', async (_req, reply, payload) => {
-    reply.header('content-security-policy',
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
-      "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-    reply.header('x-content-type-options', 'nosniff');
-    reply.header('referrer-policy', 'no-referrer');
-    return payload;
-  });
+  // The same options and the same headers for both instances; see
+  // `instanceOptions` for what went wrong when the machine port had a copy.
+  const app = Fastify(instanceOptions(process.env.SITEMIND_LOG_LEVEL));
+  await app.register(securityHeaders);
 
   await app.register(fastifyStatic, { root: join(here, '..', 'public') });
 
@@ -203,7 +183,6 @@ export async function createApp(
    * network level.
    */
   const machineRoutes: FastifyPluginAsync = async (scope) => {
-  if (ACCESS_TOKEN) {
     /**
      * The queue bounds the *work*, not the payload.
      *
@@ -217,39 +196,36 @@ export async function createApp(
      * This hook counts the announced bytes before reading. `content-length` can
      * be missing or lie; that is no objection, because `bodyLimit` remains the
      * hard limit per request. This only bounds how much may be inside at once.
+     *
+     * `/mcp` counts too: it takes bodies of the same size, and leaving it out
+     * made it the one door past this counter.
      */
     const MAX_INFLIGHT_BYTES = cfg.server.maxUploadBytes * (cfg.server.uploadConcurrency + 1);
     let inflightBytes = 0;
-    /**
-     * Token and source once, not per route. The guard was written out four
-     * times and the source check three times, each with its own
-     * `req as never` cast.
-     */
-    scope.addHook('preHandler', async (req, reply) => {
-      if (!uploadRoute(req)) return;
-      const { source } = (req.params ?? {}) as { source?: string };
-      if (source !== undefined && !cfg.sources.some((s) => s.id === source)) {
-        // With the known ids included: "unknown source" alone makes you hunt for
-        // a typo without showing what you can choose from.
-        return reply.code(404).send({
-          error: `Unknown source "${source}". Add it to sources[] in the config.`,
-          sources: cfg.sources.map((s) => s.id),
-        });
-      }
-    });
+    const tokens = { upload: ACCESS_TOKEN, mcp: MCP_TOKEN };
 
     /**
-     * Authentication belongs in `onRequest`, ahead of everything else.
+     * Authentication belongs in `onRequest`, ahead of everything else — for
+     * both tokens.
      *
      * Fastify's order is `onRequest` → body parsing → `preHandler`. With the
      * token checked in `preHandler`, an anonymous client could make the server
      * buffer and `JSON.parse` a whole `maxUploadBytes` body, and could charge
      * the admission counter below without ever presenting a token — four idle
-     * sockets were enough to give every real upload a 429.
+     * sockets were enough to give every real upload a 429. The `/mcp` guard
+     * still sat in `preHandler` after the upload guard had moved: a broken body
+     * without a token got a 400 from the parser instead of a 401.
+     *
+     * On the *routed* path, never on `req.url`: that one carries the query
+     * string, so `POST /mcp?x=1` compared unequal and walked straight past the
+     * token while Fastify still routed it to the handler. A route that does not
+     * exist (no token, so not registered) has no routed path and falls through
+     * to the 404.
      */
     scope.addHook('onRequest', async (req, reply) => {
-      if (!uploadRoute(req)) return;
-      if (!authorized(req.headers.authorization, ACCESS_TOKEN)) {
+      const guard = machineGuard(routePath(req));
+      if (!guard) return;
+      if (!authorized(req.headers.authorization, tokens[guard])) {
         return reply.code(401).send({ error: 'Invalid token.' });
       }
       if (req.method !== 'POST') return;
@@ -267,6 +243,27 @@ export async function createApp(
       reply.raw.once('close', () => { inflightBytes -= bytes; });
     });
 
+  /** Only the upload POST routes and `/mcp` take a body of `maxUploadBytes`; see `instanceOptions`. */
+  const withBody = { bodyLimit: cfg.server.maxUploadBytes };
+
+  if (ACCESS_TOKEN) {
+    /**
+     * The source once, not per route: the check was written out three times,
+     * each with its own `req as never` cast.
+     */
+    scope.addHook('preHandler', async (req, reply) => {
+      if (!uploadRoute(req)) return;
+      const { source } = (req.params ?? {}) as { source?: string };
+      if (source !== undefined && !cfg.sources.some((s) => s.id === source)) {
+        // With the known ids included: "unknown source" alone makes you hunt for
+        // a typo without showing what you can choose from.
+        return reply.code(404).send({
+          error: `Unknown source "${source}". Add it to sources[] in the config.`,
+          sources: cfg.sources.map((s) => s.id),
+        });
+      }
+    });
+
     /**
      * Validates the token *and* delivers the source list, in one call. That is
      * why it is its own endpoint and not `/api/config`: this way the provider
@@ -282,7 +279,7 @@ export async function createApp(
           embedConcurrency: cfg.server.embedConcurrency } };
     });
 
-    scope.post('/api/upload/:source/check', async (req, reply) => {
+    scope.post('/api/upload/:source/check', withBody, async (req, reply) => {
       const { source } = req.params as { source: string };
       if (!Array.isArray(req.body) || req.body.length > 1000) return reply.code(400).send({ error: 'Expected at most 1000 fingerprints.' });
       const checks = req.body as { id: string; url: string; hash: string; lastUpdated: number | null }[];
@@ -306,12 +303,11 @@ export async function createApp(
         }) }), abort.signal);
       } catch (err) {
         if (abort.signal.aborted) { reply.hijack(); return; }
-        if (err instanceof QueueFullError) reply.header('retry-after', '1');
-        return reply.code(err instanceof QueueFullError ? 429 : 500).send(describe(err));
+        return sendError(reply, err);
       }
     });
 
-    scope.post('/api/upload/:source', async (req, reply) => {
+    scope.post('/api/upload/:source', withBody, async (req, reply) => {
 
       const { source } = req.params as { source: string };
       const force = (req.query as { force?: string }).force === '1';
@@ -363,8 +359,7 @@ export async function createApp(
         }, abort.signal);
       } catch (err) {
         if (abort.signal.aborted) { reply.hijack(); return; }
-        if (err instanceof QueueFullError) reply.header('retry-after', '1');
-        return reply.code(err instanceof QueueFullError ? 429 : 500).send(describe(err));
+        return sendError(reply, err);
       }
 
       return uploadSummary(results, { started, processingStarted, now: performance.now() });
@@ -377,7 +372,7 @@ export async function createApp(
           status: store.removePage({ source, externalId: id }) ? 'deleted' : 'not_found' }), abort.signal), abort.signal);
       } catch (err) {
         if (abort.signal.aborted) { reply.hijack(); return; }
-        return reply.code(err instanceof QueueFullError ? 429 : 500).send(describe(err));
+        return sendError(reply, err);
       }
     });
 
@@ -387,20 +382,8 @@ export async function createApp(
     // Stateless: a transport per request, `sessionIdGenerator: undefined`. A
     // proxy that knows nothing about sessions is enough for that, and so is a
     // restart between two calls.
-    scope.addHook('preHandler', async (req, reply) => {
-      // Match on the *routed* path, never on `req.url`: that one carries the
-      // query string, so `POST /mcp?x=1` compared unequal here and walked
-      // straight past the token while Fastify still routed it to the handler
-      // below. The whole index was readable without credentials.
-      if (routePath(req) !== '/mcp') return;
-      // The same guard as with the write token, and therefore the same
-      // function: this was written out separately here, and two copies of one
-      // line drift apart.
-      if (!authorized(req.headers.authorization, MCP_TOKEN)) {
-        return reply.code(401).send({ error: 'Invalid token.' });
-      }
-    });
-    scope.post('/mcp', async (req, reply) => {
+    // The token is checked in the `onRequest` hook above, ahead of the body.
+    scope.post('/mcp', withBody, async (req, reply) => {
       // A server *per request*, not one shared instance. `Protocol.connect`
       // stores the transport on the server it is called on, and closing one
       // transport runs `_onclose()`, which aborts every handler that instance
@@ -422,11 +405,8 @@ export async function createApp(
    * the store and the search worker in-process: no second SQLite connection, no
    * second worker, no network hop.
    */
-  const machine = machinePort === null ? null : Fastify({
-    logger: { level: process.env.SITEMIND_LOG_LEVEL ?? 'warn' },
-    bodyLimit: cfg.server.maxUploadBytes,
-    forceCloseConnections: true,
-  });
+  const machine = machinePort === null ? null : Fastify(instanceOptions(process.env.SITEMIND_LOG_LEVEL));
+  if (machine) await machine.register(securityHeaders);
   await (machine ?? app).register(machineRoutes);
 
   /**
@@ -434,11 +414,18 @@ export async function createApp(
    * all. Behind the write token: it cancels the backoff, fires probes and a
    * warmup embed at the model server, and reports the host and both model names
    * back. Everything else on this port only reads the index.
+   *
+   * The token in `onRequest`, like the machine routes: checked in the handler,
+   * an anonymous client got its body buffered and parsed first — a broken one
+   * answered 400 instead of 401.
    */
-  app.post('/api/ollama/reconnect', async (req, reply) => {
-    if (!authorized(req.headers.authorization, ACCESS_TOKEN)) {
-      return reply.code(401).send({ error: 'Invalid token.' });
-    }
+  app.post('/api/ollama/reconnect', {
+    onRequest: async (req, reply) => {
+      if (!authorized(req.headers.authorization, ACCESS_TOKEN)) {
+        return reply.code(401).send({ error: 'Invalid token.' });
+      }
+    },
+  }, async () => {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -451,7 +438,7 @@ export async function createApp(
     try {
       q = question(req);
     } catch (err) {
-      return reply.code(400).send(describe(err));
+      return sendError(reply, err, 400);
     }
     if (!q) return reply.code(400).send({ message: 'Parameter "q" is missing.', code: 'error.noquestion' });
     // Before the try, so that the catch sees it: an error from this request only
@@ -468,7 +455,7 @@ export async function createApp(
     } catch (err) {
       if (req.raw.aborted || reply.raw.destroyed) { reply.hijack(); return; }
       noteOllamaFailure(err, generation);
-      return reply.code(err instanceof QueueFullError ? 429 : 502).send(describe(err));
+      return sendError(reply, err, 502);
     }
   });
 
@@ -593,6 +580,13 @@ export async function createApp(
     // returned above deliberately names no paths, table names or pieces of query.
     if (intern) app.log.error({ err }, 'unexpected error to the client');
     return payload;
+  }
+
+  /** An error as a reply; the decision lives in `errorReply`, this is only the wiring. */
+  function sendError(reply: FastifyReply, err: unknown, fallback = 500): FastifyReply {
+    const { status, headers, body, intern } = errorReply(err, fallback);
+    if (intern) app.log.error({ err }, 'unexpected error to the client');
+    return reply.code(status).headers(headers).send(body);
   }
 
   /**

@@ -91,7 +91,13 @@ function isoOrNull(ms: number | null): string | null {
  * kept — and that is stated in the tool description as well.
  */
 export function joinChunks(chunks: { heading?: string; text: string }[]): string {
-  let out = '';
+  // Parts in an array, joined once. `out += …` followed by `out.endsWith(…)`
+  // flattened the rope on every chunk and made this quadratic in the page:
+  // 5000 chunks took 7-9 s on the main thread, reachable with the read-only
+  // MCP token. The overlap is searched in the previous chunk's own text, which
+  // is where it came from.
+  const parts: string[] = [];
+  let previousText = '';
   let previousHeading: string | null = null;
   for (const { heading, text } of chunks) {
     const currentHeading = heading || '';
@@ -102,22 +108,51 @@ export function joinChunks(chunks: { heading?: string; text: string }[]): string
       // to be able to cite.
       const path = currentHeading.split(' \u203a ');
       const marker = '#'.repeat(Math.min(path.length + 1, 6));
-      out += `${out ? '\n\n' : ''}${marker} ${path[path.length - 1]}\n\n${text}`;
-    } else if (!out) {
-      out = text;
+      parts.push(`${parts.length ? '\n\n' : ''}${marker} ${path[path.length - 1]}\n\n${text}`);
+    } else if (!parts.length) {
+      parts.push(text);
     } else {
-      const max = Math.min(out.length, text.length);
-      let overlap = 0;
-      for (let n = max; n > 0; n--) {
-        if (out.endsWith(text.slice(0, n))) { overlap = n; break; }
-      }
+      const overlap = longestOverlap(previousText, text);
       // If there is overlap, the chunks join up and there should be no blank
       // line between them: that would cut a paragraph that continued in two.
-      out += overlap > 0 ? text.slice(overlap) : `\n\n${text}`;
+      parts.push(overlap > 0 ? text.slice(overlap) : `\n\n${text}`);
     }
+    previousText = text;
     previousHeading = currentHeading;
   }
-  return out.trim();
+  return parts.join('').trim();
+}
+
+/**
+ * The length of the longest suffix of `previous` that is also a prefix of
+ * `next`, in time linear in their lengths (the KMP failure function).
+ *
+ * Trying every length with `endsWith` is quadratic per chunk on repetitive
+ * text: 5000 chunks of one repeated sentence still took 1.5 s after the string
+ * building was fixed, and a cap on the search length (tied to
+ * `chunk.overlapChars`) only moved that to 0.6 s while missing real overlaps
+ * as soon as the config changed after indexing. This takes 0.16 s for the same
+ * 7 MB page on a Pi 5, and needs no cap.
+ */
+export function longestOverlap(previous: string, next: string): number {
+  const n = Math.min(previous.length, next.length);
+  if (n === 0) return 0;
+  // Code units, like `endsWith` and `slice`: the overlap is cut with `slice`.
+  const pattern = new Uint16Array(n);
+  for (let i = 0; i < n; i++) pattern[i] = next.charCodeAt(i);
+  const fail = new Int32Array(n);
+  for (let i = 1, k = 0; i < n; i++) {
+    while (k > 0 && pattern[i] !== pattern[k]) k = fail[k - 1]!;
+    if (pattern[i] === pattern[k]) k++;
+    fail[i] = k;
+  }
+  let k = 0;
+  for (let i = previous.length - n; i < previous.length; i++) {
+    const c = previous.charCodeAt(i);
+    while (k > 0 && (k === n || c !== pattern[k])) k = fail[k - 1]!;
+    if (k < n && c === pattern[k]) k++;
+  }
+  return k;
 }
 
 /** One place for "this went wrong, and this is what you can do about it". */
@@ -172,6 +207,109 @@ const READ_ONLY = {
   openWorldHint: false,
 } as const;
 
+/**
+ * The schemas at module scope, not per request.
+ *
+ * `/mcp` builds a server per request (see `app.ts` for why that must stay), and
+ * building five zod schemas every time was most of that cost: measured on a
+ * Pi 5, 1.9 ms per server before and 0.7 ms after. Only the default in the
+ * `limit` description depends on the config, so that one schema is built once
+ * per config object and kept.
+ */
+const SEARCH_INPUTS = new WeakMap<AppConfig, ReturnType<typeof buildSearchInput>>();
+function searchInput(cfg: AppConfig) {
+  let schema = SEARCH_INPUTS.get(cfg);
+  if (!schema) SEARCH_INPUTS.set(cfg, schema = buildSearchInput(cfg.search.topK));
+  return schema;
+}
+function buildSearchInput(topK: number) {
+  return z.object({
+    query: z.string().describe('What you want to know, in the words you would ask a colleague.'),
+    sources: z
+      .array(z.string())
+      .optional()
+      .describe('Restrict to these source ids. Omit to search everything. Use sitemind_list_sources to see them.'),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_LIMIT)
+      .optional()
+      .describe(`How many passages to return. Defaults to ${topK}, at most ${MAX_LIMIT}.`),
+    offset: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_OFFSET)
+      .optional()
+      .describe(
+        `How many ranks to skip before the first returned passage. Defaults to 0, at most ${MAX_OFFSET}. ` +
+        'Pass the `nextOffset` from the previous response to continue.',
+      ),
+  });
+}
+
+const SEARCH_OUTPUT = z.object({
+  passages: z.array(PASSAGE),
+  /** Which slice this is, echoed back so a response stands on its own. */
+  offset: z.number().int().describe('The rank the first returned passage sits at, counting from 0.'),
+  count: z.number().int().describe('How many passages are in this response.'),
+  total: z
+    .number()
+    .int()
+    .describe(
+      'How many passages this query yielded. Exact when `hasMore` is false; a lower bound ' +
+      'when it is true, because retrieval stops as soon as it has filled the page asked for. ' +
+      'It is never the number of chunks in the index — scored retrieval has no such total.',
+    ),
+  hasMore: z.boolean().describe('Is there at least one more passage after this slice?'),
+  nextOffset: z
+    .number()
+    .int()
+    .nullable()
+    .describe('The `offset` for the next page, or null when this was the last one.'),
+});
+
+const PAGE_INPUT = z.object({
+  pageId: z.number().int().describe('From a search result. Opaque, and valid for this index only.'),
+  maxChars: z
+    .number()
+    .int()
+    .min(500)
+    .max(MAX_PAGE_CHARS)
+    .optional()
+    .describe(`How many characters to return in this window. Defaults to ${DEFAULT_PAGE_CHARS}, at most ${MAX_PAGE_CHARS}.`),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('Character to start the window at. Defaults to 0. Pass the previous `nextOffset` to read on.'),
+});
+
+const PAGE_OUTPUT = z.object({
+  pageId: z.number().int(),
+  title: z.string(),
+  url: z.string(),
+  source: z.string(),
+  sourceTitle: z.string(),
+  sourceUpdated: z.string().nullable(),
+  text: z.string(),
+  offset: z.number().int().describe('Character the returned window starts at.'),
+  count: z.number().int().describe('Length of the returned window, in characters.'),
+  totalChars: z.number().int().describe('Length of the whole reassembled page, in characters.'),
+  truncated: z.boolean().describe('Is there more text after this window?'),
+  nextOffset: z
+    .number()
+    .int()
+    .nullable()
+    .describe('`offset` for the next window, or null when this window reached the end.'),
+});
+
+const LIST_OUTPUT = z.object({
+  sources: z.array(z.object({ id: z.string(), title: z.string(), pages: z.number().int() })),
+});
+
 export function createMcpServer({ cfg, store, searchWorker, questions, signal }: McpDeps): McpServer {
   const server = new McpServer({ name: 'sitemind', version: '1.0.0' });
 
@@ -191,50 +329,8 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
         'ranking rather than a fixed position in a stable result set; if the index changed in ' +
         'between, the slices can overlap or skip. Relevance falls off fast, so a second page ' +
         'is usually worth less than a better query or a `sources` filter.',
-      inputSchema: z.object({
-        query: z.string().describe('What you want to know, in the words you would ask a colleague.'),
-        sources: z
-          .array(z.string())
-          .optional()
-          .describe('Restrict to these source ids. Omit to search everything. Use sitemind_list_sources to see them.'),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(MAX_LIMIT)
-          .optional()
-          .describe(`How many passages to return. Defaults to ${cfg.search.topK}, at most ${MAX_LIMIT}.`),
-        offset: z
-          .number()
-          .int()
-          .min(0)
-          .max(MAX_OFFSET)
-          .optional()
-          .describe(
-            `How many ranks to skip before the first returned passage. Defaults to 0, at most ${MAX_OFFSET}. ` +
-            'Pass the `nextOffset` from the previous response to continue.',
-          ),
-      }),
-      outputSchema: z.object({
-        passages: z.array(PASSAGE),
-        /** Which slice this is, echoed back so a response stands on its own. */
-        offset: z.number().int().describe('The rank the first returned passage sits at, counting from 0.'),
-        count: z.number().int().describe('How many passages are in this response.'),
-        total: z
-          .number()
-          .int()
-          .describe(
-            'How many passages this query yielded. Exact when `hasMore` is false; a lower bound ' +
-            'when it is true, because retrieval stops as soon as it has filled the page asked for. ' +
-            'It is never the number of chunks in the index — scored retrieval has no such total.',
-          ),
-        hasMore: z.boolean().describe('Is there at least one more passage after this slice?'),
-        nextOffset: z
-          .number()
-          .int()
-          .nullable()
-          .describe('The `offset` for the next page, or null when this was the last one.'),
-      }),
+      inputSchema: searchInput(cfg),
+      outputSchema: SEARCH_OUTPUT,
       annotations: READ_ONLY,
     },
     async ({ query, sources, limit, offset }) => {
@@ -373,40 +469,8 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
         'reassembled from overlapping chunks with the overlap removed, so it is a faithful ' +
         'reconstruction rather than a byte-for-byte original. Call this only when a passage is ' +
         'clearly the right page but you need more of it than the passage carries.',
-      inputSchema: z.object({
-        pageId: z.number().int().describe('From a search result. Opaque, and valid for this index only.'),
-        maxChars: z
-          .number()
-          .int()
-          .min(500)
-          .max(MAX_PAGE_CHARS)
-          .optional()
-          .describe(`How many characters to return in this window. Defaults to ${DEFAULT_PAGE_CHARS}, at most ${MAX_PAGE_CHARS}.`),
-        offset: z
-          .number()
-          .int()
-          .min(0)
-          .optional()
-          .describe('Character to start the window at. Defaults to 0. Pass the previous `nextOffset` to read on.'),
-      }),
-      outputSchema: z.object({
-        pageId: z.number().int(),
-        title: z.string(),
-        url: z.string(),
-        source: z.string(),
-        sourceTitle: z.string(),
-        sourceUpdated: z.string().nullable(),
-        text: z.string(),
-        offset: z.number().int().describe('Character the returned window starts at.'),
-        count: z.number().int().describe('Length of the returned window, in characters.'),
-        totalChars: z.number().int().describe('Length of the whole reassembled page, in characters.'),
-        truncated: z.boolean().describe('Is there more text after this window?'),
-        nextOffset: z
-          .number()
-          .int()
-          .nullable()
-          .describe('`offset` for the next window, or null when this window reached the end.'),
-      }),
+      inputSchema: PAGE_INPUT,
+      outputSchema: PAGE_OUTPUT,
       annotations: READ_ONLY,
     },
     async ({ pageId, maxChars, offset }) => {
@@ -462,9 +526,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
         'of the server. A source with `pages: 0` is configured but has had nothing pushed to it yet, ' +
         'so filtering on it can only ever come back empty. Not paginated: the list is the ' +
         'configuration file, a handful of entries, and it is returned whole.',
-      outputSchema: z.object({
-        sources: z.array(z.object({ id: z.string(), title: z.string(), pages: z.number().int() })),
-      }),
+      outputSchema: LIST_OUTPUT,
       annotations: READ_ONLY,
     },
     async () => {

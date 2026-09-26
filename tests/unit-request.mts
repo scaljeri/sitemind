@@ -13,6 +13,7 @@ import {
   ftsWarning, authorized, ageLabel, readSourceFilter, readPort, readLanguage, readQuestion,
   emptyIndexHint, machineBanner, mayAdmit, sseComment, sseFrame, countsAsOutage, tokenMatches,
   outageVerdict, outageAfterCheck, RECENT_PROGRESS_MS, tokenCoalescer,
+  errorReply, machineGuard, instanceOptions, SECURITY_HEADERS,
 } from '../src/request.js';
 import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
@@ -412,6 +413,54 @@ export async function testUnitRequest(check: Check): Promise<void> {
     for (const raw of ['0', '65536', '-1', '80.5', 'eight', 'NaN']) {
       assert.throws(() => readPort(raw, 'SITEMIND_MCP_PORT'), /SITEMIND_MCP_PORT must be a port number/, raw);
     }
+  });
+
+  await run('errorReply: every 429 carries Retry-After, whichever route sends it', () => {
+    // Four copies had drifted: DELETE and /api/search sent their 429 without it.
+    const busy = errorReply(new QueueFullError());
+    assert.equal(busy.status, 429);
+    assert.deepEqual(busy.headers, { 'retry-after': '1' });
+    assert.equal(busy.body.code, 'error.busy');
+    assert.equal(errorReply(new QueueFullError(), 502).status, 429, 'the fallback does not override a 429');
+  });
+
+  await run('errorReply: the fallback status, and internals stay out of the body', () => {
+    const internal = errorReply(new Error('SQLITE_CORRUPT at /data/index.db'));
+    assert.equal(internal.status, 500);
+    assert.deepEqual(internal.headers, {});
+    assert.equal(internal.intern, true);
+    assert.doesNotMatch(JSON.stringify(internal.body), /SQLITE|\/data/);
+    assert.equal('intern' in internal.body, false, 'intern leaked into the reply body');
+    assert.equal(errorReply(new ModelError('down'), 502).status, 502);
+    const tooLong = errorReply(new QuestionTooLong(1500), 400);
+    assert.equal(tooLong.status, 400);
+    assert.equal(tooLong.body.code, 'error.toolong');
+  });
+
+  await run('machineGuard: which token a routed path demands', () => {
+    assert.equal(machineGuard('/mcp'), 'mcp');
+    assert.equal(machineGuard('/api/upload'), 'upload');
+    assert.equal(machineGuard('/api/upload/:source'), 'upload');
+    assert.equal(machineGuard('/api/upload/:source/check'), 'upload');
+    assert.equal(machineGuard('/api/upload/:source/:id'), 'upload');
+    // A 404 has no routed path; it must fall through to the not-found handler.
+    assert.equal(machineGuard(''), null);
+    assert.equal(machineGuard('/api/search'), null);
+    assert.equal(machineGuard('/mcpx'), null);
+  });
+
+  await run('instanceOptions: timeouts on, and no instance-wide bodyLimit', () => {
+    // The machine port was built from a copy without the timeouts, and the
+    // instance-wide 8 MB bodyLimit applied to every 404 on the public port.
+    const options = instanceOptions(undefined);
+    assert.equal(options.requestTimeout, 60_000);
+    assert.equal(options.connectionTimeout, 60_000);
+    assert.equal(options.forceCloseConnections, true);
+    assert.equal('bodyLimit' in options, false);
+    assert.equal(options.logger.level, 'warn');
+    assert.equal(instanceOptions('debug').logger.level, 'debug');
+    assert.match(SECURITY_HEADERS['content-security-policy']!, /frame-ancestors 'none'/);
+    assert.equal(SECURITY_HEADERS['x-content-type-options'], 'nosniff');
   });
 
   await run('machineBanner: says which routes live on that port', () => {
