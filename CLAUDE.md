@@ -434,8 +434,9 @@ setting changes after indexing (and the chunker's overlap can reach almost four
 times it). The test compares against the old implementation.
 
 **The machine side is a plugin, not a separate file.** `/api/upload/*` and
-`/mcp` sit in `machineRoutes` in `src/app.ts` and are registered either on the
-main app or on a second Fastify instance, depending on `SITEMIND_MCP_PORT`. The
+`/mcp` sit in `machineRoutes` in `src/routes/machine.ts` (the routes themselves
+in `routes/upload.ts` and `routes/mcp.ts`, registered on its `scope`) and are
+registered either on the main app or on a second Fastify instance, depending on `SITEMIND_MCP_PORT`. The
 split is therefore a setting and not a structure: a NetworkPolicy or a firewall
 targets a port and not a path. Fastify encapsulates a plugin, so with that port
 set both routes are *away* from the website port and the website is *away* from
@@ -618,7 +619,7 @@ nothing. The WAL is checkpointed passively on a 30 s timer after writes, with
 a commit put 118-130 ms spikes on the upload p99. Do not set it to 0.
 
 That is why the `SIGINT`/`SIGTERM` handlers in `server.ts` come **before**
-`await connectOllama()` and not after it. That await lasts until
+`connectModels()` and not after it. That await lasts until
 `chat.startupTimeoutMs` (30s) plus the warmup, and warming up a large model
 takes minutes. If they came after it, Ctrl+C during that whole window would get
 Node's default behavior: `store.close()` then does not run and the WAL is not
@@ -882,7 +883,7 @@ hanging on the body stream after the headers. Measured: a healthy stream that
 sends a line every 100 ms was truncated by a deadline of 500 ms after 4 of the
 20 pieces. With a chat answer that is fatal — 1500 tokens at ~8 tok/s takes well
 over three minutes against a `REQUEST_TIMEOUT_MS` of 120 s — and because that
-error carries *no* status, `noteOllamaFailure` afterwards put the app offline
+error carries *no* status, `noteFailure` afterwards put the app offline
 for *every* visitor. `withDeadline()` therefore returns a `detach()`, and
 `postStream()` calls it as soon as the headers are in. Use `postStream` only for
 the two `chatStream` calls; `embed` goes through `postJson` (the clock covers the
@@ -918,7 +919,7 @@ metadata, use `bumpRevision`.
 
 **An unhandled rejection terminates the process.** `connect()` deliberately
 rethrows everything that is *not* a `ModelError`, and `scheduleReconnect()`
-calls `connectOllama()` with `void`. Reachable with the default settings: the
+calls `connect()` with `void`. Reachable with the default settings: the
 warmup embedding goes through the same WorkQueue as the uploads, so during a
 bulk upload it gives a `QueueFullError` — not a `ModelError`. `runConnect`
 therefore catches *everything* and schedules a retry, `scheduleReconnect` has a
@@ -1079,11 +1080,13 @@ still. The reason for doing it in the worker (one connection per database) did
 not apply: `app.ts` has its own store. There is a five-second cache on it.
 
 **The connection generation determines whether an error still counts.**
-`noteOllamaFailure` only looked at `ollama.ok` at the moment of the error. A
+`noteFailure` only looked at `ollama.ok` at the moment of the error. A
 question that hit its deadline after 120 s while the reconnect had already
 succeeded at t=15 s still put the app offline for everybody — on the grounds of
-an error that was 105 seconds old. Every route records `connectionGeneration`
-before the work and passes it along.
+an error that was 105 seconds old. Every route records `connection.generation`
+before the work and passes it along. All of this is `ModelConnection` in
+`src/connection.ts`, a class without Fastify so that the gating and the
+reconnect rules have unit tests (`unit-core2.mts`).
 
 **An SSE consumer that does not read gets 30 seconds.** Waiting for `drain` with
 only the close signal meant waiting until the OS gave up on the TCP connection:
@@ -1334,7 +1337,9 @@ in one of the two — two places that claim the same thing drift apart.
 ## Review of 2026-09-10
 
 - `src/app.ts` builds a testable Fastify app; `src/server.ts` does the process
-  startup.
+  startup. Since 2026-09-26 `app.ts` is only wiring (store, worker, queues,
+  plugins, `onClose` order): the routes are plugins in `src/routes/`, the SSE
+  stream is `src/sse.ts`, the model connection `src/connection.ts`.
 - `tests/review.mts` checks HTTP upload, metadata reuse, scoped DELETE,
   migration, source selection and incomplete streams. Test data lives exclusively
   in tmp.
