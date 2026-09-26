@@ -107,7 +107,7 @@ export function splitOversized(block: Block, limit: number): Block[] {
  * that falls across a boundary is not halved. Blocks with a different heading
  * path start a new chunk: that keeps the context clean.
  */
-export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
+export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): Chunk[] {
   const { targetChars, overlapChars, minChars } = cfg.chunk;
   const chunks: Chunk[] = [];
 

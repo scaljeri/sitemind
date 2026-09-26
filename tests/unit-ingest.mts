@@ -1,0 +1,259 @@
+/**
+ * The CPU side of ingesting: format detection, extraction, the extraction
+ * worker pool and the embed batching decisions.
+ *
+ * Several of these guard against work that was quadratic or that blocked the
+ * event loop. Their time bounds are deliberately generous — ten or more times
+ * the measured time after the fix, and a hundred times below the time before
+ * it — because the test machine may be busy with other work.
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { detectFormat, applyHeadingAnchors, splitHeadingAnchor, itemAsDocument, type UploadItem } from '../src/upload.js';
+import { extractPage, ExtractionError } from '../src/extract.js';
+import { ExtractPool, crashError, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
+import { jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
+import { BATCH_WAIT_MS, flushDelayMs } from '../src/embed-batcher.js';
+import { loadConfig } from '../src/config.js';
+import { indexPage } from '../src/indexer.js';
+import { Store } from '../src/store.js';
+import { type Check, runner, listen, close } from './harness.mjs';
+
+const N = 200_000;
+
+function within(ms: number, fn: () => unknown): void {
+  const start = performance.now();
+  fn();
+  const took = performance.now() - start;
+  assert(took < ms, `took ${Math.round(took)} ms, bound ${ms} ms`);
+}
+
+export async function testUnitIngest(check: Check): Promise<void> {
+  const run = runner(check);
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-unit-ingest-'));
+  const chunk = { targetChars: 1400, overlapChars: 150, minChars: 40 };
+
+  try {
+    /* ================= upload.ts: detectFormat ================= */
+
+    await run('detectFormat: blank lines do not make the markdown markers quadratic', () => {
+      // `^\s*` with /m ran across every following line break from every line
+      // start: 'a' + 80,000 newlines + 'b' took 80 s on the main thread.
+      within(1000, () => assert.equal(detectFormat('a' + '\n'.repeat(N) + 'b'), 'text'));
+      within(1000, () => assert.equal(detectFormat(' \n'.repeat(N / 2) + 'x'), 'text'));
+      within(1000, () => assert.equal(detectFormat('\t'.repeat(N) + 'x'), 'text'));
+    });
+
+    await run('detectFormat: unclosed tags do not make the tag patterns quadratic', () => {
+      // `[^>]*` scanned to the end of the body for every `<b`: 2.5 s at 20,000.
+      within(1000, () => assert.equal(detectFormat('<b '.repeat(N / 3)), 'text'));
+      within(1000, () => assert.equal(detectFormat('<p '.repeat(N / 3)), 'text'));
+      within(1000, () => detectFormat('| x '.repeat(N / 4)));
+    });
+
+    await run('detectFormat: a marker at the end of a line is not markdown', () => {
+      // The old `\s+` after the marker crossed the line break; markdown needs
+      // a space or a tab there, and when in doubt the guess is `text`.
+      assert.equal(detectFormat('#\nNot a heading'), 'text');
+      assert.equal(detectFormat('Founded in\n2024.\nStill running'), 'text');
+      assert.equal(detectFormat('Intro\n  - indented item'), 'markdown');
+      assert.equal(detectFormat('Intro\n\t1. tabbed item'), 'markdown');
+      assert.equal(detectFormat('| a | b |\r\n| - | - |'), 'markdown');
+      assert.equal(detectFormat('<p title="x">A paragraph.</p>'), 'html');
+    });
+
+    /* ================= upload.ts: heading anchors ================= */
+
+    await run('applyHeadingAnchors: a long whitespace run in a heading stays linear', () => {
+      // `\s*\{#` was tried from every position of the heading: `## h` plus
+      // 20,000 em spaces took 2.4 s while rendering one markdown item.
+      for (const ws of [' ', '\t', ' ', ' ']) {
+        within(1000, () => applyHeadingAnchors(`<h2>h${ws.repeat(N)}q</h2>`));
+        within(1000, () => itemAsDocument({ url: 'https://x.test', id: 'x', body: `## h${ws.repeat(N)}q\n`,
+          format: 'markdown', lastUpdated: null } as UploadItem));
+      }
+    });
+
+    await run('splitHeadingAnchor: the same split the single regex made', () => {
+      assert.deepEqual(splitHeadingAnchor('Comment — X {#comment-1}'), { text: 'Comment — X', id: 'comment-1' });
+      assert.deepEqual(splitHeadingAnchor('X \n {#a.b:c_d-e} \t'), { text: 'X', id: 'a.b:c_d-e' });
+      assert.deepEqual(splitHeadingAnchor('x {#{#a}'), { text: 'x {#', id: 'a' });
+      assert.equal(splitHeadingAnchor('x {#a}}'), null);
+      assert.equal(splitHeadingAnchor('x {#a b}'), null);
+      assert.equal(splitHeadingAnchor('x {#}'), null);
+      assert.equal(splitHeadingAnchor('No anchor'), null);
+      assert.equal(applyHeadingAnchors('<h3>A <em>b</em>  {#c}</h3>'), '<h3 id="c">A <em>b</em></h3>');
+    });
+
+    /* ================= extract.ts ================= */
+
+    await run('extractPage: a long run of non-ASCII whitespace stays linear', () => {
+      // `squash` used `\s*\n\s*`, quadratic in a run without a line break:
+      // 20,000 em spaces took 4 s.
+      within(1000, () => extractPage('https://x.test', `<p>a${' '.repeat(N)}b</p>`));
+      const page = extractPage('https://x.test', '<p>a  b</p><p>c \n d</p>');
+      assert.deepEqual(page.blocks.map((b) => b.text), ['a  b', 'c\nd']);
+    });
+
+    await run('extractPage: rows of a nested table stay out of the outer table', () => {
+      const page = extractPage('https://x.test', '<table><thead><tr><th>Name</th><th>Detail</th></tr></thead>' +
+        '<tbody><tr><td>A</td><td><table><tr><td>inner 1</td></tr><tr><td>inner 2</td></tr></table></td></tr>' +
+        '<tr><td>B</td><td>b</td></tr></tbody></table>');
+      assert.equal(page.blocks[0]!.text, '| Name | Detail |\n| --- | --- |\n| A | inner 1 inner 2 |\n| B | b |');
+    });
+
+    await run('extractPage: block elements inside <pre> get no extra line breaks', () => {
+      const page = extractPage('https://x.test', '<pre>one<div>two</div><p>three</p></pre><li>alpha<div>beta</div></li>');
+      assert.equal(page.blocks[0]!.text, '```\nonetwothree\n```');
+      // Outside `<pre>` they do, or the words glue together.
+      assert.deepEqual(page.blocks.slice(1).map((b) => b.text), ['- alpha\nbeta']);
+    });
+
+    await run('extractPage: a heading deep inside a list item is still found', () => {
+      const page = extractPage('https://x.test', '<ul><li><div><section><h3 id="deep">Deep</h3></section>' +
+        '<p>Text that belongs under the deep heading.</p></div></li></ul>');
+      assert(page.blocks.some((b) => b.anchor === 'deep' && b.headingPath.includes('Deep')), JSON.stringify(page.blocks));
+    });
+
+    /* ================= extract-job.ts / extract-pool.ts ================= */
+
+    await run('runsOffThread: only inputs from the threshold up leave the main thread', () => {
+      assert.equal(runsOffThread(OFF_THREAD_CHARS - 1, OFF_THREAD_CHARS), false);
+      assert.equal(runsOffThread(OFF_THREAD_CHARS, OFF_THREAD_CHARS), true);
+      const item = (format: UploadItem['format']) => ({ url: 'https://x', id: 'x', body: 'b'.repeat(100), format } as UploadItem);
+      // Rendering `html` is concatenation, never worth a round trip.
+      assert.equal(jobSize({ kind: 'document', item: item('html') }), 0);
+      assert.equal(jobSize({ kind: 'document', item: item('markdown') }), 100);
+      assert.equal(jobSize({ kind: 'chunks', url: 'https://x', html: 'abc', chunk }), 3);
+    });
+
+    await run('poolSize: at most two workers, and one core stays free', () => {
+      assert.deepEqual([1, 2, 3, 4, 16].map(poolSize), [1, 1, 2, 2, 2]);
+    });
+
+    await run('An ExtractionError survives the worker boundary; other errors stay internal', () => {
+      assert(deserializeError(serializeError(new ExtractionError('too big'))) instanceof ExtractionError);
+      const plain = deserializeError(serializeError(new TypeError('bug')));
+      assert(!(plain instanceof ExtractionError));
+      assert.equal(plain.message, 'bug');
+      assert(crashError('exit 7') instanceof ExtractionError);
+    });
+
+    await run('The extraction worker gives exactly the inline result, errors included', async () => {
+      const pool = new ExtractPool(1);
+      try {
+        const html = '<main>' + Array.from({ length: 200 }, (_, i) =>
+          `<h2 id="s${i}">Section ${i}</h2><p>Paragraph ${i} with enough words to be kept as a chunk.</p>`).join('') + '</main>';
+        const job = { kind: 'chunks' as const, url: 'https://x.test/p', html, chunk };
+        assert.deepEqual(await pool.run(job), runExtractJob(job));
+        const item = { url: 'https://x.test', id: 'x', body: '## Title {#t}\n\ntext', format: 'markdown' } as UploadItem;
+        assert.equal(await pool.run({ kind: 'document', item }), itemAsDocument(item));
+        const huge = `<table>${'<tr><td>x</td></tr>'.repeat(10_001)}</table>`;
+        await assert.rejects(pool.run({ kind: 'chunks', url: 'https://x.test', html: huge, chunk }), ExtractionError);
+        // `runJob` also takes the pool path for a large input.
+        const big = { ...job, html: html.repeat(Math.ceil(OFF_THREAD_CHARS / html.length) + 1) };
+        assert.deepEqual(await runJob(big), runExtractJob(big));
+      } finally { await pool.close(); }
+    });
+
+    // A plain JS worker that behaves like the real one, with two switches: it
+    // can die and it can be slow. The real worker needs tsx and cheerio, and
+    // neither makes it crash on command.
+    const fakeWorker = join(dir, 'fake-worker.mjs');
+    writeFileSync(fakeWorker, `import { parentPort } from 'node:worker_threads';
+parentPort.on('message', ({ id, job }) => {
+  if (job.html === 'crash') process.exit(7);
+  if (job.html === 'slow') { const end = Date.now() + 400; while (Date.now() < end); }
+  parentPort.postMessage({ id, value: job.html });
+});`);
+    const fake = (html: string) => ({ kind: 'chunks' as const, url: 'https://x', html, chunk });
+
+    await run('A crashed extraction worker fails its item, not the process, and is replaced', async () => {
+      const pool = new ExtractPool(1, pathToFileURL(fakeWorker));
+      try {
+        const results = await Promise.allSettled([pool.run(fake('crash')), pool.run(fake('after'))]);
+        assert.equal(results[0].status, 'rejected');
+        assert((results[0] as PromiseRejectedResult).reason instanceof ExtractionError);
+        assert.match((results[0] as PromiseRejectedResult).reason.message, /extraction worker stopped.*exit 7/);
+        assert.deepEqual(results[1], { status: 'fulfilled', value: 'after' });
+        assert.equal(pool.crashes, 1);
+        assert.equal(await pool.run(fake('again')), 'again');
+      } finally { await pool.close(); }
+    });
+
+    await run('Cancelling releases the caller at once, waiting or running', async () => {
+      const pool = new ExtractPool(1, pathToFileURL(fakeWorker));
+      try {
+        await pool.run(fake('warm'));
+        const running = new AbortController();
+        const waiting = new AbortController();
+        const first = pool.run(fake('slow'), running.signal);
+        const second = pool.run(fake('never'), waiting.signal);
+        const third = pool.run(fake('third'));
+        waiting.abort(new Error('gone'));
+        await assert.rejects(second, /gone/);
+        const start = performance.now();
+        running.abort(new Error('stop'));
+        await assert.rejects(first, /stop/);
+        assert(performance.now() - start < 300, 'the running job held the caller');
+        // The dropped job never ran and the slot came back for the next one.
+        assert.equal(await third, 'third');
+        await assert.rejects(pool.run(fake('x'), AbortSignal.abort(new Error('early'))), /early/);
+      } finally { await pool.close(); }
+    });
+
+    /* ================= embed-batcher.ts / indexer.ts ================= */
+
+    await run('flushDelayMs: a full batch goes at once, a partial one waits briefly', () => {
+      assert.equal(flushDelayMs(32, 10, 32, 131072), 0);
+      assert.equal(flushDelayMs(40, 10, 32, 131072), 0);
+      assert.equal(flushDelayMs(3, 131072, 32, 131072), 0);
+      assert.equal(flushDelayMs(3, 100, 32, 131072), BATCH_WAIT_MS);
+    });
+
+    await run('indexPage fills every embedding slot for one large page', async () => {
+      // The slices of one page were awaited one after the other, so a page of
+      // hundreds of chunks never had more than one request at the model
+      // server, whatever `embedConcurrency` said.
+      let active = 0;
+      let peak = 0;
+      let calls = 0;
+      const model = http.createServer(async (req, res) => {
+        let raw = '';
+        for await (const c of req) raw += c;
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'embed' }] }));
+        const input: string[] = JSON.parse(raw).input;
+        calls++; active++; peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        active--;
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 2, 3] })) }));
+      });
+      const port = await listen(model);
+      const cfgFile = join(dir, 'config.json');
+      writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'index.db'),
+        embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
+        server: { embedConcurrency: 2, embedBatchSize: 4 } }));
+      const cfg = await loadConfig(cfgFile);
+      const store = new Store(cfg.dbPath);
+      try {
+        store.setSources(cfg.sources);
+        const html = '<main>' + Array.from({ length: 16 }, (_, i) =>
+          `<h2>Part ${i}</h2><p>Part ${i} explains one separate thing in a full sentence.</p>`).join('') + '</main>';
+        const result = await indexPage({ url: 'https://x.test/big', html, externalId: 'big' }, 'a', cfg, store);
+        assert.equal('chunks' in result && result.chunks, 16);
+        assert.equal(calls, 4);
+        assert.equal(peak, 2);
+      } finally {
+        store.close();
+        await close(model);
+      }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

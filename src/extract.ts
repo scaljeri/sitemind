@@ -1,5 +1,5 @@
 import * as cheerio from 'cheerio';
-import type { AnyNode, Element } from 'domhandler';
+import { Text, type AnyNode, type Element } from 'domhandler';
 
 export interface Block {
   /** Full heading path up to this block, e.g. ['Installation', 'Requirements']. */
@@ -106,8 +106,18 @@ const MAX_TABLE_CELLS = 100_000;
 const MAX_TABLE_CHARS = 2_000_000;
 const MAX_EXTRACTED_CHARS = 8_000_000;
 
+/**
+ * A whitespace run that contains a line break becomes that one line break.
+ *
+ * Written as `\s+` plus a check rather than the regex `\s*\n\s*`: that tried the
+ * leading `\s*` from every position of a run without a line break, which is
+ * quadratic — 20,000 em spaces in one paragraph took 4 s. `[ \t]+` has already
+ * been folded by then, so only the other `\s` characters could still form such
+ * a run, and those come straight from the uploaded body.
+ */
 function squash(text: string): string {
-  return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+  return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ')
+    .replace(/\s+/g, (run) => (run.includes('\n') ? '\n' : run)).trim();
 }
 
 /**
@@ -136,12 +146,42 @@ export function fenceCode(text: string): string {
   return `${fence}\n${text}\n${fence}`;
 }
 
+const isTag = (node: AnyNode, name: string): node is Element => node.type === 'tag' && node.tagName === name;
+
+/** Is this element a `<pre>` or inside one? Its whitespace is content then. */
+function withinPre(el: Element): boolean {
+  for (let n: AnyNode | null = el; n; n = n.parent) if (n.type === 'tag' && n.tagName === 'pre') return true;
+  return false;
+}
+
+/**
+ * The rows of this table and not of a table nested in one of its cells, in
+ * document order.
+ *
+ * A walk of our own instead of `$(table).find('tr')` plus a `closest('table')`
+ * per row: `find()` with a context sorts its result with
+ * `compareDocumentPosition`, and a `<tbody>` with 4000 rows is exactly the
+ * thousands-of-direct-siblings case where that turns quadratic. Not descending
+ * into a nested `<table>` is the same filter that `closest` was.
+ */
+function ownRows(table: Element): Element[] {
+  const rows: Element[] = [];
+  const stack: AnyNode[] = [...table.children].reverse();
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type !== 'tag' || node.tagName === 'table') continue;
+    if (node.tagName === 'tr') { rows.push(node); continue; }
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
+  }
+  return rows;
+}
+
 /** Converts a <table> to Markdown so the LLM can still see the column relations. */
 function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
   const rows: string[][] = [];
-  const sourceRows = $(table).find('tr').filter((_, tr) => $(tr).closest('table')[0] === table).toArray();
+  const sourceRows = ownRows(table);
   if (sourceRows.length > MAX_TABLE_ROWS) throw new ExtractionError('Table exceeds 10000 rows. Split the item into smaller documents.');
-  const groups = sourceRows.map(tr => $(tr).parent()[0]);
+  const groups: (AnyNode | undefined)[] = sourceRows.map(tr => tr.parent ?? undefined);
   const groupEnd = new Map<AnyNode | undefined, number>();
   groups.forEach((group, i) => groupEnd.set(group, i));
   const carried = new Map<number, { until: number; text: string }>();
@@ -159,7 +199,10 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
       countText(cell.text);
     }
     let column = 0;
-    $(tr).children('th,td').each((_, cell) => {
+    // A plain filter instead of `$(tr).children('th,td')`: that runs the
+    // selector engine and builds a Cheerio object for every row.
+    for (const cell of tr.children) {
+      if (!isTag(cell, 'th') && !isTag(cell, 'td')) continue;
       while (cells[column] !== undefined) column++;
       const span = Number($(cell).attr('colspan') ?? '1');
       const rawRows = Number($(cell).attr('rowspan') ?? '1');
@@ -182,7 +225,7 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
         if (rowSpan > 1) carried.set(at, { until: rowIndex + rowSpan - 1, text: value });
       }
       column += span;
-    });
+    }
     width = Math.max(width, cells.length);
     const expandedCells = width * (rows.length + 2);
     if (expandedCells > MAX_TABLE_CELLS || textChars + expandedCells * 6 > MAX_TABLE_CHARS) {
@@ -294,8 +337,13 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // that BM25 has to match on no longer existed. `squash` cleans the extra
   // line breaks up again, and `tableToMarkdown` turns them into spaces in cells.
   scopedFind('br').replaceWith('\n');
+  //
+  // Text nodes and a parent walk rather than `prepend('\n')` and
+  // `parents('pre')`: a string argument runs the HTML fragment parser, twice per
+  // block element, and `parents()` builds and sorts a Cheerio set. Together that
+  // was a third of the extraction time on a 4000-row table.
   scopedFind(BLOCK_ELEMENTS).each((_, el) => {
-    if (el.tagName !== 'pre' && $(el).parents('pre').length === 0) $(el).prepend('\n').append('\n');
+    if (!withinPre(el)) $(el).prepend(new Text('\n')).append(new Text('\n'));
   });
 
   // `<title>` before the body's own `<h1>`. `itemAsDocument` puts the declared
@@ -393,7 +441,7 @@ export function extractPage(url: string, html: string): ExtractedPage {
     // Confluence panels regularly render as `blockquote`, so then the chunk
     // missed its heading context and its deeplink, and the heading exception
     // to the noise floor did not apply.
-    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && $el.find('pre,table,h1,h2,h3,h4,h5,h6').length) {
+    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && hasStructure(el)) {
       stack.push(null);
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
       continue;
@@ -420,4 +468,24 @@ export function extractPage(url: string, html: string): ExtractedPage {
   flushInline();
 
   return { url, title, description, language, blocks: blocks.filter((b) => b.text.length > 1) };
+}
+
+const STRUCTURE = new Set(['pre', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+/**
+ * Does this container hold code, a table or a heading somewhere below it? The
+ * same question as `$el.find('pre,table,h1,…').length`, without the selector
+ * engine and the document-order sort of a result that is only counted.
+ */
+function hasStructure(el: Element): boolean {
+  const stack: AnyNode[] = [...el.children];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type !== 'tag') continue;
+    if (STRUCTURE.has(node.tagName)) return true;
+    // A loop and not a spread: a spread of a very wide element runs into the
+    // argument limit of `push`.
+    for (const child of node.children) stack.push(child);
+  }
+  return false;
 }

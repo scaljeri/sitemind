@@ -2,7 +2,8 @@ import type { AppConfig } from './config.js';
 import type { Store } from './store.js';
 import { indexPage, isEmpty } from './indexer.js';
 import { resolveEmbedModel } from './provider.js';
-import { itemAsDocument, itemHash, inputHash, type UploadItem } from './upload.js';
+import { itemHash, inputHash, type UploadItem } from './upload.js';
+import { runJob } from './extract-pool.js';
 import { WorkQueue } from './work-queue.js';
 
 const locks = new WeakMap<Store, Map<string, { queue: WorkQueue; users: number }>>();
@@ -73,9 +74,11 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   const fingerprint = inputHash(item);
   // Rendering and hashing only happen when they have to; see `decideReuse`.
   const { reuseHash } = decideReuse(known, item.url, fingerprint, model, force);
-  let rendered: string | null = null;
-  const document = () => (rendered ??= itemAsDocument(item));
-  const hash = reuseHash ? known!.hash! : itemHash(item, document());
+  // Rendering a large markdown body is CPU work of its own; `runJob` moves it
+  // off the main thread along with the extraction.
+  let rendered: Promise<string> | null = null;
+  const document = () => (rendered ??= runJob({ kind: 'document', item }, signal));
+  const hash = reuseHash ? known!.hash! : itemHash(item, await document());
   // A move can change both the derived title and relative links in the text.
   // Extract again in that case; indexPage reuses unchanged vectors.
   if (!force && isUnchanged(known, item.url, model, hash)) {
@@ -92,7 +95,7 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
         : { status: 'skipped' as const, reason: 'unchanged: identical content' };
     }
   }
-  const result = await indexPage({ url: item.url, html: document(), sourceUpdated: item.lastUpdated,
+  const result = await indexPage({ url: item.url, html: await document(), sourceUpdated: item.lastUpdated,
     contentHash: hash, inputHash: fingerprint, force, externalId: item.id }, source, cfg, store, signal);
   if (isEmpty(result)) return { status: 'failed' as const, reason: 'no text left in "body" after extraction' };
   return { status: known ? 'updated' as const : 'new' as const, chunks: result.chunks,

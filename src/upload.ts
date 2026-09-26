@@ -103,19 +103,33 @@ function escape(text: string): string {
  * list made `## Heading … | Done<br>Tested |` read as `html` — measured —
  * after which the headings disappeared, `heading` stayed empty and the chunker
  * cut on length instead of on section.
+ *
+ * `[^<>]*` and not `[^>]*`: with the latter every unclosed `<b` scanned on to
+ * the end of the body, so `'<b '` × 20,000 took 2.5 s — on the main thread,
+ * inside `readItems`, before a single item was answered. A tag never contains
+ * a bare `<`, so the scan may stop there.
  */
 const HTML_BLOCK =
-  /<(p|div|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|blockquote|section|article|figure|dl|dt|dd|hr)\b[^>]*>/i;
-const HTML_INLINE = /<(br|strong|em|b|i|a|code)\b[^>]*>/i;
+  /<(p|div|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|blockquote|section|article|figure|dl|dt|dd|hr)\b[^<>]*>/i;
+const HTML_INLINE = /<(br|strong|em|b|i|a|code)\b[^<>]*>/i;
 
-/** Markdown signals at the start of a line: heading, list, code block, table. */
+/**
+ * Markdown signals at the start of a line: heading, list, code block, table.
+ *
+ * Indentation and the gap after a marker are `[ \t]`, never `\s`. With `/m`
+ * a `\s*` after `^` runs across line breaks, so every line start scanned all
+ * the blank lines that followed it: `'a' + '\n'` × 20,000 + `'b'` took 5.1 s
+ * and × 80,000 took 80 s. Markdown itself only indents with spaces and tabs,
+ * and a marker followed by a line break (`#` alone, `2024.` at the end of a
+ * sentence) is not markdown — so the narrower class guesses better as well.
+ */
 const MARKDOWN_MARKERS = [
-  /^#{1,6}\s+\S/m,
-  /^\s*[-*+]\s+\S/m,
-  /^\s*\d+\.\s+\S/m,
-  /^\s*```/m,
-  /^\s*\|.*\|\s*$/m,
-  /^\s*>\s+\S/m,
+  /^#{1,6}[ \t]+\S/m,
+  /^[ \t]*[-*+][ \t]+\S/m,
+  /^[ \t]*\d+\.[ \t]+\S/m,
+  /^[ \t]*```/m,
+  /^[ \t]*\|.*\|[ \t]*$/m,
+  /^[ \t]*>[ \t]+\S/m,
 ];
 
 /**
@@ -161,9 +175,29 @@ export function detectFormat(body: string): UploadItem['format'] {
  * The warning from CLAUDE.md still applies: do not use `[\s\S]`, because then
  * the match runs over the next heading. Hence the negative lookahead for a
  * heading boundary instead of for every `<`.
+ *
+ * The regex only finds the heading; the `{#…}` at its end is taken apart in
+ * code. The whole pattern in one regex (`…*?\s*\{#…\}\s*<\/\1>`) tried the
+ * `\s*` at every position of the heading, which is quadratic in a run of
+ * whitespace: `## h` + 20,000 spaces + `q` took 0.9 s, 20,000 em spaces 2.4 s.
  */
-const HEADING_ANCHOR =
-  /<(h[1-6])>((?:(?!<\/?h[1-6][\s>])[\s\S])*?)\s*\{#([A-Za-z0-9_:.-]+)\}\s*<\/\1>/g;
+const HEADING_ELEMENT = /<(h[1-6])>((?:(?!<\/?h[1-6][\s>])[\s\S])*?)<\/\1>/g;
+const ANCHOR_ID = /^[A-Za-z0-9_:.-]+$/;
+
+/**
+ * Splits `Heading {#anchor}` into the text and the id, or `null` when the
+ * heading does not end in an anchor. Whitespace around the anchor goes, the
+ * same `\s` set as the regex used before.
+ */
+export function splitHeadingAnchor(content: string): { text: string; id: string } | null {
+  const trimmed = content.trimEnd();
+  if (!trimmed.endsWith('}')) return null;
+  const open = trimmed.lastIndexOf('{#');
+  if (open === -1) return null;
+  const id = trimmed.slice(open + 2, -1);
+  if (!ANCHOR_ID.test(id)) return null;
+  return { text: trimmed.slice(0, open).trimEnd(), id };
+}
 
 /**
  * `## Heading {#anchor}` becomes `<h2 id="anchor">Heading</h2>`, the kramdown
@@ -173,10 +207,10 @@ const HEADING_ANCHOR =
  * from "somewhere in this ticket" into a link to this comment.
  */
 export function applyHeadingAnchors(html: string): string {
-  return html.replace(
-    HEADING_ANCHOR,
-    (_m: string, tag: string, content: string, id: string) => `<${tag} id="${id}">${content}</${tag}>`,
-  );
+  return html.replace(HEADING_ELEMENT, (whole: string, tag: string, content: string) => {
+    const anchored = splitHeadingAnchor(content);
+    return anchored ? `<${tag} id="${anchored.id}">${anchored.text}</${tag}>` : whole;
+  });
 }
 
 function markdownAsHtml(text: string): string {
