@@ -360,7 +360,12 @@ fixed list of documents to address.
 `src/mcp.ts` knows no HTTP and no Fastify — it is handed the store and the
 search worker and returns an `McpServer`. That is what makes it testable without
 a running app, and what makes a move to a separate process later on a question
-of transport. The tool descriptions are in English: that is the same language
+of transport.
+
+A request that reaches the MCP transport cannot go through `app.inject`: the
+transport calls `socket.destroySoon`, which the injected socket lacks, and the
+process crashes. Requests the guard rejects never get that far, so a 401/413
+test may inject; anything that should succeed uses real HTTP. The tool descriptions are in English: that is the same language
 boundary as with the API, because an MCP client reads that text and makes its
 decisions on it.
 
@@ -965,9 +970,8 @@ start rescanned all following blank lines: `'a' + '\n'` × 80,000 took 80 s.
 in the markdown markers, `[^<>]*>` in the tag patterns, `\s+` plus a check in
 `squash`, and the `{#anchor}` split in code instead of `\s*\{#` in a regex.
 `unit-ingest.mts` pins each with a 200,000-character input under a second.
-Still open: `LINK` in `public/markdown.js` (`\[([^\]]*)\]`) is quadratic on
-`'[a'` × n — 200,000 took 172 s — and `renderMarkdown` runs on every
-markdown upload.
+The renderer in `public/markdown.js` runs on the same bodies; see "The
+markdown renderer runs on uploaded content" below.
 
 **`HEADING_ANCHOR` may contain inline markup.** With `[^<]` the match stopped at
 the first inline tag: `## Comment — **De Vries** {#comment-1}` got no `id` (so
