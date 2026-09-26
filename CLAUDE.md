@@ -46,10 +46,12 @@ pinned down nowhere at all.
 The rule is therefore: **when a decision is added, put it in a function with an
 input and an outcome, and write the test next to it.** If it belongs to a route,
 a DOM element or a class, then the decision moves out and the wiring stays
-behind. The five `tests/unit-*.mts` files are the place for it:
+behind. The `tests/unit-*.mts` files are the place for it:
 
 - `unit-script.mts` — `scripts/upload.js`
 - `unit-request.mts` — `src/request.ts`
+- `unit-ingest.mts` — the CPU side of ingesting: `detectFormat`, extraction,
+  the extraction worker pool, embed batching
 - `unit-core.mts` — the rest of `src/`
 - `unit-frontend.mts` — `public/route-state.js` and `public/view-state.js`
 - `unit-sanitize.mts` — `public/sanitize.js`, in headless Chrome
@@ -897,12 +899,24 @@ headings disappeared, `heading` stayed empty and the chunker cut on length
 instead of on section. Code is stripped first, because on a documentation site
 writing *about* `<div>` is perfectly normal.
 
+**Regexes over an uploaded body must stay linear.** They run on the main
+thread in `readItems`. `^\s*` with `/m` crosses line breaks, so every line
+start rescanned all following blank lines: `'a' + '\n'` × 80,000 took 80 s.
+`[^>]*` scanned to the end of the body for every unclosed `<b`. Hence `[ \t]`
+in the markdown markers, `[^<>]*>` in the tag patterns, `\s+` plus a check in
+`squash`, and the `{#anchor}` split in code instead of `\s*\{#` in a regex.
+`unit-ingest.mts` pins each with a 200,000-character input under a second.
+Still open: `LINK` in `public/markdown.js` (`\[([^\]]*)\]`) is quadratic on
+`'[a'` × n — 200,000 took 172 s — and `renderMarkdown` runs on every
+markdown upload.
+
 **`HEADING_ANCHOR` may contain inline markup.** With `[^<]` the match stopped at
 the first inline tag: `## Comment — **De Vries** {#comment-1}` got no `id` (so
 the citation landed on the top of the page) *and* `{#comment-1}` stayed
 literally in the heading text, and thereby ended up in `chunks.heading`, in FTS
 *and* in the embedding. The warning still holds: not `[\s\S]`, but a negative
-lookahead for a heading boundary.
+lookahead for a heading boundary. The regex (`HEADING_ELEMENT`) now only finds
+the heading; `splitHeadingAnchor()` takes the `{#…}` off its end in code.
 
 **The deduplication in `chunkPage` looks at heading *and* anchor, not just at
 text.** Headings are not a block, so two sections with the same sentence stood
@@ -946,7 +960,22 @@ Cheerio sorts that result with `compareDocumentPosition`, and that looks up, per
 node, its index in the parent's child list. Measured: 542 ms for a flat page
 with 8000 paragraphs, against 192 ms with the `scopedFind()` helper that
 searches document-wide and filters. Even a selector with zero hits cost 67 ms,
-because it is in the sorting and not in the matching.
+because it is in the sorting and not in the matching. The same goes for the
+per-element calls: `prepend('\n')` runs the fragment parser (hence domhandler
+`Text` nodes), and `parents()`, `find()` and `children(sel)` inside loops are
+replaced by plain walks over `.parent`/`.children`. Measured −30 to −46 % on a
+4000-row table, 8000 flat paragraphs and nested sections, with byte-identical
+output on every page the suite extracts.
+
+**Extraction runs in a worker pool from 16 KiB up.** `src/extract-pool.ts`;
+the pure work is `runExtractJob()` in `src/extract-job.ts`, so inline and
+worker run the same function. A 1 MiB page blocked the event loop for 740 ms
+inline; through the pool the largest delay was 21 ms. Three things to keep:
+an `ExtractionError` is serialized with a flag, because `instanceof` does not
+survive the boundary and `describeError` only shows that class to the
+uploader; a crashed worker fails its own item and is replaced, never the
+process; and cancelling a running job only releases the caller — cheerio is
+synchronous, so the answer is thrown away when it arrives.
 
 **`/api/stats` runs on the main-thread store, not via the search worker.** That
 worker handles messages strictly serially, and `detailedStats()` is a LEFT JOIN
@@ -1205,7 +1234,10 @@ in one of the two — two places that claim the same thing drift apart.
   with parallel work the completion order is not the input order.
 - `src/embed-batcher.ts` batches texts across item boundaries, at most 32 texts
   and 128 KiB. One cancelled consumer does not stop shared work for other items.
-  One 400/413/422 input is isolated via split batches.
+  One 400/413/422 input is isolated via split batches. A full batch goes at
+  once; only a partial one waits 5 ms for company (`flushDelayMs`). `indexPage`
+  hands all texts of a page over in one call — slicing them itself kept one
+  request in flight whatever `embedConcurrency` said.
 - `input_hash` is a separate, versioned transport fingerprint, alongside the
   existing content hash. Only the server computes the stored hash from a real
   upload. Checks are read-only and also compare URL, date and model. This keeps

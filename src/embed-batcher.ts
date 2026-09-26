@@ -16,6 +16,8 @@ type Entry = {
 /** Share document embeddings across item boundaries; question embeddings keep their own priority. */
 class EmbedBatcher {
   private pending: Entry[] = [];
+  /** Kept alongside `pending`, so that `schedule()` does not sum it per text. */
+  private pendingBytes = 0;
   private active = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Map<AbortSignal, { entries: Set<Entry>; abort: () => void }>();
@@ -47,7 +49,7 @@ class EmbedBatcher {
             if (entry.batch.entries.every((e) => e.settled)) entry.batch.controller.abort();
           } else {
             const at = this.pending.indexOf(entry);
-            if (at !== -1) this.pending.splice(at, 1);
+            if (at !== -1) { this.pending.splice(at, 1); this.pendingBytes -= entry.bytes; }
           }
         } };
       if (signal) {
@@ -64,19 +66,28 @@ class EmbedBatcher {
         listener.entries.add(entry);
       }
       this.pending.push(entry);
+      this.pendingBytes += entry.bytes;
       this.schedule();
     })));
   }
 
   private schedule() {
-    if (this.timer || !this.pending.length || this.active >= this.cfg.server.embedConcurrency) return;
-    // Small uploads fill one batch together too; at most 5 ms of extra waiting.
-    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, 5);
+    if (!this.pending.length || this.active >= this.cfg.server.embedConcurrency) return;
+    const wait = flushDelayMs(this.pending.length, this.pendingBytes,
+      this.cfg.server.embedBatchSize, this.cfg.server.embedBatchBytes);
+    if (wait === 0) {
+      if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+      this.flush();
+      return;
+    }
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, wait);
   }
 
   private flush() {
     while (this.pending.length && this.active < this.cfg.server.embedConcurrency) {
       const entries = takeBatch(this.pending, this.cfg.server.embedBatchSize, this.cfg.server.embedBatchBytes);
+      for (const e of entries) this.pendingBytes -= e.bytes;
       const batch = { entries, controller: new AbortController() };
       entries.forEach((e) => { e.batch = batch; });
       this.active++;
@@ -118,6 +129,22 @@ class EmbedBatcher {
       } else live.forEach((e) => e.reject(err));
     }
   }
+}
+
+/** How long a partial batch waits for company; see `flushDelayMs`. */
+export const BATCH_WAIT_MS = 5;
+
+/**
+ * How long to wait before sending what is pending: `0` when it already fills a
+ * whole batch, by count or by bytes, and a short wait otherwise so that the
+ * texts of small concurrent uploads share one request.
+ *
+ * The wait used to apply unconditionally, also after every finished batch of
+ * a page with hundreds of chunks: 5 ms of idle model server per batch, for
+ * texts that were all there already.
+ */
+export function flushDelayMs(pendingCount: number, pendingBytes: number, maxCount: number, maxBytes: number): number {
+  return pendingCount >= maxCount || pendingBytes >= maxBytes ? 0 : BATCH_WAIT_MS;
 }
 
 /** Backoff per attempt. Its length determines how often a retry happens. */

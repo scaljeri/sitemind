@@ -1,6 +1,6 @@
 import type { AppConfig } from './config.js';
-import { extractPage } from './extract.js';
-import { chunkPage, embeddableText } from './chunk.js';
+import { embeddableText } from './chunk.js';
+import { runJob } from './extract-pool.js';
 import { ModelError, resolveEmbedModel } from './provider.js';
 import { embedDocuments } from './embed-batcher.js';
 import type { Store } from './store.js';
@@ -85,8 +85,9 @@ export async function indexPage(
 ): Promise<IndexResult> {
   signal?.throwIfAborted();
   const start = Date.now();
-  const extracted = extractPage(page.url, page.html);
-  const chunks = chunkPage(extracted, cfg);
+  // Off the main thread when the page is large; see `extract-pool.ts`.
+  const { page: extracted, chunks } = await runJob(
+    { kind: 'chunks', url: page.url, html: page.html, chunk: cfg.chunk }, signal);
 
   if (!chunks.length) {
     // A failed extraction is not an order to delete. Keep the existing version;
@@ -112,18 +113,19 @@ export async function indexPage(
     if (existing) vectors[index] = existing;
     else missing.push({ index, text });
   });
-  for (let i = 0; i < missing.length; i += cfg.server.embedBatchSize) {
-    const batch = missing.slice(i, i + cfg.server.embedBatchSize);
-    const generated = await embedDocuments(cfg, batch.map((c) => c.text), signal);
-    batch.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
+  // All missing texts in one call. Slicing them here and awaiting slice after
+  // slice kept a large page at one batch in flight, while the batcher already
+  // cuts to `embedBatchSize`/`embedBatchBytes` and fills every
+  // `embedConcurrency` slot on its own.
+  if (missing.length) {
+    const generated = await embedDocuments(cfg, missing.map((c) => c.text), signal);
+    missing.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
   }
   // On a model change under the same name the dimensions can change. Never mix
   // reused old vectors with new ones in that case.
   if (missing.length && dimensionConflict(vectors, missing[0]!.index)) {
-    for (let i = 0; i < chunks.length; i += cfg.server.embedBatchSize) {
-      const generated = await embedDocuments(cfg, chunks.slice(i, i + cfg.server.embedBatchSize).map(embeddableText), signal);
-      generated.forEach((v, j) => { vectors[i + j] = v; });
-    }
+    const generated = await embedDocuments(cfg, chunks.map(embeddableText), signal);
+    generated.forEach((v, j) => { vectors[j] = v; });
     reusable.clear();
   }
   if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelError('Embedding dimensions differ within one document.');
