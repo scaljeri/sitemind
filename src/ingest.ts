@@ -19,6 +19,24 @@ export async function withItemLock<T>(store: Store, source: string, id: string, 
 }
 
 /**
+ * Raise this whenever extraction or chunking changes what the same document
+ * turns into — a new block rule in `extract.ts`, a different split in
+ * `chunk.ts`. The content hashes cover the document, not the app's reading of
+ * it, so without this bump every unchanged item is skipped forever and keeps
+ * its chunks from the old code. See `indexFingerprint`.
+ */
+export const EXTRACTOR_VERSION = 1;
+
+/**
+ * What, besides the document itself, decides the chunks of a page. Stored in
+ * `meta` by `Store.applyIndexFingerprint`; when it differs at startup, the next
+ * push re-chunks every page.
+ */
+export function indexFingerprint(chunk: AppConfig['chunk'], extractorVersion = EXTRACTOR_VERSION): string {
+  return JSON.stringify([extractorVersion, chunk.targetChars, chunk.overlapChars, chunk.minChars]);
+}
+
+/**
  * May we trust the stored content hash instead of rendering the document again?
  *
  * The same inference that `/api/upload/:source/check` already makes: an equal

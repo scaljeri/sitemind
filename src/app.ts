@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import type { AppConfig } from './config.js';
 import { Store } from './store.js';
-import { ingestItem, withItemLock } from './ingest.js';
+import { ingestItem, withItemLock, indexFingerprint } from './ingest.js';
 import { SearchWorker } from './search-worker-client.js';
 import { WorkQueue, QueueFullError } from './work-queue.js';
 import { once } from 'node:events';
@@ -51,6 +51,8 @@ export async function createApp(
   // Again on every startup, before the first request: a title you adjust in the
   // config should take effect immediately.
   store.setSources(cfg.sources);
+  // Changed chunk settings or extractor: clear the hashes so pages re-chunk.
+  store.applyIndexFingerprint(indexFingerprint(cfg.chunk));
 
   // Sources that have disappeared from the config are removed here. This is the
   // only place that wipes a whole source, so it says *what* is gone — a count
