@@ -240,7 +240,10 @@ export function mergeSection<T extends object>(base: T, override: unknown, where
     }
     return { ...base };
   }
-  const unknown = Object.keys(override).filter((k) => !(k in base));
+  // `Object.hasOwn`, not `in`: `in` walks the prototype, so `"toString"`,
+  // `"constructor"` and `"__proto__"` counted as known keys and loaded without
+  // a word.
+  const unknown = Object.keys(override).filter((k) => !Object.hasOwn(base, k));
   if (unknown.length) {
     throw new Error(
       `Unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${where}.${k}"`).join(', ')} ` +
@@ -596,17 +599,79 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     throw new Error('SITEMIND_DB_PATH is set but empty; give a file path (for example /data/index.db).');
   }
 
+  const chunk = mergeSection(DEFAULTS.chunk, raw.chunk, 'chunk', abs);
+  const search = mergeSection(DEFAULTS.search, raw.search, 'search', abs);
+  checkCrossFields(chunk, search, abs);
+
   return {
-    title: typeof raw.title === 'string' ? raw.title : DEFAULTS.title,
-    subtitle: typeof raw.subtitle === 'string' ? raw.subtitle : DEFAULTS.subtitle,
+    title: readText(raw, 'title', DEFAULTS.title, abs),
+    subtitle: readText(raw, 'subtitle', DEFAULTS.subtitle, abs),
     sources,
     chat,
     embed,
-    chunk: mergeSection(DEFAULTS.chunk, raw.chunk, 'chunk', abs),
-    search: mergeSection(DEFAULTS.search, raw.search, 'search', abs),
+    chunk,
+    search,
     server,
-    answerLanguage:
-      typeof raw.answerLanguage === 'string' ? raw.answerLanguage : DEFAULTS.answerLanguage,
-    dbPath: dbPathEnv?.trim() ?? (typeof raw.dbPath === 'string' ? raw.dbPath : DEFAULTS.dbPath),
+    answerLanguage: readText(raw, 'answerLanguage', DEFAULTS.answerLanguage, abs, true),
+    // The config value is checked even when the environment overrides it: the
+    // mistake is still in the file, and it comes back the day the variable goes.
+    dbPath: dbPathEnv?.trim() ?? readText(raw, 'dbPath', DEFAULTS.dbPath, abs, true),
   };
+}
+
+/**
+ * A top-level text field: absent means the default, anything else has to be
+ * text.
+ *
+ * These four fell back to their default on a wrong type, and silently.
+ * `"dbPath": 42` put the index back on `data/index.db` instead of on the
+ * volume — in a container a path that is gone at the next restart — and nothing
+ * said so. `nonEmpty` for the fields where "" can only be a mistake.
+ */
+export function readText(
+  raw: Record<string, unknown>,
+  key: string,
+  fallback: string,
+  source: string,
+  nonEmpty = false,
+): string {
+  const value = raw[key];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string') {
+    throw new Error(`"${key}" in ${source} must be text (got: ${JSON.stringify(value)}).`);
+  }
+  if (nonEmpty && !value.trim()) {
+    throw new Error(`"${key}" in ${source} is empty; leave it out to get the default (${JSON.stringify(fallback)}).`);
+  }
+  return value;
+}
+
+/**
+ * Relations between fields that `checkTypes` cannot see, because it looks at
+ * one field at a time.
+ *
+ * - `overlapChars` at or above `targetChars`: every chunk would be carried
+ *   almost whole into the next, and the index fills with near-duplicates that
+ *   crowd each other out of the top-K.
+ * - `topK` above `candidates`: `search()` quietly raised the candidates to
+ *   `topK`, so the configured `candidates` meant nothing — a value you set and
+ *   that does nothing is indistinguishable from a bug.
+ */
+export function checkCrossFields(
+  chunk: AppConfig['chunk'],
+  search: AppConfig['search'],
+  source: string,
+): void {
+  if (chunk.overlapChars >= chunk.targetChars) {
+    throw new Error(
+      `chunk.overlapChars (${chunk.overlapChars}) in ${source} must be smaller than chunk.targetChars ` +
+        `(${chunk.targetChars}); otherwise every chunk repeats nearly all of the previous one.`,
+    );
+  }
+  if (search.topK > search.candidates) {
+    throw new Error(
+      `search.topK (${search.topK}) in ${source} must not exceed search.candidates (${search.candidates}): ` +
+        'the top-K is chosen from the candidates. Raise candidates or lower topK.',
+    );
+  }
 }

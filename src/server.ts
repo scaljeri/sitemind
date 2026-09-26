@@ -1,6 +1,7 @@
 import { loadConfig, readEnv } from './config.js';
 import { createApp } from './app.js';
 import { readPort, machineBanner } from './request.js';
+import { createShutdown } from './shutdown.js';
 
 try { process.loadEnvFile?.('.env'); } catch { /* Environment variables stay authoritative. */ }
 const cfg = await loadConfig(readEnv('CONFIG') ?? 'sitemind.config.json');
@@ -26,52 +27,53 @@ try {
  * never ran and the WAL was never checkpointed. Same reasoning as for
  * `connectModels()` below; `createApp` is now the slower of the two.
  *
- * `process.on` with a latch rather than `process.once`: after `once` fires, the
- * listener is gone and a second Ctrl+C — pressed because shutdown takes a
- * moment — hits the default disposition and kills the process mid-close.
+ * A signal during `createApp` waits for it to finish and then closes properly;
+ * the logic is in `createShutdown`. A second signal exits at once with 130:
+ * `process.on` rather than `process.once`, so that second Ctrl+C is ours to
+ * handle and not the default disposition's.
  */
-let shuttingDown = false;
-let started: { app: { close(): Promise<unknown> }; machine: { close(): Promise<unknown> } | null } | null = null;
+const shutdown = createShutdown((code) => process.exit(code));
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    // The machine port closes first: `app.close()` runs the onClose hook that
-    // shuts the store, and an upload arriving after that writes into a database
-    // that is already gone.
-    void (started?.machine ? started.machine.close() : Promise.resolve())
-      .then(() => started?.app.close())
-      .then(() => process.exit(0), (err: Error) => {
-        console.error(`  ⚠️  Shutting down failed: ${err.message}`);
-        process.exit(1);
-      });
-  });
+  process.on(signal, () => shutdown.onSignal());
 }
 
-const { app, machine, connectModels } = await createApp(
+const startup = createApp(
   cfg,
   readEnv('ACCESS_TOKEN') ?? null,
   mcpToken,
   machinePort,
 );
+shutdown.starting(startup);
+const { app, machine, connectModels } = await startup;
 
-started = { app, machine };
+// A signal that came in during startup is closing the app right now; listening
+// on a closed instance would only throw, and the handler exits when it is done.
+let listening = false;
+try {
+  if (!shutdown.requested) {
+    await app.listen({ port: cfg.server.port, host: cfg.server.host });
+    console.log(`\n  ${cfg.title} → http://${cfg.server.host}:${cfg.server.port}`);
 
-await app.listen({ port: cfg.server.port, host: cfg.server.host });
-console.log(`\n  ${cfg.title} → http://${cfg.server.host}:${cfg.server.port}`);
-
-if (machine) {
-  await machine.listen({ port: machinePort!, host: cfg.server.host });
-  console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readEnv('ACCESS_TOKEN')), Boolean(mcpToken)));
+    if (machine && !shutdown.requested) {
+      await machine.listen({ port: machinePort!, host: cfg.server.host });
+      console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readEnv('ACCESS_TOKEN')), Boolean(mcpToken)));
+    }
+    listening = !shutdown.requested;
+  }
+} catch (err) {
+  // The same race one step later: a signal during `listen`.
+  if (!shutdown.requested) throw err;
 }
-if (mcpToken && !machine) console.log(`  MCP → POST /mcp on the same port`);
-console.log('');
+if (listening) {
+  if (mcpToken && !machine) console.log(`  MCP → POST /mcp on the same port`);
+  console.log('');
 
-// Not `await`: the server is already listening, and a rejection at this top
-// level is an unhandledRejection that ends the process without the onClose hook
-// running — so without `store.close()` and without a checkpointed WAL.
-// `connectModels` already catches and schedules a retry itself; this is the last
-// safety net.
-void connectModels().catch((err: Error) => {
-  console.error(`\n  ⚠️  The connection to the model server failed: ${err.message}\n      The site stays reachable.\n`);
-});
+  // Not `await`: the server is already listening, and a rejection at this top
+  // level is an unhandledRejection that ends the process without the onClose hook
+  // running — so without `store.close()` and without a checkpointed WAL.
+  // `connectModels` already catches and schedules a retry itself; this is the last
+  // safety net.
+  void connectModels().catch((err: Error) => {
+    console.error(`\n  ⚠️  The connection to the model server failed: ${err.message}\n      The site stays reachable.\n`);
+  });
+}

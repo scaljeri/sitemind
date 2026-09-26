@@ -14,7 +14,8 @@ import { looksLikeSystemRoleError, modelAvailable } from '../src/provider.js';
 import { isExhausted, passageKey, rrfFuse } from '../src/search.js';
 import { cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild } from '../src/store.js';
 import { restartDecision } from '../src/search-worker-client.js';
-import { checkTypes, readSources, mergeSection, normalizeHost } from '../src/config.js';
+import { checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields } from '../src/config.js';
+import { createShutdown } from '../src/shutdown.js';
 import { applyHeadingAnchors } from '../src/upload.js';
 import { splitOversized } from '../src/chunk.js';
 import { fenceCode } from '../src/extract.js';
@@ -456,6 +457,93 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.throws(() => checkTypes({ topK: 8 }, { topK: 8.5 }, 'search', 'x'), /must be a whole number/);
     assert.throws(() => checkTypes({ minVectorScore: 0.35 }, { minVectorScore: 2 }, 'search', 'x'), /must lie between 0 and 1/);
     assert.doesNotThrow(() => checkTypes({ minScore: 0.01 }, { minScore: 0.5 }, 'search', 'x'));
+  });
+
+  await run('mergeSection: a prototype key is an unknown key, not a known one', () => {
+    // `k in base` walks the prototype, so `toString` and `constructor` loaded
+    // without a word. `__proto__` as JSON.parse makes it: an own property.
+    for (const key of ['toString', 'constructor', 'hasOwnProperty', '__proto__']) {
+      const override = JSON.parse(`{"${key}": 1}`);
+      assert.throws(() => mergeSection({ topK: 8 }, override, 'search', 'x'),
+        new RegExp(`Unknown key "search\\.${key}"`), key);
+    }
+    assert.deepEqual(mergeSection({ topK: 8 }, { topK: 5 }, 'search', 'x'), { topK: 5 });
+  });
+
+  await run('readText: a wrong-typed dbPath, title, subtitle or answerLanguage is an error, not the default', () => {
+    // `"dbPath": 42` silently put the index back on data/index.db instead of on
+    // the volume, where it is gone at the next container restart.
+    for (const key of ['dbPath', 'title', 'subtitle', 'answerLanguage']) {
+      assert.throws(() => readText({ [key]: 42 }, key, 'default', 'cfg.json'),
+        new RegExp(`"${key}" in cfg\\.json must be text \\(got: 42\\)`), key);
+      assert.throws(() => readText({ [key]: null }, key, 'default', 'cfg.json'), /must be text/, key);
+    }
+    assert.equal(readText({}, 'dbPath', 'data/index.db', 'x'), 'data/index.db');
+    assert.equal(readText({ title: 'Docs' }, 'title', 'SiteMind', 'x'), 'Docs');
+    assert.equal(readText({ subtitle: '' }, 'subtitle', 'Ask', 'x'), '');
+    assert.throws(() => readText({ dbPath: ' ' }, 'dbPath', 'data/index.db', 'x', true), /"dbPath" in x is empty/);
+  });
+
+  await run('checkCrossFields: overlap below the chunk size, topK within the candidates', () => {
+    const chunk = { targetChars: 1400, overlapChars: 200, minChars: 120 };
+    const search = { candidates: 60, topK: 8 } as Parameters<typeof checkCrossFields>[1];
+    assert.doesNotThrow(() => checkCrossFields(chunk, search, 'x'));
+    assert.doesNotThrow(() => checkCrossFields(chunk, { ...search, topK: 60 }, 'x'));
+    assert.throws(() => checkCrossFields({ ...chunk, overlapChars: 1400 }, search, 'x'),
+      /chunk\.overlapChars \(1400\) in x must be smaller than chunk\.targetChars \(1400\)/);
+    assert.throws(() => checkCrossFields(chunk, { ...search, topK: 61 }, 'x'),
+      /search\.topK \(61\) in x must not exceed search\.candidates \(60\)/);
+  });
+
+  /* ================= shutdown.ts ================= */
+
+  /** A closable that records when it was closed. */
+  const closable = (log: string[], name: string) => ({ close: async () => { log.push(name); } });
+
+  await run('createShutdown: a signal during startup waits for it and then closes the store', async () => {
+    // A signal while `createApp` ran found nothing to close and exited on the
+    // spot, with the store open and the WAL not checkpointed.
+    const log: string[] = [];
+    const exits: number[] = [];
+    const shutdown = createShutdown((code) => { exits.push(code); log.push(`exit ${code}`); }, () => {});
+    let finish!: () => void;
+    shutdown.starting(new Promise((resolve) => {
+      finish = () => resolve({ app: closable(log, 'app'), machine: closable(log, 'machine') });
+    }));
+    shutdown.onSignal();
+    assert.equal(shutdown.requested, true);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(exits, [], 'exited before startup reached a closable state');
+    finish();
+    for (let i = 0; i < 10 && !exits.length; i++) await new Promise((r) => setImmediate(r));
+    // Machine port first: `app.close()` closes the store.
+    assert.deepEqual(log, ['machine', 'app', 'exit 0']);
+  });
+
+  await run('createShutdown: a second signal forces exit 130', async () => {
+    const exits: number[] = [];
+    const shutdown = createShutdown((code) => exits.push(code), () => {});
+    shutdown.starting(new Promise(() => {}));
+    shutdown.onSignal();
+    shutdown.onSignal();
+    assert.deepEqual(exits, [130]);
+  });
+
+  await run('createShutdown: a failed startup or a failed close still exits', async () => {
+    const exits: number[] = [];
+    const failed = createShutdown((code) => exits.push(code), () => {});
+    failed.starting(Promise.reject(new Error('store locked')));
+    failed.onSignal();
+    for (let i = 0; i < 10 && !exits.length; i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(exits, [0]);
+
+    const reports: string[] = [];
+    const broken = createShutdown((code) => exits.push(code), (m) => reports.push(m));
+    broken.starting(Promise.resolve({ app: { close: () => Promise.reject(new Error('busy')) }, machine: null }));
+    broken.onSignal();
+    for (let i = 0; i < 10 && exits.length < 2; i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(exits, [0, 1]);
+    assert.match(reports[0]!, /Shutting down failed: busy/);
   });
 
   await run('readSources: a valid list comes back trimmed', () => {

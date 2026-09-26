@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
-import { joinChunks } from '../src/mcp.js';
+import { joinChunks, longestOverlap } from '../src/mcp.js';
 import { type Check, runner, listen, close, fakeModel } from './harness.mjs';
 
 interface RpcResponse {
@@ -409,6 +409,69 @@ export async function testMcp(check: Check): Promise<void> {
         '### Deadlines\n\nOne\n\nTwo',
       );
     });
+
+    await run('joinChunks: the linear version gives the same page as the quadratic one', () => {
+      // Same output as the original on the fixtures above and on generated
+      // pages with real overlap, section changes and chunks without overlap.
+      const fixtures: { heading?: string; text: string }[][] = [
+        [{ text: 'One two three' }, { text: 'two three four' }],
+        [{ text: 'Cat' }, { text: 'Dog' }],
+        [],
+        [{ text: '  Only this  ' }],
+        [{ heading: 'Leave › Deadlines', text: 'One' }, { heading: 'Leave › Deadlines', text: 'Two' }],
+        [{ heading: 'A', text: 'x y' }, { heading: 'B', text: 'y z' }, { heading: 'B', text: 'y z w' }],
+      ];
+      let seed = 7;
+      const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const word = () => Math.floor(random() * 1e9).toString(36);
+      for (let page = 0; page < 20; page++) {
+        const chunks: { heading?: string; text: string }[] = [];
+        let tail = '';
+        for (let i = 0; i < 60; i++) {
+          let text = Array.from({ length: 150 }, word).join(' ').slice(0, 1400);
+          if (tail && random() < 0.7) text = tail + text.slice(200);
+          tail = text.slice(-200);
+          chunks.push({ heading: i % 17 ? (i > 17 ? 'Guide › Setup' : '') : `Guide › Part ${i}`, text });
+        }
+        fixtures.push(chunks);
+      }
+      for (const chunks of fixtures) {
+        assert.equal(joinChunks(chunks), quadraticJoin(chunks));
+      }
+    });
+
+    await run('longestOverlap: agrees with trying every length', () => {
+      // A two-letter alphabet is where a failure function goes wrong: lots of
+      // partial matches that have to fall back.
+      let seed = 11;
+      const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const text = () => Array.from({ length: Math.floor(random() * 12) }, () => (random() < 0.5 ? 'a' : 'b')).join('');
+      for (let i = 0; i < 3000; i++) {
+        const previous = text(), next = text();
+        let expected = 0;
+        for (let n = Math.min(previous.length, next.length); n > 0; n--) {
+          if (previous.endsWith(next.slice(0, n))) { expected = n; break; }
+        }
+        assert.equal(longestOverlap(previous, next), expected, `${JSON.stringify(previous)} + ${JSON.stringify(next)}`);
+      }
+    });
+
+    await run('joinChunks: 5000 chunks join in bounded time, repetitive text included', () => {
+      // `out += …; out.endsWith(…)` flattened the string on every chunk: 5000
+      // chunks took 7-9 s on the main thread, reachable with the read-only
+      // MCP token. One sentence repeated is the worst case for trying every
+      // overlap length (1.5 s even without the string building); linear it is
+      // tens of milliseconds, and the bound leaves room for a busy machine.
+      const chunks = Array.from({ length: 5000 }, (_, i) => ({
+        heading: i % 50 ? '' : `Part › ${i}`,
+        text: `${'lorem ipsum dolor sit amet '.repeat(50)}${i}`,
+      }));
+      const started = performance.now();
+      const page = joinChunks(chunks);
+      const ms = performance.now() - started;
+      assert(page.length > 5000 * 1300, 'the page came out too short');
+      assert(ms < 2000, `joinChunks took ${Math.round(ms)} ms for 5000 chunks`);
+    });
   } finally {
     await app.close();
     await close(model);
@@ -472,4 +535,30 @@ async function freePort(): Promise<number> {
 async function listenFastify(app: { listen(o: { port: number; host: string }): Promise<string>; server: http.Server }): Promise<number> {
   await app.listen({ port: 0, host: '127.0.0.1' });
   return (app.server.address() as { port: number }).port;
+}
+
+/**
+ * `joinChunks` as it was before it went linear: the reference the new version
+ * has to match. Quadratic, so only for small fixtures.
+ */
+function quadraticJoin(chunks: { heading?: string; text: string }[]): string {
+  let out = '';
+  let previousHeading: string | null = null;
+  for (const { heading, text } of chunks) {
+    const currentHeading = heading || '';
+    if (currentHeading && currentHeading !== previousHeading) {
+      const path = currentHeading.split(' › ');
+      out += `${out ? '\n\n' : ''}${'#'.repeat(Math.min(path.length + 1, 6))} ${path[path.length - 1]}\n\n${text}`;
+    } else if (!out) {
+      out = text;
+    } else {
+      let overlap = 0;
+      for (let n = Math.min(out.length, text.length); n > 0; n--) {
+        if (out.endsWith(text.slice(0, n))) { overlap = n; break; }
+      }
+      out += overlap > 0 ? text.slice(overlap) : `\n\n${text}`;
+    }
+    previousHeading = currentHeading;
+  }
+  return out.trim();
 }

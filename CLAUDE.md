@@ -356,6 +356,15 @@ on the instance as well. A missing `content-length` now costs the worst case
 rather than nothing: `transfer-encoding: chunked` announced zero and defeated
 the very counter it fed.
 
+That applies to *every* token check, and it was fixed for uploads only at
+first: the `/mcp` guard stayed in `preHandler` (a broken body without a token
+got 400 instead of 401, and `/mcp` bypassed the admission counter), and
+`/api/ollama/reconnect` checked its token inside the handler. Both are in
+`onRequest` now — one hook in `machineRoutes` decides via `machineGuard()` which
+of the two tokens a routed path needs and charges the counter for `/mcp` as
+well; reconnect has a route-level `onRequest`. There is a test per route that
+sends a broken body without a token and demands 401.
+
 **We are on MCP SDK v2, and the installed `mcp-builder` skill is not.** This
 repository uses `@modelcontextprotocol/server` and `@modelcontextprotocol/node`
 at 2.1.0. The Node guide in `.claude/skills/mcp-builder/reference/node_mcp_server.md`
@@ -378,6 +387,15 @@ them. The heading is *not* in `chunk.text` but in a field of its own — forget 
 and a page comes back as one block of paragraphs with no way to see where a
 section begins. There is a test on both.
 
+It has to stay linear, because the read token reaches it. `out += …` followed by
+`out.endsWith(…)` flattened the string per chunk, and trying every overlap
+length is quadratic per chunk on repetitive text: 5000 chunks took 7-9 s on the
+main thread. Parts go in an array joined once, and `longestOverlap()` finds the
+overlap against the previous chunk's text with a KMP failure function — no cap
+tied to `chunk.overlapChars`, because a cap misses real overlaps once that
+setting changes after indexing (and the chunker's overlap can reach almost four
+times it). The test compares against the old implementation.
+
 **The machine side is a plugin, not a separate file.** `/api/upload/*` and
 `/mcp` sit in `machineRoutes` in `src/app.ts` and are registered either on the
 main app or on a second Fastify instance, depending on `SITEMIND_MCP_PORT`. The
@@ -387,6 +405,11 @@ set both routes are *away* from the website port and the website is *away* from
 the second one — there is a test on both directions. Register on `scope` inside
 that plugin and not on `app`, otherwise everything lands on the main port after
 all and the variable silently does nothing.
+
+Both instances are built from `instanceOptions()` and both register the
+`securityHeaders` plugin. The machine instance used to have options of its own
+that had fallen behind — no request or connection timeout, no security headers —
+on exactly the port that takes the uploads. Do not give it a copy again.
 
 At shutdown the machine port closes *first*: `app.close()` runs the onClose hook
 that closes the store, and an upload that comes in at that moment writes into a
@@ -469,10 +492,14 @@ attempts of two minutes is six minutes on one item that probably is not coming
 back, and there is no need either: the next run compares again against what is
 there. A timeout on a batch can mean that some items have already been stored.
 
-**`bodyLimit` is set to 8 MB and that is a choice, not an inheritance.** Fastify
-allows 1 MB by default; a long Confluence page reaches that and then got a bare
-`Payload Too Large` back. The uploader now translates a 413 into a message that
-says what you can do about it.
+**`bodyLimit` is `maxUploadBytes` per route, not per instance.** Fastify allows
+1 MB by default; a long Confluence page reaches that and then got a bare
+`Payload Too Large` back, so the upload POST routes (`/api/upload/:source` and
+`/check`) and `/mcp` get `maxUploadBytes` (8 MB by default). Everything else
+keeps the 1 MB default: set on the instance, the 8 MB applied to every route
+including 404s on the public port, so any anonymous client could make it buffer
+8 MB. The uploader translates a 413 into a message that says what you can do
+about it.
 
 **The address of the app has to be http or https.** `new URL('localhost:4173')`
 simply parses — the scheme then becomes `localhost:` — and that is exactly the
@@ -544,6 +571,13 @@ takes minutes. If they came after it, Ctrl+C during that whole window would get
 Node's default behavior: `store.close()` then does not run and the WAL is not
 checkpointed. Do not put anything between `app.listen()` and that loop that can
 wait.
+
+The handlers also come before `createApp`, and a signal during `createApp` must
+*wait* for it: it opens the store, and exiting on the spot left that store open
+with its WAL not checkpointed. `createShutdown()` in `src/shutdown.ts` holds the
+startup promise, closes machine port then app once it resolves, and does not
+start listening after a signal. A second signal exits at once with 130 — that
+is someone who does not want to wait, and it may leave a WAL behind.
 
 For the same reason the `Dockerfile` starts `tsx` as PID 1 and **not**
 `npm start`. Measured with `docker stop` (SIGTERM): via npm the WAL stayed
@@ -873,6 +907,19 @@ nothing. `"serach": { "topK": 20 }` loaded without a word, and `"dbpath"` with a
 lowercase p silently put the index back on the default path instead of on the
 volume.
 
+The same silence had three more doors. `mergeSection` tested `k in base`, which
+walks the prototype, so `"toString"` or `"constructor"` counted as known — it is
+`Object.hasOwn` now. The top-level text fields (`dbPath`, `title`, `subtitle`,
+`answerLanguage`) fell back to their default on a wrong type; `readText()` makes
+that an error. And `checkCrossFields()` refuses `chunk.overlapChars >=
+chunk.targetChars` and `search.topK > search.candidates`, relations that
+`checkTypes` cannot see because it looks at one field at a time.
+
+**Errors become replies in one place.** `errorReply()` in `src/request.ts` maps
+an error to status, headers and the visitor-safe body. The mapping was written
+out four times in `app.ts` and had drifted: DELETE and `/api/search` sent their
+429 without `Retry-After`. Routes call `sendError()` and nothing else.
+
 **The dimension of the embedding model is pinned down in `meta`.**
 `pages.embed_model` is a *name*, and that does not change when the model
 underneath it *does* change. If a build with 768 dimensions arrives under the
@@ -927,8 +974,8 @@ then does `close` fire and only then does `clientAbort` stop the work behind it.
 **Upload bytes are bounded before reading.** The queue bounds the *work*; the
 429 only came after buffering and parsing the body. With four concurrent uploads
 plus sixteen waiting, twenty requests of `maxUploadBytes` could be inside the
-app at the same time. The `onRequest` hook counts the announced bytes;
-`bodyLimit` remains the hard limit per request.
+app at the same time. The `onRequest` hook counts the announced bytes, for the
+upload routes and `/mcp` alike; `bodyLimit` remains the hard limit per request.
 
 **The system role is not universal.** Gemma-style chat templates reject it with
 HTTP 400 from inside the Jinja template. `provider.ts` tries it once, and after
