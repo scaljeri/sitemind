@@ -54,7 +54,8 @@ behind. The `tests/unit-*.mts` files are the place for it:
   the extraction worker pool, embed batching
 - `unit-core.mts` — the rest of `src/`
 - `unit-frontend.mts` — `public/route-state.js` and `public/view-state.js`
-- `unit-sanitize.mts` — `public/sanitize.js`, in headless Chrome
+- `unit-sanitize.mts` — `public/sanitize.js` and `public/dom-patch.js`, in
+  headless Chrome
 
 **`src/request.ts` is the request logic without Fastify.** What a `?q=`, a
 `?sources=`, an `Authorization` header and an error mean lives there, pure and
@@ -264,9 +265,10 @@ text` as plain text. What a
   here; so a comment that says "step [2]" does not become a link. Markdown has
   no id on a heading, and that is exactly what turns a citation of "somewhere in
   this ticket" into a link to *this* comment. Hence `## Comment — X
-  {#comment-88530}`, the kramdown notation. Watch the `HEADING_ANCHOR` regex: it
-  has to use `[^<]` and not `[\s\S]`, otherwise it runs past the next heading
-  and the anchor lands on the wrong chunk.
+  {#comment-88530}`, the kramdown notation. Watch the heading regex in
+  `applyHeadingAnchors`: it must not use `[\s\S]`, otherwise it runs past the
+  next heading and the anchor lands on the wrong chunk (see "`HEADING_ANCHOR`
+  may contain inline markup" below).
 - A `lastUpdated` that cannot be parsed is an **error** and does not silently
   become zero: zero is 1 January 1970 and pushes the item as far down as it can
   go.
@@ -487,6 +489,14 @@ on a progress bar, without a single figure about what had landed. Now one
 `Interrupted in Ns: … · N item(s) handled, M not sent`, exit code 130.
 Deliberately no local state: the database is the state and a repeated run skips
 whatever is there.
+
+**An app that stops answering ends the run.** Each batch retries for about
+twelve seconds before its items count as failed, so 200,000 items against an
+app that is down made some three hours of failures. After three batches in a
+row without any HTTP response (`reachability()`; an error status or a timeout
+resets the count, because then the app *is* there) reading stops, what is in
+flight settles, and the closing line says `App unreachable at <base>` with the
+count not sent; exit code 1.
 
 **Every request has a deadline.** `AbortSignal.timeout`, 120s by default,
 adjustable with `--timeout` or `SITEMIND_TIMEOUT_MS`. Without a deadline the
@@ -918,6 +928,25 @@ literally in the heading text, and thereby ended up in `chunks.heading`, in FTS
 lookahead for a heading boundary. The regex (`HEADING_ELEMENT`) now only finds
 the heading; `splitHeadingAnchor()` takes the `{#…}` off its end in code.
 
+**The markdown renderer runs on uploaded content, so it has to be linear.**
+`public/markdown.js` is also the upload path's renderer, and five of its
+patterns were quadratic on input anyone with the upload token can send:
+the `**` regex on unclosed openers (8,000: 0.3 s), the link regex on a run of
+`[` (16,000: 0.5 s), the table-separator regex on a long dash run (20,000:
+1.9 s), the fence search from every unclosed ``` (8,000: 1.6 s), and the
+`\s*\{#` in the old one-regex `HEADING_ANCHOR` on a run of spaces (20,000:
+0.9 s). The first two are scanners now that reproduce the regexes exactly
+(fuzzed against the old output, 300,000 inputs, no difference); the anchor
+comes off the trimmed heading in a second step. `tests/unit-frontend.mts` and
+`tests/unit-core.mts` run each case with a time bound. Before adding a regex
+there, try it on 20,000 repetitions of its own prefix without the rest.
+
+**`renderMarkdown(text, n, { streaming: true })` is for the UI's in-between
+renders only.** There an unclosed fence runs to the end as `<pre>`: rendered
+literally, a code block still being typed showed `# comment` as a heading and
+`[2]` as a chip, then jumped. The final render in `finish()` and the upload
+path leave the option out and keep the literal rule for a stray fence.
+
 **The deduplication in `chunkPage` looks at heading *and* anchor, not just at
 text.** Headings are not a block, so two sections with the same sentence stood
 right next to each other in `page.blocks`. Measured: "Windows → Not supported"
@@ -1106,6 +1135,21 @@ paths on temporary data.
   config and the status were on their way, and the question would only be sent
   afterwards. `ask()` does not need the config — that only fills in the model
   name.
+- **A streaming answer is patched into the page, not replaced.** Replacing the
+  subtree on every render cost 133 ms for an 18 KB page answer and 56 ms for 7
+  KB of markdown on the Pi 5, mostly layout of unchanged nodes;
+  `patchChildren()` in `public/dom-patch.js` keeps equal nodes and patches
+  text from the first differing character, measured 23–40 ms and 8–9 ms. Two
+  rules follow. Set anything the final nodes carry (the citation
+  `aria-label`s) on the detached fragment *before* patching, or every chip
+  differs from its fresh copy and is replaced each time. And scope queries to
+  the answer container, not `document`. The render interval is
+  `renderDelay()`: at least 100 ms, otherwise four times the last render.
+- **The status poll is skipped in a hidden tab and never runs twice at once.**
+  `visibilitychange` refreshes when the tab comes back; a stream error and the
+  Reconnect button force a poll. Every `fetch` whose body becomes state goes
+  through `readJson()`, which throws on a non-OK status: a 500 from
+  `/api/stats` used to leave the sheet blank with an unhandled rejection.
 - **The frontend has no build and therefore no typecheck.** If you rename a field
   in `state`, nothing notices. That is how the copy button copied `undefined`
   for months (`state.markdown` no longer existed, it had become `state.raw`).
@@ -1151,7 +1195,14 @@ paths on temporary data.
   The upload bar counts completed items, errors included, and shows a percentage
   and `(processed out of total)`. Below it are the four status counters, fixed in
   alignment. Individual item lines only with `--verbose`; error details stay in
-  the final result. Redirected output uses no cursor codes.
+  the final result. Redirected output uses no cursor codes, and writes a
+  snapshot every 10 seconds or every 5% of the total, whichever comes first
+  (`snapshotDue()`); once a second made 3,600 lines per hour of upload.
+
+  Batch sizing uses the byte count the JSON scanner already has (`frame.bytes`),
+  and an item is serialised once, when its batch is sent. The count is of the
+  file's text, so indentation makes it a little high and a `--format` default a
+  little low; a batch that is too large still comes back as a 413 and is split.
 
   FIFOs and other streams are not opened up front: they would block the counting
   phase or consume content. Their total is unknown until they have been read. The

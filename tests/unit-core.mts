@@ -587,6 +587,23 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(applyHeadingAnchors('<p>Leave {#this} alone</p>'), '<p>Leave {#this} alone</p>');
   });
 
+  await run('applyHeadingAnchors: whitespace around the anchor goes, whatever the kind', () => {
+    assert.equal(applyHeadingAnchors('<h3>A \t\n{#x}  </h3>'), '<h3 id="x">A</h3>');
+    assert.equal(applyHeadingAnchors('<h2>{#only}</h2>'), '<h2 id="only"></h2>');
+    // Only the last anchor counts; an earlier one is heading text.
+    assert.equal(applyHeadingAnchors('<h2>A {#x} {#y}</h2>'), '<h2 id="y">A {#x}</h2>');
+  });
+
+  await run('applyHeadingAnchors: a long run of spaces in a heading is not quadratic', () => {
+    // `(…)*?\s*\{#` tried the `\s*` from every position in the run: 20,000
+    // spaces took 0.9 s, 40,000 about four times that — on uploaded content.
+    const html = `<h2>a${' '.repeat(40_000)}b</h2>`.repeat(3);
+    const started = performance.now();
+    assert.equal(applyHeadingAnchors(html), html);
+    const ms = performance.now() - started;
+    assert(ms < 250, `took ${ms.toFixed(0)} ms`);
+  });
+
   /* ================= chunk.ts ================= */
 
   const block = (text: string, extra: Record<string, unknown> = {}) => ({
