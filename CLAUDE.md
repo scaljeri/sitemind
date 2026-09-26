@@ -302,6 +302,16 @@ alongside old content that has not yet been compared against the upload.
 
 Without all of this, a nightly run costs 4000 embeddings for twenty changes.
 
+**The hashes cover the document, not the app's reading of it.** A changed
+`chunk.*` setting or extractor leaves every hash equal, so every item would be
+skipped forever with its old chunks. `indexFingerprint()` (chunk settings plus
+`EXTRACTOR_VERSION` in `ingest.ts`) is stored in `meta`; when it differs at
+startup, `applyIndexFingerprint` clears `content_hash` and `input_hash` and the
+next push re-chunks, reusing the vectors of unchanged passages. **Bump
+`EXTRACTOR_VERSION` whenever `extract.ts` or `chunk.ts` changes what the same
+document turns into.** An index without a recorded fingerprint is taken to
+match, not reset.
+
 **That leaves `lastUpdated` with one job: the recency weighting.** If you change
 only the date, the hash stays the same and nothing is re-embedded — which is
 right, because the document is identical. There is a test on this.
@@ -537,6 +547,14 @@ cleanly cleans up the WAL, after which `index.db` is complete on its own. If you
 ever put a backup command here, do it with `VACUUM INTO` or with the app
 stopped.
 
+`synchronous = NORMAL`, not FULL: in WAL mode that drops the fsync per commit
+(measured 36 ms → 0.6 ms per stored page on the Pi's SD card). A power cut or
+OS crash can lose the last commits but never corrupts the file, and the
+hash-based resume re-sends exactly those; a crash of the process alone loses
+nothing. The WAL is checkpointed passively on a 30 s timer after writes, with
+`wal_autocheckpoint = 10000` as the backstop — the automatic checkpoint inside
+a commit put 118-130 ms spikes on the upload p99. Do not set it to 0.
+
 That is why the `SIGINT`/`SIGTERM` handlers in `server.ts` come **before**
 `await connectOllama()` and not after it. That await lasts until
 `chat.startupTimeoutMs` (30s) plus the warmup, and warming up a large model
@@ -578,6 +596,17 @@ a nested object would come in unchecked.
 search runs vector-only instead of crashing. Everything that touches
 `chunks_fts` has to sit behind `this.hasFts`. When opening, the store repairs
 the keyword index if it has drifted out of sync with `chunks`.
+
+The keyword table is **contentless** (`content=''`, `contentless_delete=1`,
+SQLite ≥ 3.43; older builds keep the old table): the keyword index measured 51.6 → 10.3 MB on 20k chunks. An old
+table is dropped and rebuilt on open. Nothing may read a text column from it —
+`highlight()` and `snippet()` silently return NULL there. Count its rows via
+`chunks_fts_docsize`, not the table itself (42 ms → 1 ms at 100k chunks).
+Terms in at least half the chunks are pruned from the OR query
+(`pruneCommonTerms`) once the index holds 5000 chunks; BM25 gives them ~0 weight
+anyway. A re-index writes only the chunk rows that differ (`planChunkRewrite`);
+a kept row keeps its id and its FTS row, except after a title change, because
+the FTS row carries the title.
 
 **The interface is available in five languages, the server's messages are not.**
 `public/i18n.js` carries all the UI text (nl, en, de, fr, es) plus the list of

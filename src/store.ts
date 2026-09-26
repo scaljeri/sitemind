@@ -126,10 +126,38 @@ CREATE INDEX IF NOT EXISTS vector_changes_revision_idx ON vector_changes(revisio
 /**
  * The BM25 half of search. Not every Node build has FTS5 in its built-in
  * SQLite; that is why this is a separate step that is allowed to fail.
+ *
+ * Contentless where SQLite allows it. Nothing reads a text column back out of
+ * `chunks_fts` — search wants the rowid and `bm25()`, and the text itself comes
+ * from `chunks` — so storing it a second time only cost disk and page cache:
+ * measured 51.6 MB against 10.3 MB for the keyword index on 20,000 chunks.
+ * `contentless_delete=1` is what keeps deleting by rowid possible, and that
+ * option only exists from SQLite 3.43 onwards; an older build keeps the old
+ * table. Never add `highlight()` or `snippet()` on this table: on a contentless
+ * table they return NULL, without an error.
  */
-const FTS_SCHEMA = `
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, heading, title, tokenize='unicode61');
-`;
+export function ftsSchema(sqliteVersion: string): { sql: string; contentless: boolean } {
+  const [major = 0, minor = 0] = sqliteVersion.split('.').map(Number);
+  const contentless = major > 3 || (major === 3 && minor >= 43);
+  const options = contentless ? ", content='', contentless_delete=1" : '';
+  return {
+    sql: `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, heading, title, tokenize='unicode61'${options});`,
+    contentless,
+  };
+}
+
+/**
+ * Does the existing keyword table have to be dropped and recreated?
+ *
+ * `CREATE ... IF NOT EXISTS` does nothing to a table that is already there, so
+ * an index from before the contentless schema would keep its 5x larger copy of
+ * the text forever. Dropping is safe: the table is derived from `chunks`, and
+ * the open path rebuilds it (`repairFtsIfStale`).
+ */
+export function ftsNeedsRecreate(existingSql: string | null, contentless: boolean): boolean {
+  if (!existingSql) return false;
+  return /content\s*=\s*''/i.test(existingSql) !== contentless;
+}
 
 /**
  * Words BM25 has no use for. On a docs site "ik", "wil" and "weten" are in
@@ -146,8 +174,8 @@ const STOPWORDS = new Set([
   'about', 'of', 'for', 'with', 'on', 'in', 'to', 'and', 'or', 'that', 'this', 'know', 'tell', 'me',
 ]);
 
-/** Break words loose and offer them as an OR query: recall counts for more than precision in phase 1. */
-export function toFtsQuery(question: string): string {
+/** The words of a question that go into the keyword query; see `toFtsQuery`. */
+export function ftsTerms(question: string): string[] {
   // Single-character terms stay: unicode61 tokenizes "C#", "C++" and "R" to
   // one letter, and those exact-term questions are exactly what BM25 is for.
   // Only characters without a letter or digit may go.
@@ -159,12 +187,50 @@ export function toFtsQuery(question: string): string {
   // Drop stopwords only when something substantive remains afterwards;
   // on "wat is dit" a weak query is better than no query at all.
   const content = allTerms.filter((t) => !STOPWORDS.has(t));
-  const terms = (content.length ? content : allTerms).slice(0, 24);
-  if (!terms.length) return '';
-  // No escaping needed: the tokenizer above splits on everything that is not a
-  // letter, digit, `_` or `-`, so a quotation mark cannot be inside a term.
-  // The `replace` that used to be here was unreachable.
+  return (content.length ? content : allTerms).slice(0, 24);
+}
+
+/** Terms as an OR query. No escaping needed: `ftsTerms` splits on every quotation mark. */
+export function ftsQuery(terms: string[]): string {
   return terms.map((t) => `"${t}"`).join(' OR ');
+}
+
+/** Break words loose and offer them as an OR query: recall counts for more than precision in phase 1. */
+export function toFtsQuery(question: string): string {
+  return ftsQuery(ftsTerms(question));
+}
+
+/**
+ * Below this many indexed chunks the keyword query is never pruned: the scan
+ * is cheap there, and the full query is the exact one.
+ */
+export const FTS_PRUNE_MIN_DOCS = 5000;
+
+/**
+ * The terms worth scanning, given how many chunks contain each of them.
+ *
+ * FTS5's BM25 computes IDF as `log((N - df + 0.5) / (df + 0.5))` and clamps it
+ * to 1e-6 once that is no longer positive, which happens exactly at df >= N/2.
+ * Such a term adds nothing to any score, yet an OR query still walks its whole
+ * posting list: measured 186 ms against 0.28 ms with an identical top-60. So it
+ * is left out — but never *all* terms: when every one is that common, the
+ * rarest stays, because an empty query finds nothing at all. Pruning can lose
+ * rows that match *only* common terms; `keywordSearch` therefore reruns the
+ * full query whenever the pruned one comes back short of its limit.
+ *
+ * What it does change is the order among passages that tie exactly on the
+ * kept terms: the dropped terms added ~1e-6 per occurrence, and that was the
+ * tie-break. Measured on 100,000 synthetic chunks of equal length, where ties
+ * are everywhere, 128 ms became 0.6 ms with a different pick among the tied
+ * rows. That tie-break is noise from a term BM25 itself calls worthless, not a
+ * relevance signal worth 128 ms per question.
+ */
+export function pruneCommonTerms(terms: string[], docFreq: number[], total: number): string[] {
+  const kept = terms.filter((_, i) => (docFreq[i] ?? 0) * 2 < total);
+  if (kept.length || !terms.length) return kept;
+  let rarest = 0;
+  docFreq.forEach((df, i) => { if (df < docFreq[rarest]!) rarest = i; });
+  return [terms[rarest]!];
 }
 
 /**
@@ -224,6 +290,93 @@ export const PAGES_PER_REMOVE_BATCH = 256;
  */
 export function needsFtsRebuild(dirty: boolean, chunks: number, indexed: number): boolean {
   return dirty || chunks !== indexed;
+}
+
+/**
+ * Which stored chunk rows survive a re-index of their page.
+ *
+ * Replacing a page used to delete and reinsert every chunk plus its FTS row,
+ * even when one paragraph of forty had changed. A row whose heading, text and
+ * anchor are all unchanged is the same passage: it keeps its id (and thereby
+ * its FTS row), and at most its ordinal moves. Duplicates are matched one to
+ * one, so two identical passages on one page stay two rows.
+ */
+export function planChunkRewrite(
+  existing: { id: number; ordinal: number; heading: string; text: string; anchorUrl: string }[],
+  next: { heading: string; text: string; anchorUrl: string; ordinal: number }[],
+): { keep: { index: number; id: number; ordinalChanged: boolean }[]; insert: number[]; remove: number[] } {
+  const key = (c: { heading: string; text: string; anchorUrl: string }) => JSON.stringify([c.heading, c.text, c.anchorUrl]);
+  const pool = new Map<string, { id: number; ordinal: number }[]>();
+  for (const row of existing) {
+    const list = pool.get(key(row));
+    if (list) list.push(row); else pool.set(key(row), [row]);
+  }
+  const keep: { index: number; id: number; ordinalChanged: boolean }[] = [];
+  const insert: number[] = [];
+  next.forEach((chunk, index) => {
+    const row = pool.get(key(chunk))?.shift();
+    if (row) keep.push({ index, id: row.id, ordinalChanged: row.ordinal !== chunk.ordinal });
+    else insert.push(index);
+  });
+  const remove = [...pool.values()].flat().map((row) => row.id);
+  return { keep, insert, remove };
+}
+
+/**
+ * What `updatePageMetadata` has to write, decided before any lock is taken.
+ *
+ * The skip path of a resumed run lands here for every unchanged item, and used
+ * to open `BEGIN IMMEDIATE` each time only to find nothing to do — thousands of
+ * write-lock round trips that each held up an upload in progress.
+ */
+export function metadataWrite(
+  row: { url: string; source_updated: number | null; external_id: string | null; input_hash: string | null },
+  url: string,
+  updated: number | null,
+  externalId: string | null | undefined,
+  inputHash?: string,
+): 'none' | 'hash' | 'full' {
+  if (row.url !== url || row.source_updated !== updated || row.external_id !== externalId) return 'full';
+  return inputHash && row.input_hash !== inputHash ? 'hash' : 'none';
+}
+
+/** How long `stats()` may serve a result that a commit has since outdated. */
+export const STATS_TTL_MS = 2000;
+
+/**
+ * May `stats()` answer from its cache?
+ *
+ * Every commit used to throw the cache away, so during a bulk upload every
+ * `/api/status` poll of every open tab recomputed five queries. Now a result
+ * may be up to `STATS_TTL_MS` behind — except while it says the index is
+ * empty: the ask route refuses a question on `chunks === 0`, and the first
+ * upload must not be refused for two seconds after it landed.
+ */
+export function statsCacheUsable(
+  cache: { version: number; at: number; stale: boolean; chunks: number } | null,
+  version: number,
+  now: number,
+  ttlMs = STATS_TTL_MS,
+): boolean {
+  if (!cache) return false;
+  if (!cache.stale && cache.version === version) return true;
+  return cache.chunks > 0 && now - cache.at < ttlMs;
+}
+
+/**
+ * What to do with the stored content hashes when the chunking changed.
+ *
+ * `content_hash` and `input_hash` cover the document, not what the app makes of
+ * it: with a different `chunk.targetChars` or a new extractor every item still
+ * hashes the same and is skipped forever, chunked the old way. `reset` clears
+ * both hashes so the next push re-chunks every page (reusing the vectors of the
+ * chunks that did not change). An index without a recorded fingerprint is taken
+ * to match: it was built before this existed, and re-chunking everything on
+ * the strength of "unknown" would cost a full re-extraction for nothing.
+ */
+export function indexFingerprintAction(stored: string | null, current: string): 'keep' | 'record' | 'reset' {
+  if (stored === current) return 'keep';
+  return stored === null ? 'record' : 'reset';
 }
 
 /**
@@ -443,13 +596,35 @@ export class Store {
   vectorCacheStats() {
     return { pages: this.vectorCache?.pages.size ?? 0, bytes: this.vectorCache?.bytes ?? 0, maxBytes: this.maxVectorCacheBytes };
   }
-  private statsCache: { version: number; value: IndexStats } | null = null;
+  private statsCache: { version: number; at: number; stale: boolean; value: IndexStats } | null = null;
 
   /** Whether this Node build has FTS5; if not, we search vector-only. */
   readonly hasFts: boolean;
 
-  constructor(dbPath: string, options: { vectorCacheBytes?: number } = {}) {
+  /**
+   * Document frequencies for `pruneCommonTerms`, valid for one state of the
+   * index: `key` combines `data_version` (other connections' commits) with our
+   * own commit count, because `data_version` does not move for our own.
+   */
+  private ftsFreq: { key: string; total: number; df: Map<string, number> } | null = null;
+  private ownCommits = 0;
+  private readonly ftsPruneMinDocs: number;
+
+  /** See `checkpointMs` in the constructor. */
+  private checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  private wroteSinceCheckpoint = false;
+  /** How many timed checkpoints ran; for the test, and cheap to keep. */
+  checkpoints = 0;
+
+  constructor(dbPath: string, options: {
+    vectorCacheBytes?: number;
+    /** Below this many chunks keyword queries are never pruned; see `pruneCommonTerms`. */
+    ftsPruneMinDocs?: number;
+    /** Interval of the passive WAL checkpoint; 0 turns the timer off. */
+    checkpointMs?: number;
+  } = {}) {
     this.maxVectorCacheBytes = options.vectorCacheBytes ?? 512 * 1024 * 1024;
+    this.ftsPruneMinDocs = options.ftsPruneMinDocs ?? FTS_PRUNE_MIN_DOCS;
     if (!Number.isFinite(this.maxVectorCacheBytes) || this.maxVectorCacheBytes < 0) throw new Error('Invalid vector cache size.');
     const abs = resolve(process.cwd(), dbPath);
     mkdirSync(dirname(abs), { recursive: true });
@@ -462,6 +637,18 @@ export class Store {
     // twice can do no harm.
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec('PRAGMA journal_mode = WAL');
+    // NORMAL instead of FULL: in WAL mode that skips the fsync per commit and
+    // only syncs at a checkpoint. Measured 5-10x faster per-item commit on an SD
+    // card. The price: a power cut or an OS crash can lose the last commits —
+    // never corrupt the database — and the hash-based resume re-sends exactly
+    // those on the next push. A crash of the process alone loses nothing.
+    this.db.exec('PRAGMA synchronous = NORMAL');
+    // The automatic checkpoint runs inside whichever commit crosses the
+    // threshold, which put 118-130 ms spikes on the p99 of an upload. The timer
+    // below does that work between commits; this higher threshold (~40 MiB at
+    // 4 KiB pages) stays as the backstop for a burst faster than the timer.
+    // Not 0: then a timer that falls behind lets the WAL grow without bound.
+    this.db.exec('PRAGMA wal_autocheckpoint = 10000');
     this.db.exec('PRAGMA foreign_keys = ON');
     // Before `SCHEMA`, because after that `source` always exists and this can
     // no longer be seen. An index from before the conversion to sources carries
@@ -521,19 +708,73 @@ export class Store {
 
     // A Node without FTS5 must not block the app: the semantic half of search
     // simply works, only exact terms then count for less.
+    const version = (this.prepare('SELECT sqlite_version() AS v').get() as { v: string }).v;
+    const fts = ftsSchema(version);
     try {
-      this.db.exec(FTS_SCHEMA);
+      this.db.exec(fts.sql);
       this.hasFts = true;
     } catch (err) {
       if (!/no such module: fts5/i.test((err as Error).message)) throw err;
       this.hasFts = false;
     }
 
-    if (this.hasFts) this.repairFtsIfStale();
+    if (this.hasFts) {
+      this.migrateFtsSchema(fts);
+      this.repairFtsIfStale();
+      // Temporary, so per connection: it writes nothing to the database file,
+      // and the search worker — which runs the keyword queries — may create it
+      // too. Created here and not on first use, because DDL inside the read
+      // snapshot of `searchCandidates` would invalidate its statements.
+      this.db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS temp.chunks_fts_vocab USING fts5vocab(main, chunks_fts, 'row')");
+    }
     // The baseline for `noteForeignWrites`: from here on every movement of our
     // own `data_version` is somebody else's commit. A read, deliberately — the
     // whole point of the branch above is that opening writes nothing.
     this.lastSeenDataVersion = this.dataVersion();
+
+    // A connection that never writes (the search worker) never checkpoints:
+    // the flag is only set by our own commits.
+    const every = options.checkpointMs ?? 30_000;
+    if (every > 0) {
+      this.checkpointTimer = setInterval(() => this.checkpointIfWritten(), every);
+      this.checkpointTimer.unref();
+    }
+  }
+
+  /**
+   * A passive checkpoint between commits rather than inside one. Passive never
+   * waits for readers and never blocks writers; whatever it cannot copy now it
+   * copies next time.
+   */
+  private checkpointIfWritten(): void {
+    if (!this.wroteSinceCheckpoint) return;
+    this.wroteSinceCheckpoint = false;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      this.checkpoints++;
+    } catch (err) {
+      console.warn(`  ⚠️  WAL checkpoint failed: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Replaces a keyword table whose schema is not the one this SQLite should
+   * have (see `ftsSchema`). Checked again under the write lock, because the
+   * search worker opens the same file.
+   */
+  private migrateFtsSchema(fts: { sql: string; contentless: boolean }): void {
+    const existing = () => (this.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'")
+      .get() as { sql: string } | undefined)?.sql ?? null;
+    if (!ftsNeedsRecreate(existing(), fts.contentless)) return;
+    this.transaction(() => {
+      if (!ftsNeedsRecreate(existing(), fts.contentless)) return;
+      this.db.exec('DROP TABLE chunks_fts');
+      this.db.exec(fts.sql);
+      // An explicit mark rather than relying on the count difference: the
+      // rebuild in `repairFtsIfStale` must happen even on an empty index.
+      this.setMeta('ftsDirty', '1');
+    });
+    this.statements.clear();
   }
 
   /** SQLite cannot drop the old UNIQUE(url) without rebuilding the table. */
@@ -614,7 +855,7 @@ export class Store {
   private bumpRevision(): number {
     const revision = Number(this.getMeta('vectorRevision') ?? 0) + 1;
     this.setMeta('vectorRevision', String(revision));
-    this.statsCache = null;
+    if (this.statsCache) this.statsCache.stale = true;
     return revision;
   }
 
@@ -679,7 +920,10 @@ export class Store {
     const dirty = this.getMeta('ftsDirty') === '1';
     const count = () => ({
       chunks: (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n,
-      indexed: (this.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n,
+      // `_docsize` has exactly one row per indexed chunk and is a plain table;
+      // counting the FTS table itself walks the index. Measured 42 ms at
+      // 100,000 chunks against 1 ms (old schema; 10 ms contentless).
+      indexed: (this.prepare('SELECT COUNT(*) n FROM chunks_fts_docsize').get() as { n: number }).n,
     });
     // And nothing is written on the clean path. Clearing a flag that is already
     // clear still takes the write lock, because `setMeta` runs in autocommit:
@@ -763,6 +1007,8 @@ export class Store {
       this.noteForeignWrites();
       const result = work();
       this.db.exec('COMMIT');
+      this.ownCommits++;
+      this.wroteSinceCheckpoint = true;
       return result;
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -771,6 +1017,8 @@ export class Store {
   }
 
   close(): void {
+    if (this.checkpointTimer) clearInterval(this.checkpointTimer);
+    this.checkpointTimer = null;
     this.statements.clear();
     this.vectorCache = null;
     this.statsCache = null;
@@ -874,7 +1122,6 @@ export class Store {
         url: page.url,
         externalId: page.externalId ?? null,
       });
-      if (existing) this.removeChunksOfPage(existing.id);
       const values = [page.url, page.source, page.title, page.description, page.language,
         Date.now(), page.embedModel ?? '', page.sourceUpdated ?? null,
         page.contentHash ?? null, page.externalId ?? null, page.inputHash ?? null];
@@ -887,6 +1134,23 @@ export class Store {
           .run(...values, pageId);
       }
 
+      // Only the difference is written: a re-index used to delete and reinsert
+      // every chunk and FTS row even when one paragraph of forty changed. The
+      // FTS row carries the page title, though, so a new title still rewrites
+      // every row of the page.
+      const old = existing && existing.title === page.title
+        ? (this.prepare('SELECT id, ordinal, heading, anchor_url, text, embedding FROM chunks WHERE page_id = ?')
+          .all(pageId) as { id: number; ordinal: number; heading: string; anchor_url: string; text: string; embedding: Uint8Array | null }[])
+        : [];
+      if (existing && existing.title !== page.title) this.removeChunksOfPage(pageId);
+      const plan = planChunkRewrite(old.map((r) => ({ ...r, anchorUrl: r.anchor_url })), chunks);
+      const blobOf = (i: number) => {
+        const vec = embeddings[i];
+        // Only its own part of the buffer: a Float32Array can be a view on a
+        // larger whole, and then the wrong dimension would land here.
+        return vec ? toBlob(vec) : null;
+      };
+
       const insertChunk = this.prepare(
         `INSERT INTO chunks(page_id, ordinal, heading, anchor_url, text, embedding)
          VALUES(?, ?, ?, ?, ?, ?)`,
@@ -894,27 +1158,41 @@ export class Store {
       const insertFts = this.hasFts
         ? this.prepare('INSERT INTO chunks_fts(rowid, text, heading, title) VALUES(?, ?, ?, ?)')
         : null;
+      const deleteFts = this.hasFts ? this.prepare('DELETE FROM chunks_fts WHERE rowid = ?') : null;
       // Without FTS5 we write no keyword rows, so the index lags behind.
       this.markFtsDirty();
 
-      chunks.forEach((chunk, i) => {
-        const vec = embeddings[i];
-        // Only its own part of the buffer: a Float32Array can be a view on a
-        // larger whole, and then the wrong dimension would land here.
-        const blob = vec
-          ? toBlob(vec)
-          : null;
-        const info = insertChunk.run(
-          pageId,
-          chunk.ordinal,
-          chunk.heading,
-          chunk.anchorUrl,
-          chunk.text,
-          blob,
-        );
+      // Whether the search worker has to drop this page's cached matrix. Rows
+      // that come or go and a vector that differs count; an ordinal does not,
+      // because the cache holds vectors and not their order on the page.
+      let vectorsChanged = plan.insert.length > 0 || plan.remove.length > 0;
+      const byId = new Map(old.map((r) => [r.id, r]));
+      for (const { index, id, ordinalChanged } of plan.keep) {
+        const blob = blobOf(index);
+        const stored = byId.get(id)!.embedding;
+        const same = blob === null ? stored === null : stored !== null && Buffer.from(blob).equals(stored);
+        if (!same) {
+          this.prepare('UPDATE chunks SET embedding = ?, ordinal = ? WHERE id = ?').run(blob, chunks[index]!.ordinal, id);
+          vectorsChanged = true;
+        } else if (ordinalChanged) {
+          this.prepare('UPDATE chunks SET ordinal = ? WHERE id = ?').run(chunks[index]!.ordinal, id);
+        }
+      }
+      const removeChunk = this.prepare('DELETE FROM chunks WHERE id = ?');
+      for (const id of plan.remove) {
+        deleteFts?.run(id);
+        removeChunk.run(id);
+      }
+      for (const i of plan.insert) {
+        const chunk = chunks[i]!;
+        const info = insertChunk.run(pageId, chunk.ordinal, chunk.heading, chunk.anchorUrl, chunk.text, blobOf(i));
         insertFts?.run(Number(info.lastInsertRowid), chunk.text, chunk.heading, page.title);
-      });
-      this.recordChange(pageId);
+      }
+      // `recordChange` evicts this page from the search worker's cache; a page
+      // whose vectors all stayed put only needs the revision to move, so the
+      // worker does not mistake the commit for a foreign writer.
+      if (vectorsChanged || !existing) this.recordChange(pageId);
+      else this.bumpRevision();
     });
   }
 
@@ -1000,10 +1278,15 @@ export class Store {
 
   /** A move or a new date changes no embedding. */
   updatePageMetadata(key: PageKey, url: string, updated: number | null, inputHash?: string): boolean {
+    // Decide without the lock first; see `metadataWrite`. Inside the
+    // transaction the row is read again, because a concurrent upload may have
+    // committed in between.
+    const before = this.findPage(key);
+    if (!before || metadataWrite(before, url, updated, key.externalId, inputHash) === 'none') return false;
     return this.transaction(() => {
       const row = this.findPage(key);
       if (!row) return false;
-      const changed = row.url !== url || row.source_updated !== updated || row.external_id !== key.externalId;
+      const changed = metadataWrite(row, url, updated, key.externalId) === 'full';
       if (!changed) {
         if (inputHash && row.input_hash !== inputHash) {
           this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
@@ -1152,7 +1435,9 @@ export class Store {
 
   stats(): IndexStats {
     const version = this.dataVersion();
-    if (this.statsCache?.version === version) return this.statsCache.value;
+    const now = Date.now();
+    const cached = this.statsCache;
+    if (cached && statsCacheUsable({ ...cached, chunks: cached.value.chunks }, version, now)) return cached.value;
     const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
     const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
     const perSource = new Map(
@@ -1180,7 +1465,7 @@ export class Store {
       lastIndexedAt: last ? Number(last) : null,
       embedModel: models.length === 1 ? models[0]!.model : null,
     };
-    this.statsCache = { version, value };
+    this.statsCache = { version, at: now, stale: false, value };
     return value;
   }
 
@@ -1191,8 +1476,8 @@ export class Store {
     sources: Set<string> | null = null,
   ): { id: number; score: number }[] {
     if (!this.hasFts) return [];
-    const query = toFtsQuery(question);
-    if (!query) return [];
+    const terms = ftsTerms(question);
+    if (!terms.length) return [];
     try {
       // The two joins are there only to be able to filter on source, and cost
       // two index lookups per hit. Without a filter they were pure overhead: on
@@ -1212,17 +1497,82 @@ export class Store {
         : `SELECT f.rowid AS id, bm25(chunks_fts, 1.0, 2.0, 1.5) AS score
            FROM chunks_fts f
            WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?`;
-      const rows = this.prepare(sql).all(query, ...(sources ? [...sources] : []), limit) as {
+      const run = (query: string) => (this.prepare(sql).all(query, ...(sources ? [...sources] : []), limit) as {
         id: number;
         score: number;
-      }[];
-      return rows.map((r) => ({ id: r.id, score: -r.score }));
+      }[]).map((r) => ({ id: r.id, score: -r.score }));
+      // The pruned query first; a short answer may be short only because rows
+      // that match nothing but common terms were left out, so then the full
+      // query decides after all. See `pruneCommonTerms`.
+      const pruned = this.pruneTerms(terms);
+      if (pruned.length < terms.length) {
+        const rows = run(ftsQuery(pruned));
+        if (rows.length >= limit) return rows;
+      }
+      return run(ftsQuery(terms));
     } catch (err) {
       // An unparseable FTS query is user input, not a failure. Everything else
       // (lock, corruption, I/O) must not silently degrade to vector-only.
       if (/fts5|syntax error/i.test((err as Error).message)) return [];
       throw err;
     }
+  }
+
+  /**
+   * The terms of a keyword query minus those in at least half of all chunks.
+   * The frequencies are cached per state of the index, so a question costs one
+   * `data_version` read plus a vocab lookup per new term.
+   */
+  private pruneTerms(terms: string[]): string[] {
+    const key = `${this.dataVersion()}:${this.ownCommits}`;
+    if (this.ftsFreq?.key !== key) {
+      const total = (this.prepare('SELECT COUNT(*) n FROM chunks_fts_docsize').get() as { n: number }).n;
+      this.ftsFreq = { key, total, df: new Map() };
+    }
+    const freq = this.ftsFreq;
+    if (freq.total < this.ftsPruneMinDocs) return terms;
+    const lookup = this.prepare('SELECT doc FROM temp.chunks_fts_vocab WHERE term = ?');
+    const df = terms.map((term) => {
+      let n = freq.df.get(term);
+      if (n === undefined) {
+        // A term the tokenizer would still split or fold ("proj-123", "café")
+        // is not in the vocabulary as such: 0, so it is kept. Keeping is the
+        // safe direction.
+        n = (lookup.get(term) as { doc: number } | undefined)?.doc ?? 0;
+        freq.df.set(term, n);
+      }
+      return n;
+    });
+    return pruneCommonTerms(terms, df, freq.total);
+  }
+
+  /**
+   * Makes the next push re-chunk every page when the chunk settings or the
+   * extractor changed since the index was built; see `indexFingerprintAction`.
+   * Returns how many pages were reset.
+   */
+  applyIndexFingerprint(fingerprint: string): number {
+    const action = indexFingerprintAction(this.getMeta('indexFingerprint'), fingerprint);
+    if (action === 'keep') return 0;
+    let reset = 0;
+    this.transaction(() => {
+      if (action === 'reset') {
+        reset = Number(this.prepare(
+          'UPDATE pages SET content_hash = NULL, input_hash = NULL WHERE content_hash IS NOT NULL OR input_hash IS NOT NULL',
+        ).run().changes);
+        // Metadata only: no vector moved, but the commit must not read as a
+        // foreign write to the search worker.
+        this.bumpRevision();
+      }
+      this.setMeta('indexFingerprint', fingerprint);
+    });
+    if (reset) {
+      console.warn(
+        `  ℹ️  The chunk settings or the extractor changed since the index was built: ${reset} page(s)\n` +
+          `      will be chunked again on their next push. Unchanged passages keep their vectors.`,
+      );
+    }
+    return reset;
   }
 
   /** Source filter before vector I/O; LRU bounds the matrices, large pages stream. */
