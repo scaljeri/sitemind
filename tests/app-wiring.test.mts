@@ -7,6 +7,7 @@
  * the wiring applied them in the wrong hook, on the wrong instance, or not at
  * all.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,11 +15,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
-import { type Check, runner, listen, close, fakeModel } from './harness.mjs';
+import { listen, close, fakeModel } from './helpers.mjs';
 
-export async function testAppWiring(check: Check): Promise<void> {
+test('App wiring — guards, body limits, machine instance', async (t) => {
   console.log('\nApp wiring: hooks, body limits and the machine instance');
-  const run = runner(check);
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-wiring-'));
   const model = fakeModel();
   const host = `http://127.0.0.1:${await listen(model)}`;
@@ -38,7 +38,7 @@ export async function testAppWiring(check: Check): Promise<void> {
   const port = async () => (listeningOn ??= await listenFastify(app));
 
   try {
-    await run('POST /mcp without a token and with a broken body is 401, not 400', async () => {
+    await t.test('POST /mcp without a token and with a broken body is 401, not 400', async () => {
       // The MCP guard sat in preHandler, after the body parser: an anonymous
       // client got its body buffered and parsed, and a broken one answered 400.
       for (const url of ['/mcp', '/mcp?x=1']) {
@@ -53,7 +53,7 @@ export async function testAppWiring(check: Check): Promise<void> {
       assert.equal(right.statusCode, 400, 'with the token the parser does get to see the body');
     });
 
-    await run('POST /api/ollama/reconnect without a token and with a broken body is 401, not 400', async () => {
+    await t.test('POST /api/ollama/reconnect without a token and with a broken body is 401, not 400', async () => {
       const res = await app.inject({ method: 'POST', url: '/api/ollama/reconnect', headers: broken, payload: '{not json' });
       assert.equal(res.statusCode, 401, res.body);
       const read = await app.inject({ method: 'POST', url: '/api/ollama/reconnect',
@@ -61,7 +61,7 @@ export async function testAppWiring(check: Check): Promise<void> {
       assert.equal(read.statusCode, 401, 'the read token may not reconnect');
     });
 
-    await run('A 2 MB body to a route that takes none is 413; the upload routes still take it', async () => {
+    await t.test('A 2 MB body to a route that takes none is 413; the upload routes still take it', async () => {
       // The instance-wide bodyLimit of maxUploadBytes applied to every route,
       // 404s on the public port included.
       const big = JSON.stringify({ padding: 'x'.repeat(2 * 1024 * 1024) });
@@ -86,7 +86,7 @@ export async function testAppWiring(check: Check): Promise<void> {
       assert.notEqual(mcp.status, 413, '/mcp lost its larger limit');
     });
 
-    await run('/mcp is charged to the admission byte counter', async () => {
+    await t.test('/mcp is charged to the admission byte counter', async () => {
       // /mcp takes bodies of maxUploadBytes too, and walked past the counter.
       // Two stalled /mcp requests fill it (maxUploadBytes x (uploadConcurrency + 1));
       // an upload after that must get the 429.
@@ -108,7 +108,7 @@ export async function testAppWiring(check: Check): Promise<void> {
       }
     });
 
-    await run('A wrong-typed top-level field and a crossed pair of fields do not load', async () => {
+    await t.test('A wrong-typed top-level field and a crossed pair of fields do not load', async () => {
       const bad = join(dir, 'bad.json');
       for (const [extra, message] of [
         [{ dbPath: 42 }, /"dbPath" in .* must be text/],
@@ -126,7 +126,7 @@ export async function testAppWiring(check: Check): Promise<void> {
     await app.close();
   }
 
-  await run('The machine instance gets the same timeouts, body limit and security headers', async () => {
+  await t.test('The machine instance gets the same timeouts, body limit and security headers', async () => {
     const split = await createApp({ ...cfg, dbPath: join(dir, 'split.db') }, 'write-token', 'read-token', 0);
     try {
       assert(split.machine, 'no machine instance');
@@ -163,7 +163,7 @@ export async function testAppWiring(check: Check): Promise<void> {
 
   await close(model);
   rmSync(dir, { recursive: true, force: true });
-}
+});
 
 async function listenFastify(app: { listen(o: { port: number; host: string }): Promise<string>; server: { address(): unknown } }): Promise<number> {
   await app.listen({ port: 0, host: '127.0.0.1' });

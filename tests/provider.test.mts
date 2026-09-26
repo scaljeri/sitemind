@@ -1,0 +1,318 @@
+/**
+ * `src/provider.ts`, `src/model.ts` and `src/openai.ts` against stub model servers,
+ * and `src/neterror.ts`.
+ */
+import http from 'node:http';
+import { rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadConfig } from '../src/config.js';
+import { withDeadline } from '../src/model.js';
+import { describeFetchError } from '../src/neterror.js';
+import { checkedTest, baseConfig, close, closedPort, listen } from './helpers.mjs';
+
+/**
+ * Two protocols on one seam. The pitfall is that Ollama also serves an
+ * OpenAI-compatible layer on `/v1`: if detection guesses "openai" there,
+ * nothing breaks — only `keep_alive` and the capabilities that decide
+ * `think: false` disappear, and nobody notices that.
+ */
+checkedTest('Protocol and model discovery', async (check) => {
+  let lastChat = '';
+  const asOllama = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    res.setHeader('content-type', 'application/json');
+    if (url === '/api/version') return void res.end(JSON.stringify({ version: '0.5.0' }));
+    if (url === '/api/tags') {
+      return void res.end(
+        JSON.stringify({ models: [
+          { name: 'gemma:2b', capabilities: ['completion'] },
+          { name: 'thinker:8b', capabilities: ['completion', 'thinking'] },
+          { name: 'bge-m3' },
+        ] }),
+      );
+    }
+    if (url === '/api/chat') {
+      lastChat = '';
+      req.on('data', (c) => (lastChat += c));
+      return void req.on('end', () => {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.end(`${JSON.stringify({ message: { content: 'ok' }, done: true, done_reason: 'stop' })}\n`);
+      });
+    }
+    // Ollama serves this one as well — precisely the trap.
+    if (url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'gemma:2b' }] }));
+    res.statusCode = 404;
+    res.end('{}');
+  });
+
+  const asVllm = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    res.setHeader('content-type', 'application/json');
+    if (url === '/v1/models') {
+      return void res.end(JSON.stringify({ data: [{ id: 'google/gemma-4-27b-it' }] }));
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: { message: 'Not Found' } }));
+  });
+
+  // Port 0 and not fixed numbers: test files run in parallel.
+  const ollamaUrl = `http://127.0.0.1:${await listen(asOllama)}`;
+  const vllmUrl = `http://127.0.0.1:${await listen(asVllm)}`;
+  try {
+    const { detectProtocol } = await import('../src/provider.js');
+    check(
+      'a server with /api/version is Ollama, even though it serves /v1/models',
+      (await detectProtocol(ollamaUrl)) === 'ollama',
+    );
+    check(
+      'a server with only /v1/models is OpenAI-compatible',
+      (await detectProtocol(vllmUrl)) === 'openai',
+    );
+
+    // Sending `think: false` blindly gives HTTP 400 on a model without that
+    // capability; not sending it to a thinking model yields 2665 characters of
+    // reasoning and zero characters of answer. Both measured, neither tested —
+    // while the stub already offered the capabilities.
+    const { chatStream } = await import('../src/provider.js');
+    const talk = async (model: string) => {
+      const cfg = await baseConfig();
+      cfg.chat = { ...cfg.chat, host: ollamaUrl, protocol: 'ollama', model, warmup: false };
+      cfg.embed = null;
+      lastChat = '';
+      for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+      return JSON.parse(lastChat) as { think?: boolean };
+    };
+    check('a thinking model gets think: false along', (await talk('thinker:8b')).think === false);
+    check('a model without that capability does not', (await talk('gemma:2b')).think === undefined);
+
+    let message = '';
+    try {
+      await detectProtocol(`http://127.0.0.1:${await closedPort()}`);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    // Without the attempted paths, "cannot connect" leaves you guessing whether
+    // the address, the port or the protocol is wrong.
+    check(
+      'a dead host names both attempts',
+      message.includes('/api/version') && message.includes('/v1/models'),
+      message,
+    );
+
+    // A gateway that answers every path with 200 was recognized as Ollama,
+    // after which the app sent keep_alive and num_ctx to a server that does
+    // nothing with them. The `version` field really has to be in there.
+    const asGateway = http.createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if ((req.url ?? '') === '/v1/models') {
+        return void res.end(JSON.stringify({ data: [{ id: 'something' }] }));
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const gatewayPort = await listen(asGateway);
+    try {
+      check(
+        'a server that answers everything with 200 is not an Ollama',
+        (await detectProtocol(`http://127.0.0.1:${gatewayPort}`)) === 'openai',
+      );
+    } finally {
+      await close(asGateway);
+    }
+
+    // An empty model name: work it out yourself. With vLLM that is unambiguous.
+    const cfgPath = join(tmpdir(), `sitemind-vllm-${process.pid}.json`);
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        sources: [{ id: 'x', title: 'X' }],
+        chat: { host: vllmUrl, model: '', warmup: false },
+        embed: null,
+      }),
+    );
+    const cfg = await loadConfig(cfgPath);
+    const { connect } = await import('../src/provider.js');
+    const status = await connect(cfg);
+    check('an empty "model" is discovered', cfg.chat.model === 'google/gemma-4-27b-it', cfg.chat.model);
+    check('the discovered protocol is in the status', status.chatProtocol === 'openai', status.chatProtocol);
+    check('without an embed endpoint the app searches on keywords', status.searchMode === 'keyword', status.searchMode);
+    rmSync(cfgPath, { force: true });
+  } finally {
+    await close(asOllama);
+    await close(asVllm);
+  }
+});
+
+/**
+ * The OpenAI stream is SSE and not NDJSON: `data: {…}` per line, `[DONE]` as
+ * the closer, and the token sits in `choices[0].delta.content`. If the parser
+ * reads that wrong, the answer stays empty without a single error message.
+ */
+/**
+ * The per-request deadline may not cut the answer in half.
+ *
+ * A fetch signal stays attached to the body stream after the headers. Measured:
+ * a healthy stream that sends a line every 100 ms was truncated by a deadline
+ * of 500 ms after 4 of the 20 pieces. On a chat answer that is fatal — 1500
+ * tokens at ~8 tokens/s takes well over three minutes, so the deadline of 120 s
+ * cuts the answer itself in half, and because that error carries no status the
+ * app marks itself offline for everybody afterwards.
+ */
+checkedTest('Deadline does not cut the answer in half', async (check) => {
+  // Sends the headers right away and after that a line every 40 ms for a
+  // second: well longer than the deadline below. The deadline is not tighter
+  // because the headers themselves have to arrive within it, and with test
+  // files running in parallel on a small machine 60 ms was not always enough.
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    let n = 0;
+    const timer = setInterval(() => {
+      res.write(`${JSON.stringify({ n: n++ })}\n`);
+      if (n >= 25) { clearInterval(timer); res.end(); }
+    }, 40);
+    res.on('close', () => clearInterval(timer));
+  });
+  const port = await listen(server);
+
+  const read = async (signal: AbortSignal) => {
+    const res = await fetch(`http://127.0.0.1:${port}/`, { signal });
+    let pieces = 0;
+    for await (const _ of res.body!) pieces++;
+    return pieces;
+  };
+
+  try {
+    // Without detach: the deadline truncates a healthy stream.
+    const tight = withDeadline(undefined, 400);
+    let truncated = false;
+    try { await read(tight.signal); } catch { truncated = true; }
+    check('a coupled deadline does truncate the body', truncated);
+
+    // With detach after the headers: the answer comes in complete.
+    const loose = withDeadline(undefined, 400);
+    const res = await fetch(`http://127.0.0.1:${port}/`, { signal: loose.signal });
+    loose.detach();
+    let pieces = 0;
+    let error: string | null = null;
+    try { for await (const _ of res.body!) pieces++; } catch (err) { error = (err as Error).name; }
+    check(
+      'after detach the whole answer comes through, even past the deadline',
+      error === null && pieces > 0,
+      `${pieces} pieces, error: ${error}`,
+    );
+
+    // The visitor signal keeps working; only the clock is detached.
+    const visitor = new AbortController();
+    const combined = withDeadline(visitor.signal, 60_000);
+    combined.detach();
+    visitor.abort();
+    check('detach does not touch the visitor signal', combined.signal.aborted);
+  } finally {
+    await close(server);
+  }
+});
+
+checkedTest('OpenAI stream (vLLM)', async (check) => {
+  let lastBody: Record<string, unknown> = {};
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    if (url === '/v1/models') {
+      res.setHeader('content-type', 'application/json');
+      return void res.end(JSON.stringify({ data: [{ id: 'gemma' }] }));
+    }
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      lastBody = JSON.parse(body || '{}');
+      const hasSystem = (lastBody.messages as { role: string }[]).some((m) => m.role === 'system');
+      // Pretends to be a Gemma template: a separate system role is refused with
+      // a 400 that names the word "system".
+      if (hasSystem) {
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(
+          JSON.stringify({ error: { message: 'System role not supported by this template' } }),
+        );
+      }
+      res.setHeader('content-type', 'text/event-stream');
+      res.write(': keepalive\n\n');
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: ' world' } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 42 } })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  const port = await listen(server);
+  const cfgPath = join(tmpdir(), `sitemind-sse-${process.pid}.json`);
+  try {
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        sources: [{ id: 'x', title: 'X' }],
+        chat: { host: `http://127.0.0.1:${port}`, model: 'gemma', protocol: 'openai' },
+        embed: null,
+      }),
+    );
+    const cfg = await loadConfig(cfgPath);
+    const { chatStream } = await import('../src/provider.js');
+
+    let answer = '';
+    for await (const token of chatStream(cfg, [
+      { role: 'system', content: 'Be brief.' },
+      { role: 'user', content: 'Say something.' },
+    ])) {
+      answer += token;
+    }
+    check('the SSE tokens come out in order', answer === 'Hello world', JSON.stringify(answer));
+    // The 400 comes before the first token, so retrying with the system text
+    // folded in is safe — and it is the only way to find out.
+    check(
+      'a template without a system role is served after one 400 after all',
+      !(lastBody.messages as { role: string }[]).some((m) => m.role === 'system'),
+      JSON.stringify(lastBody.messages),
+    );
+    check(
+      'the system text goes along in the first user turn',
+      String((lastBody.messages as { content: string }[])[0]?.content).includes('Be brief.'),
+      JSON.stringify(lastBody.messages),
+    );
+    // Without this flag no usage comes along in a stream, and then the
+    // truncation warning that exists with Ollama is silently gone here.
+    check(
+      'stream_options asks for usage, otherwise the truncation warning disappears',
+      (lastBody.stream_options as { include_usage?: boolean })?.include_usage === true,
+      JSON.stringify(lastBody.stream_options),
+    );
+    check(
+      'num_ctx and keep_alive do not go along to an OpenAI server',
+      !('options' in lastBody) && !('keep_alive' in lastBody),
+      Object.keys(lastBody).join(', '),
+    );
+  } finally {
+    await close(server);
+    rmSync(cfgPath, { force: true });
+  }
+});
+
+checkedTest('Network errors', async (check) => {
+  // Node reports DNS, TLS and connection errors all as "fetch failed" and hides
+  // the cause in `cause`. Bare, that message is unusable: it does not say
+  // whether you should check the URL, your VPN or a certificate.
+  const dnsError = Object.assign(new Error('fetch failed'), {
+    cause: Object.assign(new Error('getaddrinfo ENOTFOUND intern.example'), { code: 'ENOTFOUND' }),
+  });
+  const described = describeFetchError(dnsError);
+  check(
+    'fetch failed gives up the underlying cause',
+    described.includes('ENOTFOUND') && described.includes('intern.example'),
+    described,
+  );
+  check(
+    'an aborted request stays plain "timeout"',
+    describeFetchError(Object.assign(new Error('aborted'), { name: 'AbortError' })) === 'timeout',
+  );
+});

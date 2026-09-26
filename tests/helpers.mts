@@ -1,21 +1,68 @@
 /**
- * What every test suite needs. This lived in five copies (`run`), three
+ * What every test file needs. This lived in five copies (`run`), three
  * (`listen` and `close`) and three (the fake model server), and copies drift:
  * one suite got a cancellable stub, another did not.
  *
- * The databases deliberately stay per suite: test data belongs in tmp and
+ * Not a test file itself (no `.test.` in the name), so `npm test` does not run
+ * it. The databases deliberately stay per test: test data belongs in tmp and
  * belongs apart. Only the tooling around it is shared.
  */
+import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { loadConfig, type AppConfig } from '../src/config.js';
 
+/** One named yes/no outcome; `detail` is what a failure prints. */
 export type Check = (name: string, ok: boolean, detail?: string) => void;
 
-/** One test: if it throws, that is a failed check and not a fallen suite. */
-export function runner(check: Check) {
-  return async (name: string, fn: () => void | Promise<void>): Promise<void> => {
-    try { await fn(); check(name, true); }
-    catch (err) { check(name, false, (err as Error).stack); }
-  };
+/**
+ * A test written as a list of named checks. Every `check(name, ok)` becomes a
+ * subtest of its own, so each keeps its name and its count, and a failing one
+ * does not stop the ones after it.
+ */
+export function checkedTest(name: string, fn: (check: Check, t: TestContext) => void | Promise<void>): void {
+  test(name, async (t) => {
+    const pending: Promise<void>[] = [];
+    const check: Check = (checkName, ok, detail = '') => {
+      pending.push(t.test(checkName, () => {
+        if (!ok) assert.fail(detail ? `${checkName}\n${detail}` : checkName);
+      }));
+    };
+    try {
+      await fn(check, t);
+    } finally {
+      // A subtest still outstanding when its parent returns is cancelled.
+      await Promise.all(pending);
+    }
+  });
+}
+
+/**
+ * The config the tests start from, apart from `sitemind.config.json`. Earlier
+ * every test loaded the project config, and then a test failed as soon as
+ * someone changed `chunk.minChars` in their own config — for a reason that has
+ * nothing to do with the code.
+ */
+export async function baseConfig(): Promise<AppConfig> {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-testconfig-'));
+  try {
+    const path = join(dir, 'config.json');
+    writeFileSync(path, JSON.stringify({ sources: [{ id: 'example', title: 'Example' }] }));
+    return await loadConfig(path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A port nothing listens on: bound by the OS, then released again. */
+export async function closedPort(): Promise<number> {
+  const server = http.createServer();
+  const port = await listen(server);
+  await close(server);
+  return port;
 }
 
 export async function listen(server: http.Server, port = 0): Promise<number> {

@@ -12,6 +12,7 @@
  * it just to check it makes the install heavier for everyone who only runs it.
  * JSON-RPC over `fetch` is a few lines here.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ import http from 'node:http';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
 import { joinChunks, longestOverlap } from '../src/mcp.js';
-import { type Check, runner, listen, close, fakeModel } from './harness.mjs';
+import { listen, close, fakeModel } from './helpers.mjs';
 
 interface RpcResponse {
   status: number;
@@ -41,7 +42,7 @@ interface RpcResponse {
   } | null;
 }
 
-export async function testMcp(check: Check): Promise<void> {
+test('MCP', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-mcp-'));
   const model = fakeModel();
   const modelPort = await listen(model);
@@ -93,10 +94,8 @@ export async function testMcp(check: Check): Promise<void> {
     method: 'POST', url: `/api/upload/${source}`,
     headers: { authorization: 'Bearer write-token' }, payload,
   })).json();
-
-  const run = runner(check);
   try {
-    await run('Uploading fills the index that MCP searches', async () => {
+    await t.test('Uploading fills the index that MCP searches', async () => {
       const result = await upload('handbook', [
         { id: 'leave', url: 'https://wiki.test/leave', title: 'Requesting leave', format: 'markdown',
           lastUpdated: '2026-03-11T09:14:00Z', body: longBody },
@@ -107,7 +106,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.equal(result.new, 2);
     });
 
-    await run('tools/list gives exactly the three tools, all three read-only', async () => {
+    await t.test('tools/list gives exactly the three tools, all three read-only', async () => {
       const { status, body } = await rpc('tools/list', {});
       assert.equal(status, 200);
       const names = (body?.result?.tools ?? []).map((t) => t.name).sort();
@@ -115,7 +114,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert(body!.result!.tools!.every((t) => t.annotations?.readOnlyHint === true));
     });
 
-    await run('All four annotations are stated, not left on their defaults', async () => {
+    await t.test('All four annotations are stated, not left on their defaults', async () => {
       const { body } = await rpc('tools/list', {});
       for (const tool of body!.result!.tools ?? []) {
         const a = tool.annotations ?? {};
@@ -131,7 +130,7 @@ export async function testMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('search delivers passages with page id, anchor URL and provenance', async () => {
+    await t.test('search delivers passages with page id, anchor URL and provenance', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'plugins supported', limit: 5 });
       assert.equal(body?.result?.isError, undefined);
       const passages = (body!.result!.structuredContent as { passages: Record<string, unknown>[] }).passages;
@@ -148,7 +147,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(body!.result!.content![0]!.text, /Plugins/);
     });
 
-    await run('A date from the source comes back as ISO, not as a number', async () => {
+    await t.test('A date from the source comes back as ISO, not as a number', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'requesting leave portal', limit: 5 });
       const passages = (body!.result!.structuredContent as { passages: { title: string; sourceUpdated: string | null }[] }).passages;
       const hit = passages.find((p) => p.title === 'Requesting leave');
@@ -156,7 +155,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.equal(hit!.sourceUpdated, '2026-03-11T09:14:00.000Z');
     });
 
-    await run('An unknown source id is an error that names the known ids', async () => {
+    await t.test('An unknown source id is an error that names the known ids', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'plugins', sources: ['handbok'] });
       assert.equal(body?.result?.isError, true);
       const text = body!.result!.content![0]!.text;
@@ -165,7 +164,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(text, /empty/);
     });
 
-    await run('The source filter sits inside the search query: an empty source gives nothing', async () => {
+    await t.test('The source filter sits inside the search query: an empty source gives nothing', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'plugins supported', sources: ['empty'], limit: 5 });
       assert.equal(body?.result?.isError, undefined);
       const passages = (body!.result!.structuredContent as { passages: unknown[] }).passages;
@@ -173,7 +172,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(body!.result!.content![0]!.text, /No passages matched/);
     });
 
-    await run('An empty source and an empty answer are two different messages', async () => {
+    await t.test('An empty source and an empty answer are two different messages', async () => {
       // The source holds nothing: the text names it and says the index itself
       // is not empty. Without this an agent reports "not documented" where the
       // truth is "nothing was ever pushed here".
@@ -191,23 +190,23 @@ export async function testMcp(check: Check): Promise<void> {
       assert(!/hold no pages at all/.test(tail), tail);
     });
 
-    await run('An empty query is an error and not an empty result', async () => {
+    await t.test('An empty query is an error and not an empty result', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: '   ' });
       assert.equal(body?.result?.isError, true);
     });
 
-    await run('limit stays under the ceiling', async () => {
+    await t.test('limit stays under the ceiling', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'leave', limit: 500 });
       // Zod rejects it before the handler: that is a protocol error, not a tool error.
       assert(body?.error || body?.result?.isError, JSON.stringify(body));
     });
 
-    await run('offset stays under the ceiling too', async () => {
+    await t.test('offset stays under the ceiling too', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'leave', offset: 100_000 });
       assert(body?.error || body?.result?.isError, JSON.stringify(body));
     });
 
-    await run('search reports how far the ranking goes and how to continue', async () => {
+    await t.test('search reports how far the ranking goes and how to continue', async () => {
       const first = await callTool('sitemind_search_passages', { query: 'leave portal paragraph', limit: 3 });
       const page1 = first.body!.result!.structuredContent as {
         passages: { text: string; score: number }[];
@@ -236,7 +235,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(second.body!.result!.content![0]!.text, /^\[4\] /m);
     });
 
-    await run('The score sits in the text block as well as in structuredContent', async () => {
+    await t.test('The score sits in the text block as well as in structuredContent', async () => {
       const { body } = await callTool('sitemind_search_passages', { query: 'plugins supported', limit: 3 });
       const { passages } = body!.result!.structuredContent as { passages: { score: number }[] };
       const text = body!.result!.content![0]!.text;
@@ -248,7 +247,7 @@ export async function testMcp(check: Check): Promise<void> {
       for (let i = 1; i < passages.length; i++) assert(passages[i - 1]!.score >= passages[i]!.score);
     });
 
-    await run('Paging reaches the last page, and the last page says so', async () => {
+    await t.test('Paging reaches the last page, and the last page says so', async () => {
       // Walk with the tool's own `nextOffset` until it stops handing one out.
       // That loop terminating at all is the point: before this change rank 26
       // was unreachable and nothing said it existed.
@@ -278,7 +277,7 @@ export async function testMcp(check: Check): Promise<void> {
     });
 
     let pageId = 0;
-    await run('get_page rebuilds the page without repeating the overlap', async () => {
+    await t.test('get_page rebuilds the page without repeating the overlap', async () => {
       const found = await callTool('sitemind_search_passages', { query: 'requesting leave portal', limit: 5 });
       const passages = (found.body!.result!.structuredContent as { passages: { title: string; pageId: number }[] }).passages;
       pageId = passages.find((p) => p.title === 'Requesting leave')!.pageId;
@@ -297,7 +296,7 @@ export async function testMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('get_page truncates at maxChars and says how much page there is', async () => {
+    await t.test('get_page truncates at maxChars and says how much page there is', async () => {
       const { body } = await callTool('sitemind_get_page', { pageId, maxChars: 500 });
       const result = body!.result!.structuredContent as {
         text: string; truncated: boolean; offset: number; count: number; totalChars: number; nextOffset: number | null;
@@ -314,7 +313,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(body!.result!.content![0]!.text, /call again with offset=500/);
     });
 
-    await run('get_page windows reach the end of the page and join up exactly', async () => {
+    await t.test('get_page windows reach the end of the page and join up exactly', async () => {
       const whole = (await callTool('sitemind_get_page', { pageId })).body!.result!
         .structuredContent as { text: string; totalChars: number; nextOffset: number | null };
       assert.equal(whole.nextOffset, null);
@@ -339,7 +338,7 @@ export async function testMcp(check: Check): Promise<void> {
       assert.equal(rebuilt, whole.text);
     });
 
-    await run('An offset past the end of the page is clamped, not an error', async () => {
+    await t.test('An offset past the end of the page is clamped, not an error', async () => {
       const { body } = await callTool('sitemind_get_page', { pageId, offset: 10_000_000 });
       const result = body!.result!.structuredContent as {
         text: string; truncated: boolean; offset: number; totalChars: number; nextOffset: number | null;
@@ -353,13 +352,13 @@ export async function testMcp(check: Check): Promise<void> {
       assert.match(body!.result!.content![0]!.text, /end of page/);
     });
 
-    await run('A page id that does not exist is a readable error', async () => {
+    await t.test('A page id that does not exist is a readable error', async () => {
       const { body } = await callTool('sitemind_get_page', { pageId: 999999 });
       assert.equal(body?.result?.isError, true);
       assert.match(body!.result!.content![0]!.text, /999999/);
     });
 
-    await run('list_sources also shows the source that is still empty', async () => {
+    await t.test('list_sources also shows the source that is still empty', async () => {
       const { body } = await callTool('sitemind_list_sources', {});
       const sources = (body!.result!.structuredContent as { sources: { id: string; title: string; pages: number }[] }).sources;
       assert.deepEqual(sources.map((s) => s.id).sort(), ['empty', 'handbook']);
@@ -368,14 +367,14 @@ export async function testMcp(check: Check): Promise<void> {
       assert.equal(sources.find((s) => s.id === 'empty')!.title, 'Nothing yet');
     });
 
-    await run('A wrong token gives 401 before any tool runs', async () => {
+    await t.test('A wrong token gives 401 before any tool runs', async () => {
       assert.equal((await rpc('tools/list', {}, 'wrong-token')).status, 401);
       assert.equal((await rpc('tools/list', {}, null)).status, 401);
       // The write token is not the same token: reading and writing are separate.
       assert.equal((await rpc('tools/list', {}, 'write-token')).status, 401);
     });
 
-    await run('A query string on /mcp does not walk past the token check', async () => {
+    await t.test('A query string on /mcp does not walk past the token check', async () => {
       // The guard compared `req.url`, which carries the query string, so
       // `POST /mcp?x=1` was unequal to `/mcp`, returned early from the hook and
       // was then routed to the handler anyway: the whole index, unauthenticated.
@@ -392,11 +391,11 @@ export async function testMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('Without a machinePort there stays one instance', () => {
+    await t.test('Without a machinePort there stays one instance', () => {
       assert.equal(machine, null);
     });
 
-    await run('joinChunks takes the overlap out and no more than that', () => {
+    await t.test('joinChunks takes the overlap out and no more than that', () => {
       // Overlap found: the chunks join up, so no blank line.
       assert.equal(joinChunks([{ text: 'One two three' }, { text: 'two three four' }]), 'One two three four');
       // No overlap: take nothing out.
@@ -410,7 +409,7 @@ export async function testMcp(check: Check): Promise<void> {
       );
     });
 
-    await run('joinChunks: the linear version gives the same page as the quadratic one', () => {
+    await t.test('joinChunks: the linear version gives the same page as the quadratic one', () => {
       // Same output as the original on the fixtures above and on generated
       // pages with real overlap, section changes and chunks without overlap.
       const fixtures: { heading?: string; text: string }[][] = [
@@ -440,7 +439,7 @@ export async function testMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('longestOverlap: agrees with trying every length', () => {
+    await t.test('longestOverlap: agrees with trying every length', () => {
       // A two-letter alphabet is where a failure function goes wrong: lots of
       // partial matches that have to fall back.
       let seed = 11;
@@ -456,7 +455,7 @@ export async function testMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('joinChunks: 5000 chunks join in bounded time, repetitive text included', () => {
+    await t.test('joinChunks: 5000 chunks join in bounded time, repetitive text included', () => {
       // `out += …; out.endsWith(…)` flattened the string on every chunk: 5000
       // chunks took 7-9 s on the main thread, reachable with the read-only
       // MCP token. One sentence repeated is the worst case for trying every
@@ -479,7 +478,7 @@ export async function testMcp(check: Check): Promise<void> {
 
   // Two instances with a lifetime of their own: a separate app per case, because
   // `createApp` opens a store and a worker and those belong to one app.
-  await run('Without an MCP token /mcp does not exist', async () => {
+  await t.test('Without an MCP token /mcp does not exist', async () => {
     const model2 = fakeModel();
     await listen(model2);
     const { app: without } = await createApp({ ...cfg, dbPath: join(dir, 'without.db') }, 'write-token', null);
@@ -489,7 +488,7 @@ export async function testMcp(check: Check): Promise<void> {
     } finally { await without.close(); await close(model2); }
   });
 
-  await run('With a machine port both /mcp and /api/upload move to the second instance', async () => {
+  await t.test('With a machine port both /mcp and /api/upload move to the second instance', async () => {
     const model3 = fakeModel();
     await listen(model3);
     // A port of its own, drawn rather than hard-coded: a fixed port makes this
@@ -521,7 +520,7 @@ export async function testMcp(check: Check): Promise<void> {
   });
 
   rmSync(dir, { recursive: true, force: true });
-}
+});
 
 /** A port the OS just handed out and gave back: good enough, and never fixed. */
 async function freePort(): Promise<number> {

@@ -1,3 +1,4 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,11 +21,10 @@ import { groupByPage } from '../public/citations.js';
 import { search } from '../src/search.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { runner } from './harness.mjs';
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 
-export async function testReview(check: Check) {
+test('App over HTTP — upload, DELETE, migration, search, queues', async (t) => {
   console.log('\nIntegration after the app review');
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-review-'));
   let embeddings = 0;
@@ -86,9 +86,8 @@ export async function testReview(check: Check) {
     format: 'markdown', body: '## Plugins {#plugins}\n\nYou can configure and use plugins for the documentation.', ...extra });
   const upload = async (source: string, payload: object, force = false) =>
     (await app.inject({ method: 'POST', url: `/api/upload/${source}${force ? '?force=1' : ''}`, headers, payload })).json();
-  const run = runner(check);
   try {
-    await run('Without a token the upload routes do not exist', async () => {
+    await t.test('Without a token the upload routes do not exist', async () => {
       // The most expensive uncovered invariant: every existing test passes a
       // token, so nothing checked that `createApp(cfg, null)` leaves the routes
       // out. A regression to `accessToken ?? ''` or an unconditional
@@ -110,7 +109,7 @@ export async function testReview(check: Check) {
       } finally { await without.app.close(); }
     });
 
-    await run('A wrong but non-empty token is rejected', async () => {
+    await t.test('A wrong but non-empty token is rejected', async () => {
       // Only "no header" was checked; `tokenMatches` itself was not.
       const res = await app.inject({ method: 'GET', url: '/api/upload',
         headers: { authorization: 'Bearer wrong-token' } });
@@ -120,13 +119,13 @@ export async function testReview(check: Check) {
       assert.equal(short.statusCode, 401);
     });
 
-    await run('GET /api/upload reports the number of embed slots as the ceiling for the uploader', async () => {
+    await t.test('GET /api/upload reports the number of embed slots as the ceiling for the uploader', async () => {
       const info = (await app.inject({ method: 'GET', url: '/api/upload', headers })).json();
       assert.equal(info.upload.embedConcurrency, cfg.server.embedConcurrency);
       assert.equal(info.upload.fingerprintVersion, 1);
     });
 
-    await run('HTTP upload: the same URL in two sources stays two items', async () => {
+    await t.test('HTTP upload: the same URL in two sources stays two items', async () => {
       assert.equal((await upload('a', item())).new, 1);
       assert.equal((await upload('b', item())).new, 1);
       assert.equal(store.countPages('a'), 1);
@@ -134,7 +133,7 @@ export async function testReview(check: Check) {
       assert.equal((await upload('a', item({ id: '2', body: 'Another independent plugin item with the same URL.' }))).new, 1);
       assert.equal(store.countPages('a'), 2);
     });
-    await run('HTTP upload: URL and date change without embedding again', async () => {
+    await t.test('HTTP upload: URL and date change without embedding again', async () => {
       const before = embeddings;
       const updated = item({ url: 'https://example.test/moved', lastUpdated: '2026-09-10T12:00:00Z' });
       assert.equal((await upload('a', updated)).updated, 1);
@@ -148,7 +147,7 @@ export async function testReview(check: Check) {
       assert.equal((await upload('a', updated, true)).updated, 1);
       assert(embeddings > before);
     });
-    await run('HTTP upload: a duplicate id is reported and a failed move keeps the item', async () => {
+    await t.test('HTTP upload: a duplicate id is reported and a failed move keeps the item', async () => {
       const duplicate = await upload('a', [item({ id: 'dup', url: 'https://example.test/dup1' }), item({ id: 'dup', url: 'https://example.test/dup2' })]);
       assert.equal(duplicate.new, 1); assert.equal(duplicate.failed, 1);
       assert.match(duplicate.results.find((r: { status: string }) => r.status === 'failed').reason, /duplicate id/);
@@ -157,7 +156,7 @@ export async function testReview(check: Check) {
       assert.deepEqual(store.pageState({ source: 'a', externalId: '1' }), before);
       assert(store.pageState({ source: 'b', externalId: '1' }));
     });
-    await run('A move also refreshes a title that was derived from the URL', async () => {
+    await t.test('A move also refreshes a title that was derived from the URL', async () => {
       const plain = { id: 'untitled', format: 'text',
         url: 'https://example.test/untitled-old', body: 'Content without an explicit title or main heading.' };
       await upload('a', plain);
@@ -167,14 +166,14 @@ export async function testReview(check: Check) {
       assert(embeddings > before);
       store.removePage({ source: 'a', externalId: 'untitled' });
     });
-    await run('DELETE requires a token, is repeatable and removes only that source plus id', async () => {
+    await t.test('DELETE requires a token, is repeatable and removes only that source plus id', async () => {
       assert.equal((await app.inject({ method: 'DELETE', url: '/api/upload/b/1' })).statusCode, 401);
       const deleted = await app.inject({ method: 'DELETE', url: '/api/upload/b/1', headers });
       assert.equal(deleted.json().status, 'deleted');
       assert.equal((await app.inject({ method: 'DELETE', url: '/api/upload/b/1', headers })).json().status, 'not_found');
       assert(store.pageState({ source: 'a', externalId: '2' }));
     });
-    await run('Keyword-only HTTP upload, retrieval and statistics work without an embed server', async () => {
+    await t.test('Keyword-only HTTP upload, retrieval and statistics work without an embed server', async () => {
       const localCfg = { ...cfg, embed: null, dbPath: join(dir, 'keyword.db') };
       const local = await createApp(localCfg, 'test-token');
       try {
@@ -190,7 +189,7 @@ export async function testReview(check: Check) {
         assert(stats.index.lastIndexedAt > 0);
       } finally { await local.app.close(); }
     });
-    await run('Migration keeps the page id, chunks, metadata and vectors', async () => {
+    await t.test('Migration keeps the page id, chunks, metadata and vectors', async () => {
       const path = join(dir, 'legacy.db');
       const db = new DatabaseSync(path);
       // Column order of an older database, with the later columns appended.
@@ -215,7 +214,7 @@ export async function testReview(check: Check) {
       assert.equal(verify.prepare('PRAGMA foreign_key_check').all().length, 0);
       verify.close();
     });
-    await run('Migration survives the duplicate that UNIQUE(url) created itself', async () => {
+    await t.test('Migration survives the duplicate that UNIQUE(url) created itself', async () => {
       // Under the old index a renamed page produced a second row with the same
       // external_id. The unique index that enforces the new identity tripped
       // over that: the table rebuild committed, creating the index threw, and on
@@ -241,7 +240,7 @@ export async function testReview(check: Check) {
         } finally { store.close(); }
       }
     });
-    await run('The search worker sees changes and deletions without a restart', async () => {
+    await t.test('The search worker sees changes and deletions without a restart', async () => {
       const worker = new SearchWorker(cfg);
       try {
         await worker.searchCandidates('plugins', new Float32Array([1, 0]), 20, 'embed', null);
@@ -254,7 +253,7 @@ export async function testReview(check: Check) {
         await assert.rejects(async () => worker.searchCandidates('plugins', null, 20, '', null, AbortSignal.abort()), { name: 'AbortError' });
       } finally { await worker.close(); }
     });
-    await run('A different source filter re-asks; mode links keep the sources and the language', () => {
+    await t.test('A different source filter re-asks; mode links keep the sources and the language', () => {
       // This used to live here as a source fragment run through
       // `vm.runInContext`, because `app.js` touches the DOM the moment it is
       // imported. The decision itself now lives in `route-state.js` and can
@@ -271,7 +270,7 @@ export async function testReview(check: Check) {
       assert.equal(link.searchParams.get('refs'), 'true');
       assert.equal(groupByPage([{ n: 1, pageId: 1, url: 'https://same' }, { n: 2, pageId: 2, url: 'https://same' }]).length, 2);
     });
-    await run('The context reserves maxTokens and refuses an unusably small window', async () => {
+    await t.test('The context reserves maxTokens and refuses an unusably small window', async () => {
       const hit = { id: 1, url: 'https://x', anchorUrl: 'https://x', pageTitle: 'P', heading: '',
         text: 'text '.repeat(10000), source: 'a', sourceTitle: 'A', sourceUpdated: null, score: 1,
         from: { keyword: 1, vector: 1 } };
@@ -280,7 +279,7 @@ export async function testReview(check: Check) {
       assert(large.used[0]!.text.length < small.used[0]!.text.length);
       await assert.rejects(buildPrompt('Question', [hit], { ...cfg, chat: { ...cfg.chat, numCtx: 1024 } }, 'page'), ContextBudgetError);
     });
-    await run('The SSE route reports an aborted and a truncated answer as an error, without a global offline status', async () => {
+    await t.test('The SSE route reports an aborted and a truncated answer as an error, without a global offline status', async () => {
       assert((await connectModels()).ok);
       for (const mode of ['truncated', 'length', 'complete']) {
         streamMode = mode;
@@ -290,7 +289,7 @@ export async function testReview(check: Check) {
         assert.equal((await app.inject('/api/status')).json().ollama.ok, true);
       }
     });
-    await run('Both protocol parsers reject EOF without a closing message', async () => {
+    await t.test('Both protocol parsers reject EOF without a closing message', async () => {
       const original = globalThis.fetch;
       try {
         for (const protocol of ['openai', 'ollama']) {
@@ -305,7 +304,7 @@ export async function testReview(check: Check) {
         }
       } finally { globalThis.fetch = original; }
     });
-    await run('Repeated questions share one embedding and irrelevant vectors are rejected', async () => {
+    await t.test('Repeated questions share one embedding and irrelevant vectors are rejected', async () => {
       const before = embeddings;
       await Promise.all([search('identical question plugins', cfg, store), search('identical question plugins', cfg, store)]);
       assert.equal(embeddings - before, 1);
@@ -314,7 +313,7 @@ export async function testReview(check: Check) {
       assert.equal((await search('unrelated astronaut', cfg, store)).length, 0);
       assert((await search('plugins', cfg, store)).length > 0);
     });
-    await run('Shared embedding: one cancellation lets the other readers through; the last cancellation stops the work', async () => {
+    await t.test('Shared embedding: one cancellation lets the other readers through; the last cancellation stops the work', async () => {
       const cache = new QueryCache<number>();
       let calls = 0;
       const loader = async (signal: AbortSignal) => { calls++; await delay(15, undefined, { signal }); return 7; };
@@ -334,7 +333,7 @@ export async function testReview(check: Check) {
       await assert.rejects(last, { name: 'AbortError' });
       await delay(0); assert(stopped);
     });
-    await run('The queue bounds the work, gives questions priority and drops cancelled work', async () => {
+    await t.test('The queue bounds the work, gives questions priority and drops cancelled work', async () => {
       const queue = new WorkQueue(1, 2);
       let release!: () => void;
       const active = queue.run(() => new Promise<void>((resolve) => { release = resolve; }));
@@ -347,7 +346,7 @@ export async function testReview(check: Check) {
       assert.deepEqual(order, ['question', 'upload']);
       await assert.rejects(async () => queue.run(async () => {}, AbortSignal.abort()), { name: 'AbortError' });
     });
-    await run('Concurrent HTTP updates and DELETE share the identity lock', async () => {
+    await t.test('Concurrent HTTP updates and DELETE share the identity lock', async () => {
       const changes = await Promise.all([
         upload('a', item({ id: 'race', url: 'https://example.test/race', body: 'First version of the plugin configuration settings.' })),
         upload('a', item({ id: 'race', url: 'https://example.test/race', body: 'Second version of the plugin configuration settings.' })),
@@ -363,7 +362,7 @@ export async function testReview(check: Check) {
       await Promise.all([pending, app.inject({ method: 'DELETE', url: '/api/upload/a/race', headers })]);
       assert.equal(store.pageState({ source: 'a', externalId: 'race' }), null);
     });
-    await run('The search evaluator checks paraphrases and unanswerable questions over HTTP', async () => {
+    await t.test('The search evaluator checks paraphrases and unanswerable questions over HTTP', async () => {
       await upload('a', item({ id: 'eval', url: 'https://example.test/plugins' }));
       await app.listen({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
@@ -374,7 +373,7 @@ export async function testReview(check: Check) {
       assert.match(stdout, /"correct": 4/);
       assert.match(stdout, /"unanswerableAccuracy": 1/);
     });
-    await run('A closed HTTP search request stops the running model embedding', async () => {
+    await t.test('A closed HTTP search request stops the running model embedding', async () => {
       slowEmbeddings = true;
       const started = new Promise<void>((resolve) => { embeddingStarted = resolve; });
       const abort = new AbortController();
@@ -395,4 +394,4 @@ export async function testReview(check: Check) {
     await new Promise<void>((resolve) => model.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});

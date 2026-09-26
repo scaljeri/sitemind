@@ -30,10 +30,42 @@ npm test           # regression and HTTP integration tests with local model stub
 npm run typecheck
 
 node scripts/upload.js --source jira ./export   # uploads prepared items
+
+npx tsx --test tests/store.test.mts                        # one file
+npx tsx --test --test-name-pattern="^MCP$" tests/*.test.mts # one top-level test
 ```
 
 **Always run `npm test` and `npm run typecheck` before you say you are done.**
 Every test covers a bug that really was in there; they are not decorative.
+
+**The suite is `node:test`, one process per file, files in parallel.** `npm
+test` is `tsx --test "tests/*.test.mts"`; Node runs the files with its default
+concurrency (cores − 1). Only files named `*.test.mts` run — `helpers.mts` is the
+shared toolbox (`listen`/`close` on port 0, `closedPort()`, the OpenAI-shaped
+`fakeModel()`, `baseConfig()`, `assertSameTopK`, `checkedTest`), not a test.
+Because files run side by side, a test never takes a fixed port or a fixed tmp
+path: `listen(server)` binds port 0 and returns the port, tmp data goes in a
+`mkdtempSync` directory, and both are released in the test's own `finally`.
+`close()` rather than `server.close()`: it also drops keep-alive sockets, which
+would otherwise keep the file's process alive after its last test.
+
+Two shapes of test live side by side. Most files have one top-level `test()`
+whose setup is shared and whose cases are `await t.test(name, fn)` subtests —
+awaited, so they run in order against the same store or server. The files that
+used to be inline in the old runner use `checkedTest(name, (check) => …)`,
+where every `check(name, ok, detail)` becomes a subtest of its own; that keeps
+each named outcome countable without rewriting it into an assertion.
+
+`--test-name-pattern` filters **top-level** tests only. The subtests are created
+while their parent runs, so a pattern that matches only a subtest's name runs
+nothing — and reports a green file. Match the parent (`"^Unit — core logic$"`)
+and all its subtests run. Chrome-based tests call `t.skip()` when there is no
+Chrome; a skipped test shows as skipped in the summary, not as passed.
+
+A timing bound under parallel load needs slack: the stream-deadline test in
+`provider.test.mts` used a 60 ms deadline that the response *headers* had to
+beat, and with test processes side by side on a Pi 5 they sometimes did not. It is 400
+ms now, against a stream that lasts a second.
 
 **Logic you cannot call on its own is logic nobody tests.** For a long time the
 suite consisted of integration tests: start an app, open a store, run a search
@@ -46,16 +78,24 @@ pinned down nowhere at all.
 The rule is therefore: **when a decision is added, put it in a function with an
 input and an outcome, and write the test next to it.** If it belongs to a route,
 a DOM element or a class, then the decision moves out and the wiring stays
-behind. The `tests/unit-*.mts` files are the place for it:
+behind. The `tests/unit-*.test.mts` files are the place for it:
 
-- `unit-script.mts` — `scripts/upload.js`
-- `unit-request.mts` — `src/request.ts`
-- `unit-ingest.mts` — the CPU side of ingesting: `detectFormat`, extraction,
-  the extraction worker pool, embed batching
-- `unit-core.mts` — the rest of `src/`
-- `unit-frontend.mts` — `public/route-state.js` and `public/view-state.js`
-- `unit-sanitize.mts` — `public/sanitize.js` and `public/dom-patch.js`, in
+- `unit-script.test.mts` — `scripts/upload.js`
+- `unit-request.test.mts` — `src/request.ts`
+- `unit-ingest.test.mts` — the CPU side of ingesting: `detectFormat`,
+  extraction, the extraction worker pool, embed batching
+- `unit-core.test.mts` — the rest of `src/`
+- `unit-frontend.test.mts` — `public/route-state.js` and `public/view-state.js`
+- `unit-sanitize.test.mts` — `public/sanitize.js` and `public/dom-patch.js`, in
   headless Chrome
+
+The other files are named after the module they exercise, not after the review
+that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`,
+`upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
+`ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
+`app-wiring`, `pipeline`, `upload-script`, `upload-script-app` and
+`upload-script-progress`. A new test goes in the file of its module; a new
+module with tests gets a file of its own.
 
 **`src/request.ts` is the request logic without Fastify.** What a `?q=`, a
 `?sources=`, an `Authorization` header and an error mean lives there, pure and
@@ -82,7 +122,7 @@ entry-point guard compares paths (`realpathSync`) and not `import.meta.main`:
 the latter only exists from Node 24.2 onwards and `engines` is set to 24.
 
 **The Ollama protocol path now has a suite of its own.**
-`tests/ollama-protocol.mts` stands up a server that behaves like Ollama
+`tests/ollama.test.mts` stands up a server that behaves like Ollama
 (`/api/version` exists, `/v1` does not). The reason: every other suite embeds
 against an OpenAI-shaped stub, so `ollama.embed` and `ollama.chatProbe` had been
 executed zero times — while a local Ollama is the default setup.
@@ -95,12 +135,12 @@ is a *page* of about five chunks and the centre was the first row, so the radius
 cost 16 % on the real function at 100,000 vectors, plus a second full pass over
 every vector at load time to compute the radii. A centroid centre only starts
 paying when a page's chunks are near-duplicates of each other. The bound is
-gone; what stays is the test in `tests/audit-store.mts` that runs random data
+gone; what stays is the test in `tests/store.test.mts` that runs random data
 past a full sort and demands the same top-K. Leave that comparison in
 place — a wrong bound makes correct hits disappear silently, with no error and
 only a worse answer to show for it. Since the dot product runs in a wasm SIMD
 kernel that sums in f32, near-ties may swap against an f64 reference;
-`assertSameTopK` in `tests/harness.mts` allows exactly that and nothing else.
+`assertSameTopK` in `tests/helpers.mts` allows exactly that and nothing else.
 Do not go back to `deepEqual` on scores.
 
 **The cached vectors live in wasm memory (`src/vector-kernel.ts`).** Measured on
@@ -110,7 +150,7 @@ traps: `memory.grow()` detaches every view on the old buffer, so an
 moves data, so it runs only at the start of a scan (`compactIfWorthIt`),
 never while a block may be scored. Freed slots of a page that was not saved
 (cancellation, page too large) must be released, or the arena leaks until a
-reset — `tests/vector-search.mts` sweeps cancellation points for that. A list
+reset — `tests/store-vectors.test.mts` sweeps cancellation points for that. A list
 of ids or sources goes into SQL as one JSON parameter
 (`IN (SELECT value FROM json_each(?))`), not as `IN (?,?,…)`: every length was
 its own statement.
@@ -121,7 +161,7 @@ the eighth-best cosine 0.999 and the bound look as if it pruned more than half.
 That is deduplication being measured, not search.
 
 **Chrome has become a test dependency, but an optional one.** `sanitizeHtml`
-needs a DOM and no jsdom is going into the dependencies; `unit-sanitize.mts`
+needs a DOM and no jsdom is going into the dependencies; `unit-sanitize.test.mts`
 therefore runs the cases in headless Chrome and skips itself if Chrome is not
 there (`CHROME_PATH` can point at it if need be). When you add a case, watch out
 for `</script>` in the test data: that closes the fixture's inline `<script>`
@@ -560,7 +600,7 @@ batch has to keep working. `id` deliberately cannot be passed the same way: it
 belongs to the item and not to the run.
 
 **The script is tested as a separate process, not imported.** It calls `main()`
-on load, so `testUploadScript()` runs it with `execFile` against a fake app that
+on load, so the "Upload script" test in `upload-script.test.mts` runs it with `execFile` against a fake app that
 records what came in. Do not use `execFileSync` there: it blocks the event loop,
 which means the stub server in the same process can never answer the child
 process's request — a deadlock that looks like a slow script. Before this test,
@@ -747,7 +787,7 @@ one place only, it visibly does nothing — or worse, it is silently filtered ou
 model about content from a foreign website. `sanitizeHtml()` is not optional.
 
 **The examples in `docs/` are executed, not just read.**
-`testDocsExamples()` pulls every ```json block out of `docs/*.md`, runs it
+The "Examples in docs/" test in `upload.test.mts` pulls every ```json block out of `docs/*.md`, runs it
 through `readItems` and chunks it. Documentation nobody executes ages silently:
 rename a field and the examples somebody starts out with are no longer correct.
 If you add an example, it falls under this automatically. That paid off
@@ -952,7 +992,7 @@ prompt (Ollama truncates from the front, vLLM refuses with HTTP 400);
 overestimating costs one chunk. See `tokenCost()`; the truncation branch uses
 the same measure. The factor rises smoothly from 1 to 2 with punctuation plus
 half the digits; a hard jump at 20 % counted an id list at exactly 20 % as
-prose. The measured bounds are test anchors in `unit-core.mts`.
+prose. The measured bounds are test anchors in `unit-core.test.mts`.
 
 **`detectFormat` separates block tags from inline tags, and looks past code.**
 You do not accidentally write block tags in markdown and they decide
@@ -969,7 +1009,7 @@ start rescanned all following blank lines: `'a' + '\n'` × 80,000 took 80 s.
 `[^>]*` scanned to the end of the body for every unclosed `<b`. Hence `[ \t]`
 in the markdown markers, `[^<>]*>` in the tag patterns, `\s+` plus a check in
 `squash`, and the `{#anchor}` split in code instead of `\s*\{#` in a regex.
-`unit-ingest.mts` pins each with a 200,000-character input under a second.
+`unit-ingest.test.mts` pins each with a 200,000-character input under a second.
 The renderer in `public/markdown.js` runs on the same bodies; see "The
 markdown renderer runs on uploaded content" below.
 
@@ -990,8 +1030,8 @@ the `**` regex on unclosed openers (8,000: 0.3 s), the link regex on a run of
 `\s*\{#` in the old one-regex `HEADING_ANCHOR` on a run of spaces (20,000:
 0.9 s). The first two are scanners now that reproduce the regexes exactly
 (fuzzed against the old output, 300,000 inputs, no difference); the anchor
-comes off the trimmed heading in a second step. `tests/unit-frontend.mts` and
-`tests/unit-core.mts` run each case with a time bound. Before adding a regex
+comes off the trimmed heading in a second step. `tests/unit-frontend.test.mts` and
+`tests/unit-core.test.mts` run each case with a time bound. Before adding a regex
 there, try it on 20,000 repetitions of its own prefix without the rest.
 
 **`renderMarkdown(text, n, { streaming: true })` is for the UI's in-between
@@ -1335,7 +1375,7 @@ in one of the two — two places that claim the same thing drift apart.
 
 - `src/app.ts` builds a testable Fastify app; `src/server.ts` does the process
   startup.
-- `tests/review.mts` checks HTTP upload, metadata reuse, scoped DELETE,
+- `tests/app-http.test.mts` checks HTTP upload, metadata reuse, scoped DELETE,
   migration, source selection and incomplete streams. Test data lives exclusively
   in tmp.
 - `maxTokens` counts in full towards the context budget; a window that is too
@@ -1392,7 +1432,7 @@ in one of the two — two places that claim the same thing drift apart.
   or examples tied to a specific subject. The model picks natural phrasings
   itself, to suit the question and the content. The opening makes the subject
   clear; the text stays focused and businesslike, without a minimum word count.
-  `tests/context.mts` tests input and selection; the style and content of real
+  `tests/answer.test.mts` tests input and selection; the style and content of real
   model answers additionally call for an evaluation of their own.
 
 ## Content fidelity

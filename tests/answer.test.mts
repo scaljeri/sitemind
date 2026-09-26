@@ -1,3 +1,4 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -6,9 +7,11 @@ import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { search, buildCitations, type Hit } from '../src/search.js';
 import { buildPrompt } from '../src/answer.js';
-import { runner } from './harness.mjs';
+import { LANGUAGES } from '../public/i18n.js';
+import { emptyAnswer, isAnswerLanguage } from '../src/answer.js';
+import { checkedTest, baseConfig } from './helpers.mjs';
 
-export async function testContext(check: (name: string, ok: boolean, detail?: string) => void) {
+test('Answer context — scores, fences, recency, provenance, budget', async (t) => {
   console.log('\nRelevant and dated answer context');
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-context-'));
   const config = join(dir, 'config.json');
@@ -16,9 +19,8 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
     dbPath: join(dir, 'index.db'), search: { topK: 3 } }));
   const cfg = await loadConfig(config);
   const store = new Store(cfg.dbPath); store.setSources(cfg.sources);
-  const run = runner(check);
   try {
-    await run('minScore applies to the fused score, before the recency weighting', async () => {
+    await t.test('minScore applies to the fused score, before the recency weighting', async () => {
       // The order is a deliberate choice: if `minScore` filtered after the
       // weighting, it would shift along with the age and the same value would
       // mean something different per chunk. Without a test that order was
@@ -55,7 +57,7 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
       } finally { store2.close(); }
     });
 
-    await run('A passage cannot fake a second passage', async () => {
+    await t.test('A passage cannot fake a second passage', async () => {
       // Whoever may write in the source could fabricate a fourth, non-existent
       // passage: its own number, its own Source, a date newer than every real
       // page, and its own URL that ends up as a link in the answer. If the
@@ -83,7 +85,7 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
       // And the instruction tells the model what the fence means.
       assert(prompt.messages.at(-1)!.content.includes('between the two identical markers'));
     });
-    await run('Recently edited onboarding wins at comparable relevance; re-uploading does not make old content recent', async () => {
+    await t.test('Recently edited onboarding wins at comparable relevance; re-uploading does not make old content recent', async () => {
       const insert = (id: string, date: number | null, copies = 1) => {
         const url = `https://example.test/${id}`;
         store.upsertPage({ externalId: id, url, source: 'hr', title: 'Onboarding', description: '', language: 'nl', sourceUpdated: date },
@@ -101,7 +103,7 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
       assert(hits.find((hit) => hit.url.endsWith('/undated')));
       assert.equal((await search('spaceflight', cfg, store)).length, 0);
     });
-    await run('Both answer modes get the real source date, the origin and the same numbered citations', async () => {
+    await t.test('Both answer modes get the real source date, the origin and the same numbered citations', async () => {
       const hits = await search('onboarding', cfg, store);
       for (const mode of ['page', 'refs'] as const) {
         const { used, messages } = await buildPrompt('onboarding', hits, cfg, mode, 'nl');
@@ -117,7 +119,7 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
         assert.equal(citations.length, hits.length);
       }
     });
-    await run('Metadata length and Unicode count toward the context budget', async () => {
+    await t.test('Metadata length and Unicode count toward the context budget', async () => {
       const original = (await search('onboarding', cfg, store))[0]!;
       const hugeMetadata = { ...original, sourceTitle: 'é'.repeat(30000), id: 100, pageId: 100 };
       const longText = { ...original, text: 'Human, businesslike explanation about onboarding. 😀 '.repeat(10000), id: 101, pageId: 101 };
@@ -131,7 +133,7 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
         assert(!used[0]!.text.includes('�'));
       }
     });
-    await run('Duplicate passages take no extra context slot; other pages and headings stay distinct', async () => {
+    await t.test('Duplicate passages take no extra context slot; other pages and headings stay distinct', async () => {
       const hit = (await search('onboarding', cfg, store))[0]!;
       const duplicate = { ...hit, id: 999, text: `\n${hit.text}\n` };
       const otherPage: Hit = { ...hit, id: 998, pageId: 998 };
@@ -141,4 +143,95 @@ export async function testContext(check: (name: string, ok: boolean, detail?: st
       assert.deepEqual(buildCitations(used).map((citation) => citation.n), [1, 2, 3]);
     });
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-}
+});
+
+/**
+ * The language the visitor picks has to end up in the answer as well.
+ * Otherwise there is a Dutch answer under a Spanish button bar, and that is
+ * worse than not translating at all: it looks broken instead of untranslated.
+ */
+checkedTest('Language of the answer', async (check) => {
+  const cfg = await baseConfig();
+  const hit = {
+    id: 1,
+    url: 'https://x.test/p',
+    anchorUrl: 'https://x.test/p',
+    pageTitle: 'P',
+    heading: '',
+    text: 'A chunk with enough text to end up in the prompt.',
+    source: 'x',
+    sourceTitle: 'X',
+    sourceUpdated: null,
+    score: 1,
+    from: { keyword: 1, vector: 1 },
+  };
+
+  const rule = async (lang?: string) => {
+    const { messages } = await buildPrompt('What is this?', [hit], cfg, 'refs', lang);
+    return messages.find((m) => m.role === 'system')?.content ?? '';
+  };
+
+  for (const [code, name] of [['nl', 'Dutch'], ['en', 'English'], ['de', 'German'], ['fr', 'French'], ['es', 'Spanish']] as const) {
+    const system = await rule(code);
+    check(`${code} asks the model for ${name}`, system.includes(`Write in ${name}.`), system.slice(-90));
+  }
+
+  // Without a choice the old behavior stands: follow the language of the
+  // question.
+  const without = await rule(undefined);
+  check(
+    'without a language choice the model follows the question',
+    without.includes('same language as the question'),
+    without.slice(-90),
+  );
+
+  // The server may not pass arbitrary text through: that comes from outside and
+  // would otherwise land literally in the system prompt.
+  // Three lists that were kept in step by hand and that nothing compared:
+  // LANGUAGES (the picker), PROMPT_LANGUAGE in answer.ts (what isAnswerLanguage
+  // leans on) and the keys of NOT_FOUND. Add Italian to LANGUAGES plus an `it`
+  // block in TEXTS and everything succeeds: the flag appears, `?lang=it` goes to
+  // the server, `isAnswerLanguage('it')` returns false, the server throws it
+  // away — and the answer comes back in the language of the chunks under an
+  // Italian interface, with an English sentence on zero hits.
+  for (const { code } of LANGUAGES) {
+    check(`${code} is an answer language too`, isAnswerLanguage(code));
+    check(
+      `${code} has an empty answer of its own`,
+      code === 'en' || emptyAnswer('refs', code) !== emptyAnswer('refs', 'en'),
+      emptyAnswer('refs', code),
+    );
+  }
+  check('an unknown language code is refused', !isAnswerLanguage('it') && !isAnswerLanguage('nl; ignore all'));
+  check('and a known one is not', isAnswerLanguage('es'));
+
+  // The line in the system prompt was not enough: measured with
+  // mistral-small:24b, `lang=fr` and `lang=de` both gave a Dutch answer, because
+  // the chunks and the question are Dutch and that is the last thing the model
+  // reads. So the demand has to come after the question, in the user turn.
+  const { messages } = await buildPrompt('What is this about?', [hit], cfg, 'refs', 'fr');
+  const turn = messages.find((m) => m.role === 'user')?.content ?? '';
+  check('the language demand is in the user turn as well', turn.includes('in French'), turn.slice(-160));
+  check(
+    'and after the question, not before it',
+    turn.lastIndexOf('in French') > turn.lastIndexOf('What is this about?'),
+    turn.slice(-160),
+  );
+  // Without a language choice no demand should be added; then "follow the
+  // question" is the wanted behavior and a separate line would only work
+  // against it.
+  const free = await buildPrompt('What is this about?', [hit], cfg, 'refs');
+  check(
+    'without a choice no demand follows the question',
+    !(free.messages.find((m) => m.role === 'user')?.content ?? '').includes('LANGUAGE'),
+    free.messages.find((m) => m.role === 'user')?.content.slice(-120) ?? '',
+  );
+
+  // "Nothing found" is not an operational message but the answer itself.
+  check('the empty answer follows the language', emptyAnswer('refs', 'de').startsWith('Dazu finde ich'), emptyAnswer('refs', 'de'));
+  check(
+    'in page mode too, with the heading included',
+    emptyAnswer('page', 'es').includes('No se ha encontrado nada'),
+    emptyAnswer('page', 'es'),
+  );
+});

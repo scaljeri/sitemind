@@ -12,6 +12,7 @@
  *
  * Everything here runs on temporary databases; nothing touches `data/`.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,7 +22,7 @@ import { loadConfig } from '../src/config.js';
 import { search } from '../src/search.js';
 import { Store, topKFromBlocks, type VectorBlock } from '../src/store.js';
 import { ArenaBlock, createArena } from '../src/vector-kernel.js';
-import { type Check, assertSameTopK, runner } from './harness.mjs';
+import { assertSameTopK } from './helpers.mjs';
 
 /** sfc32: a PRNG that does not repeat itself (see CLAUDE.md on the LCG). */
 function prng(seed: number): () => number {
@@ -39,8 +40,7 @@ function prng(seed: number): () => number {
 
 const dot = (a: Float32Array, b: Float32Array) => a.reduce((sum, x, i) => sum + x * b[i]!, 0);
 
-export async function testVectorSearch(check: Check): Promise<void> {
-  const run = runner(check);
+test('Vector search — wasm kernel, arena, cache', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-vector-search-'));
   const dbPath = (name: string) => join(dir, `${name}.db`);
   const rnd = prng(2609);
@@ -60,7 +60,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
   try {
     /* ============ 1. the wasm kernel ============ */
 
-    await run('topKFromBlocks: the wasm kernel agrees with a full sort at every dimension remainder', () => {
+    await t.test('topKFromBlocks: the wasm kernel agrees with a full sort at every dimension remainder', () => {
       // Two f32x4 accumulators take 8 floats per step, then one step of 4,
       // then a scalar tail: every remainder mod 8 is a different path, and a
       // wrong tail only shows at the dimensions that reach it.
@@ -88,7 +88,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
       }
     });
 
-    await run('VectorArena: a block survives memory.grow and compaction', () => {
+    await t.test('VectorArena: a block survives memory.grow and compaction', () => {
       // A grow detaches every view on the old buffer and a compaction moves
       // the data; a block that kept a view instead of its slot would score
       // zeros or another page's rows after either.
@@ -120,7 +120,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
       assert.equal(arena.usage().freed, 0);
     });
 
-    await run('Store: cached matrices live in the arena, and invalidation and cancellation leak nothing', () => {
+    await t.test('Store: cached matrices live in the arena, and invalidation and cancellation leak nothing', () => {
       const path = dbPath('arena');
       const writer = new Store(path);
       writer.setSources([{ id: 'a', title: 'A' }]);
@@ -179,7 +179,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
 
     /* ============ 2. the cached page-id list ============ */
 
-    await run('Store: a page written after a warm search is found, by us or by a stranger', () => {
+    await t.test('Store: a page written after a warm search is found, by us or by a stranger', () => {
       // The ordered page ids are cached per source selection. A list that
       // outlived a write would leave the new page out of every search, with no
       // error: it simply never scores.
@@ -213,7 +213,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
 
     /* ============ 5. one statement per list, not per length ============ */
 
-    await run('Store: a list of ids or sources is one statement, whatever its length', () => {
+    await t.test('Store: a list of ids or sources is one statement, whatever its length', () => {
       // Every `IN (?,?,…)` length was its own SQL string, compiled and kept in
       // the statement cache; with a doubling candidate budget that churned the
       // whole cache and compiled on nearly every question.
@@ -239,7 +239,7 @@ export async function testVectorSearch(check: Check): Promise<void> {
 
     /* ============ 4. one fetch per search, and a checked second read ============ */
 
-    await run('search: a chunk id that changes text between the two reads is searched again, not cited', async () => {
+    await t.test('search: a chunk id that changes text between the two reads is searched again, not cited', async () => {
       const cfgFile = join(dir, 'config.json');
       writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], embed: null, dbPath: dbPath('retry') }));
       const cfg = await loadConfig(cfgFile);
@@ -266,4 +266,4 @@ export async function testVectorSearch(check: Check): Promise<void> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});

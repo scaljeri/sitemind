@@ -5,28 +5,38 @@
  * They are grouped per module and not per kind of test: if someone later
  * changes one of these functions, the test belongs right next to it.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { truncateToBudget, stripSkillPreamble, tokenCost } from '../src/answer.js';
+import { truncateToBudget, stripSkillPreamble, tokenCost, parseMode, selectContext } from '../src/answer.js';
 import { retryDelayMs, maySplit, takeBatch } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
-import { IDLE_TIMEOUT_MS, ModelError, hintForStatus, isCompleteFinish, readTimeout, unwrapError } from '../src/model.js';
-import { findModel, looksLikeSystemRoleError, modelAvailable, shouldPreload } from '../src/provider.js';
+import {
+  IDLE_TIMEOUT_MS, ModelError, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
+} from '../src/model.js';
+import {
+  findModel, looksLikeSystemRoleError, modelAvailable, shouldPreload, initialStatus, modelInfo,
+} from '../src/provider.js';
 import { attachChunks, isExhausted, passageKey, rankCandidates, rrfFuse } from '../src/search.js';
-import { cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild, passageDigest, type PassageRef, type StoredChunk } from '../src/store.js';
+import {
+  cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild, passageDigest, type PassageRef, type StoredChunk, LruMap, pageQueries, topKFromBlocks, type VectorBlock,
+} from '../src/store.js';
 import { restartDecision } from '../src/search-worker-client.js';
-import { checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint } from '../src/config.js';
+import {
+  checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint, validateEndpoint, readEnv,
+} from '../src/config.js';
 import { createShutdown } from '../src/shutdown.js';
-import { applyHeadingAnchors } from '../src/upload.js';
-import { splitOversized } from '../src/chunk.js';
-import { fenceCode } from '../src/extract.js';
-import { type Check, runner } from './harness.mjs';
+import { applyHeadingAnchors, readItem } from '../src/upload.js';
+import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
+import { fenceCode, applyHeading } from '../src/extract.js';
+import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
+import { dimensionConflict, isEmpty } from '../src/indexer.js';
+import { foldSystemIntoUser } from '../src/openai.js';
 
-export async function testUnitCore(check: Check): Promise<void> {
-  const run = runner(check);
+test('Unit — core logic', async (t) => {
 
   /* ================= answer.ts ================= */
 
-  await run('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
+  await t.test('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
     // ~3 bytes per token holds for prose. Measured upper bounds for other
     // shapes: markdown table 2.68, id list 2.09, minified JSON 1.89 — exactly
     // what a Confluence or Jira export produces. The budget counts 3 bytes per
@@ -48,14 +58,14 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert(tokenCost(prose) <= Buffer.byteLength(prose) * 1.1);
   });
 
-  await run('tokenCost: an id list at exactly 20 % punctuation no longer counts as prose', () => {
+  await t.test('tokenCost: an id list at exactly 20 % punctuation no longer counts as prose', () => {
     // The old threshold was `dense > 0.2`: this list sat on it, counted 1×,
     // and one more comma doubled it.
     const ids = 'PROJ-123, PROJ-124, PROJ-125, PROJ-1260, OPS-77, OPS-78, SEC-9001, SEC-9002';
     assert(tokenCost(ids) > Buffer.byteLength(ids) * 1.4);
   });
 
-  await run('tokenCost: the factor rises smoothly with density, without a jump', () => {
+  await t.test('tokenCost: the factor rises smoothly with density, without a jump', () => {
     // 100 characters, from 0 to 50 punctuation marks: one extra mark may move
     // the cost by a few bytes, never by double.
     let previous = tokenCost('a'.repeat(100));
@@ -67,20 +77,20 @@ export async function testUnitCore(check: Check): Promise<void> {
     }
   });
 
-  await run('tokenCost: empty text is zero and not NaN', () => {
+  await t.test('tokenCost: empty text is zero and not NaN', () => {
     // Without the `!text.length` guard it divides by zero.
     assert.equal(tokenCost(''), 0);
     assert(Number.isFinite(tokenCost('')));
   });
 
-  await run('tokenCost: multibyte characters count as bytes, not as characters', () => {
+  await t.test('tokenCost: multibyte characters count as bytes, not as characters', () => {
     // Underestimating costs you the system prompt: Ollama truncates at the
     // front, vLLM refuses with HTTP 400.
     assert.equal(tokenCost('éé'), 4);
     assert(tokenCost('日本語のテキストです') > '日本語のテキストです'.length);
   });
 
-  await run('truncateToBudget: never cuts in the middle of a multibyte character', () => {
+  await t.test('truncateToBudget: never cuts in the middle of a multibyte character', () => {
     // Cutting on bytes without walking per code point yields half a character,
     // and that ends up in the prompt as a replacement character.
     for (const budget of [1, 2, 3, 4, 5, 6, 7]) {
@@ -90,7 +100,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     }
   });
 
-  await run('truncateToBudget: also fits the dense measure and not just the bytes', () => {
+  await t.test('truncateToBudget: also fits the dense measure and not just the bytes', () => {
     // Truncating on bytes can still push a dense chunk over the budget, because
     // `tokenCost` counts double there. Without that second step the gain of the
     // estimate falls away exactly here.
@@ -99,7 +109,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert(tokenCost(out) <= 100, `${tokenCost(out)} > 100`);
   });
 
-  await run('truncateToBudget: keeps the longest prefix that fits, not half of it', () => {
+  await t.test('truncateToBudget: keeps the longest prefix that fits, not half of it', () => {
     // Halving threw away up to half of a chunk that was only a few bytes over.
     for (const text of ['{"a":1},'.repeat(50), 'word '.repeat(200), 'é'.repeat(300)]) {
       for (const budget of [37, 100, 333]) {
@@ -113,12 +123,12 @@ export async function testUnitCore(check: Check): Promise<void> {
     }
   });
 
-  await run('truncateToBudget: if the whole thing fits, the whole thing stays', () => {
+  await t.test('truncateToBudget: if the whole thing fits, the whole thing stays', () => {
     assert.equal(truncateToBudget('short piece of text', 1000), 'short piece of text');
     assert.equal(truncateToBudget('', 1000), '');
   });
 
-  await run('stripSkillPreamble: measures the separator line instead of assuming it', () => {
+  await t.test('stripSkillPreamble: measures the separator line instead of assuming it', () => {
     // This used to be `raw.slice(marker + 4)` — the length of "---\n" — while
     // the regex also allows `--- ` and CRLF. That left a stray character at the
     // top of the system prompt, or ate the first character of the instructions.
@@ -128,7 +138,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(stripSkillPreamble('intro\n---\t\nDo this.'), 'Do this.');
   });
 
-  await run('stripSkillPreamble: without a separator line the whole file stays', () => {
+  await t.test('stripSkillPreamble: without a separator line the whole file stays', () => {
     assert.equal(stripSkillPreamble('  Do this.  '), 'Do this.');
     assert.equal(stripSkillPreamble(''), '');
     // A dash line of four does not count as a separator.
@@ -137,7 +147,7 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= embed-batcher.ts ================= */
 
-  await run('retryDelayMs: only on nothing, on busy or on a crashed server', () => {
+  await t.test('retryDelayMs: only on nothing, on busy or on a crashed server', () => {
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 0, false), 1000);
     assert.equal(retryDelayMs(new ModelError('busy', undefined, 429), 0, false), 1000);
     assert.equal(retryDelayMs(new ModelError('broken', undefined, 500), 1, false), 3000);
@@ -147,18 +157,18 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(retryDelayMs(new TypeError('something else'), 0, false), null);
   });
 
-  await run('retryDelayMs: the backoff runs out and then stops; never undefined in delay()', () => {
+  await t.test('retryDelayMs: the backoff runs out and then stops; never undefined in delay()', () => {
     // `[1000, 3000][attempt]!` gave `undefined` on attempt 2 if the guard on
     // `attempt >= 2` were ever to shift.
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 2, false), null);
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 99, false), null);
   });
 
-  await run('retryDelayMs: a cancelled consumer gets no retry', () => {
+  await t.test('retryDelayMs: a cancelled consumer gets no retry', () => {
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 0, true), null);
   });
 
-  await run('maySplit: isolates one broken input, and never on a single item', () => {
+  await t.test('maySplit: isolates one broken input, and never on a single item', () => {
     for (const status of [400, 413, 422]) {
       assert.equal(maySplit(new ModelError('x', undefined, status), 8), true, String(status));
       assert.equal(maySplit(new ModelError('x', undefined, status), 1), false, String(status));
@@ -167,7 +177,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(maySplit(new TypeError('x'), 8), false);
   });
 
-  await run('takeBatch: respects both the count and the byte budget', () => {
+  await t.test('takeBatch: respects both the count and the byte budget', () => {
     const make = (n: number, bytes: number) => Array.from({ length: n }, (_, i) => ({ id: i, bytes }));
     const queue = make(10, 100);
     assert.equal(takeBatch(queue, 3, 10_000).length, 3);
@@ -175,7 +185,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(takeBatch(queue, 32, 250).length, 2);
   });
 
-  await run('takeBatch: one oversized text goes on its own instead of jamming the queue', () => {
+  await t.test('takeBatch: one oversized text goes on its own instead of jamming the queue', () => {
     // Without the `entries.length &&` guard its turn never comes: that is a
     // hang, not an error.
     const queue = [{ bytes: 10_000 }, { bytes: 10 }];
@@ -185,7 +195,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(queue.length, 1);
   });
 
-  await run('takeBatch: an empty queue gives an empty batch', () => {
+  await t.test('takeBatch: an empty queue gives an empty batch', () => {
     assert.deepEqual(takeBatch([], 32, 128), []);
   });
 
@@ -195,13 +205,13 @@ export async function testUnitCore(check: Check): Promise<void> {
     hash: 'h1', inputHash: 'f1', embedModel: 'bge-m3', url: 'https://x.test/a',
   };
 
-  await run('decideReuse: an equal fingerprint means the same document', () => {
+  await t.test('decideReuse: an equal fingerprint means the same document', () => {
     // Without this a nightly run of 4000 items went through renderMarkdown 4000
     // times only to say `skipped` 3980 times afterwards.
     assert.equal(decideReuse(known, known.url, 'f1', 'bge-m3', false).reuseHash, true);
   });
 
-  await run('decideReuse: each of the five conditions can reject it on its own', () => {
+  await t.test('decideReuse: each of the five conditions can reject it on its own', () => {
     assert.equal(decideReuse(null, known.url, 'f1', 'bge-m3', false).reuseHash, false);
     assert.equal(decideReuse({ ...known, hash: null }, known.url, 'f1', 'bge-m3', false).reuseHash, false);
     assert.equal(decideReuse(known, known.url, 'other', 'bge-m3', false).reuseHash, false);
@@ -210,7 +220,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(decideReuse(known, known.url, 'f1', 'bge-m3', true).reuseHash, false);
   });
 
-  await run('isUnchanged: URL, model and content hash must all three match', () => {
+  await t.test('isUnchanged: URL, model and content hash must all three match', () => {
     assert.equal(isUnchanged(known, known.url, 'bge-m3', 'h1'), true);
     assert.equal(isUnchanged(known, 'https://x.test/moved', 'bge-m3', 'h1'), false);
     assert.equal(isUnchanged(known, known.url, 'mxbai', 'h1'), false);
@@ -220,20 +230,20 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= model.ts ================= */
 
-  await run('unwrapError: knows both shapes and falls back on the raw text', () => {
+  await t.test('unwrapError: knows both shapes and falls back on the raw text', () => {
     assert.equal(unwrapError('{"error":"model not found"}'), 'model not found');
     assert.equal(unwrapError('{"error":{"message":"bad request","type":"invalid"}}'), 'bad request');
     assert.equal(unwrapError('plain text'), 'plain text');
     assert.equal(unwrapError('{"something":"other"}'), '{"something":"other"}');
   });
 
-  await run('unwrapError: truncated JSON does not throw, because the body gets truncated', () => {
+  await t.test('unwrapError: truncated JSON does not throw, because the body gets truncated', () => {
     // The caller cuts at 8192 bytes; half a JSON object is therefore reachable.
     assert.equal(unwrapError('{"error":{"message":"bad req'), '{"error":{"message":"bad req');
     assert.equal(unwrapError(''), '');
   });
 
-  await run('hintForStatus: the next step differs per protocol', () => {
+  await t.test('hintForStatus: the next step differs per protocol', () => {
     // `ollama pull` against someone running vLLM is the wrong next step, and
     // that message goes to the visitor untranslated.
     assert.match(hintForStatus(404, 'ollama')!, /ollama pull/);
@@ -243,7 +253,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.match(hintForStatus(400, 'openai')!, /system role/);
   });
 
-  await run('hintForStatus: 5xx is the only open-ended branch, the rest stays silent', () => {
+  await t.test('hintForStatus: 5xx is the only open-ended branch, the rest stays silent', () => {
     assert.match(hintForStatus(500, 'ollama')!, /server log/);
     assert.match(hintForStatus(503, 'openai')!, /server log/);
     assert.equal(hintForStatus(200, 'ollama'), undefined);
@@ -253,12 +263,12 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= provider.ts ================= */
 
-  await run('modelAvailable: without a tag any variant is allowed', () => {
+  await t.test('modelAvailable: without a tag any variant is allowed', () => {
     assert.equal(modelAvailable(['qwen2.5:32b'], 'qwen2.5'), true);
     assert.equal(modelAvailable(['qwen2.5'], 'qwen2.5'), true);
   });
 
-  await run('modelAvailable: with a tag that tag really has to be there', () => {
+  await t.test('modelAvailable: with a tag that tag really has to be there', () => {
     // Otherwise `qwen2.5:32b` approves the requested `qwen2.5:7b`, and the
     // error only surfaces as a 404 on the first question.
     assert.equal(modelAvailable(['qwen2.5:32b'], 'qwen2.5:7b'), false);
@@ -272,7 +282,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(modelAvailable(['qwen2.5-coder:7b'], 'qwen2.5:7b'), false);
   });
 
-  await run('findModel: an exact tag wins over the first variant of the same family', () => {
+  await t.test('findModel: an exact tag wins over the first variant of the same family', () => {
     // Family-only matching let the first listed variant decide the thinking
     // capability for all of them.
     const models = [
@@ -289,14 +299,14 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(findModel(models, 'mistral'), undefined);
   });
 
-  await run('isCompleteFinish: stop, eos_token, stop_sequence and end_turn are natural endings', () => {
+  await t.test('isCompleteFinish: stop, eos_token, stop_sequence and end_turn are natural endings', () => {
     // Only `stop` counted, so every TGI answer (`eos_token`) was reported as
     // incomplete.
     for (const reason of ['stop', 'eos_token', 'stop_sequence', 'end_turn']) assert.equal(isCompleteFinish(reason), true, reason);
     for (const reason of ['length', 'content_filter', '', null, undefined]) assert.equal(isCompleteFinish(reason), false, String(reason));
   });
 
-  await run('readTimeout: the first-token budget until content arrives, then the idle limit', () => {
+  await t.test('readTimeout: the first-token budget until content arrives, then the idle limit', () => {
     // The idle limit of 60 s started right after the headers, so a vLLM that
     // sent its headers at once and evaluated a long prompt for 90 s was cut off.
     assert.deepEqual(readTimeout({ firstTokenBy: 1_000_000 + 500_000 }, 1_000_000), { ms: 500_000, firstToken: true });
@@ -306,7 +316,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(readTimeout({ firstTokenBy: 5 }, 1_000_000).ms, 1);
   });
 
-  await run('shouldPreload: Ollama only, and only when switched on', () => {
+  await t.test('shouldPreload: Ollama only, and only when switched on', () => {
     const ep = { protocol: 'ollama', preload: true } as ChatEndpoint;
     assert.equal(shouldPreload(ep), true);
     assert.equal(shouldPreload({ ...ep, preload: false }), false);
@@ -314,7 +324,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(shouldPreload({ ...ep, protocol: 'openai' }), false);
   });
 
-  await run('looksLikeSystemRoleError: only a 400 that is about the system role', () => {
+  await t.test('looksLikeSystemRoleError: only a 400 that is about the system role', () => {
     assert.equal(looksLikeSystemRoleError(new ModelError('System role not supported', undefined, 400)), true);
     assert.equal(looksLikeSystemRoleError(new ModelError('system role not supported', undefined, 400)), true);
     // A 400 about something else must not provoke a second attempt: that turns
@@ -330,7 +340,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     source: 'a', pageId: id, url: `https://x.test/${id}`, heading, text,
   }] as const;
 
-  await run('rrfFuse: the score is weight / (k + rank), with rank starting at 1', () => {
+  await t.test('rrfFuse: the score is weight / (k + rank), with rank starting at 1', () => {
     const chunks = new Map([chunk(1, 'one'), chunk(2, 'two')]);
     const out = rrfFuse([{ hits: [{ id: 1, score: 9 }, { id: 2, score: 8 }], field: 'vector', weight: 1 }], chunks, 60);
     assert.equal(out.get(1)!.score, 1 / 61);
@@ -339,7 +349,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(out.get(1)!.keyword, null);
   });
 
-  await run('rrfFuse: two lists add up on the same row', () => {
+  await t.test('rrfFuse: two lists add up on the same row', () => {
     const chunks = new Map([chunk(1, 'one'), chunk(2, 'two')]);
     const out = rrfFuse([
       { hits: [{ id: 1, score: 9 }], field: 'vector', weight: 1 },
@@ -350,7 +360,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(out.get(1)!.keyword, 1);
   });
 
-  await run('rrfFuse: a dropped duplicate does not consume a rank', () => {
+  await t.test('rrfFuse: a dropped duplicate does not consume a rank', () => {
     // Otherwise everything below the duplicate drops a step for no reason.
     const chunks = new Map([chunk(1, 'same'), chunk(2, 'same'), chunk(3, 'other')]);
     // Do 1 and 2 carry the same text within the same page? No — the pageId
@@ -370,7 +380,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(chunks.size, 3);
   });
 
-  await run('rrfFuse: the first id seen represents the passage in both lists', () => {
+  await t.test('rrfFuse: the first id seen represents the passage in both lists', () => {
     // Otherwise two lists make two half scores on two rows instead of one whole
     // score on one row.
     const duplicate = new Map([
@@ -385,14 +395,14 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(out.get(1)!.score, 2 / 61);
   });
 
-  await run('rrfFuse: an id without a chunk is skipped', () => {
+  await t.test('rrfFuse: an id without a chunk is skipped', () => {
     const chunks = new Map([chunk(1, 'one')]);
     const out = rrfFuse([{ hits: [{ id: 99, score: 9 }, { id: 1, score: 8 }], field: 'vector', weight: 1 }], chunks, 60);
     assert.equal(out.size, 1);
     assert.equal(out.get(1)!.vector, 1);
   });
 
-  await run('isExhausted: stops the doubling as soon as there is nothing left to fetch', () => {
+  await t.test('isExhausted: stops the doubling as soon as there is nothing left to fetch', () => {
     // Besides the ceiling this is the only brake on the `for (;;)`.
     assert.equal(isExhausted(5, 5, 5, 10), true);
     assert.equal(isExhausted(10, 5, 5, 10), false);
@@ -412,7 +422,7 @@ export async function testUnitCore(check: Check): Promise<void> {
   const hitsOf = (...ids: number[]) => ids.map((id, i) => ({ id, score: 100 - i }));
   const rank = { topK: 2, minScore: 0, minVectorScore: 0, recencyBoost: 0, recencyHalfLifeDays: 180, candidates: 2, ceiling: 8 };
 
-  await run('rankCandidates: a widening round reads a prefix, not a new search', () => {
+  await t.test('rankCandidates: a widening round reads a prefix, not a new search', () => {
     // The old loop asked the store again per round, redoing the vector scan up
     // to four times. Round 1 (limit 2) sees ids 1 and 2 — one passage, fewer
     // than topK and not exhausted; round 2 (limit 4) reaches id 3.
@@ -422,12 +432,12 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal('hits' in out && out.hits[1]!.keyword, 2);
   });
 
-  await run('rankCandidates: the budget stays bounded when every candidate is redundant', () => {
+  await t.test('rankCandidates: the budget stays bounded when every candidate is redundant', () => {
     const out = rankCandidates({ vectorHits: [], keywordHits: hitsOf(1, 2, 1, 2, 1, 2, 1, 2) }, refs(), rank);
     assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [1]);
   });
 
-  await run('rankCandidates: a round without refs names what it misses; a gone id is not missing', () => {
+  await t.test('rankCandidates: a round without refs names what it misses; a gone id is not missing', () => {
     const partial = new Map([...refs()].filter(([id]) => id <= 2));
     const lists = { vectorHits: [], keywordHits: hitsOf(1, 2, 3, 4) };
     assert.deepEqual(rankCandidates(lists, partial, rank), { missing: [3, 4] });
@@ -436,7 +446,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.deepEqual('hits' in out && out.hits.map((h) => h.id), [1]);
   });
 
-  await run('rankCandidates: minVectorScore before fusion, minScore before the recency weighting', () => {
+  await t.test('rankCandidates: minVectorScore before fusion, minScore before the recency weighting', () => {
     const now = Date.parse('2026-09-26');
     const dated = refs();
     dated.set(4, ref(9, 'four', now));
@@ -449,7 +459,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.deepEqual('hits' in strict && strict.hits, []);
   });
 
-  await run('attachChunks: a chunk id that now holds other text is stale, not cited', () => {
+  await t.test('attachChunks: a chunk id that now holds other text is stale, not cited', () => {
     // SQLite hands the highest rowids out again after a delete, so between the
     // ranking and the fetch an id can come to mean another passage.
     const chunk = (id: number, pageId: number, text: string): StoredChunk => ({
@@ -466,7 +476,7 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= store.ts ================= */
 
-  await run('needsFtsRebuild: the flag or a count difference, not the count alone', () => {
+  await t.test('needsFtsRebuild: the flag or a count difference, not the count alone', () => {
     // The old version looked only at the counts and missed every divergence
     // with an equal number of rows.
     assert.equal(needsFtsRebuild(true, 100, 100), true);
@@ -477,28 +487,28 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   const cache = { model: 'bge-m3', revision: 5, dataVersion: 12 };
 
-  await run('cacheDecision: unchanged means reuse', () => {
+  await t.test('cacheDecision: unchanged means reuse', () => {
     assert.equal(cacheDecision(cache, 'bge-m3', 5, 12), 'reuse');
   });
 
-  await run('cacheDecision: a higher revision invalidates only the changed pages', () => {
+  await t.test('cacheDecision: a higher revision invalidates only the changed pages', () => {
     assert.equal(cacheDecision(cache, 'bge-m3', 6, 13), 'invalidate');
   });
 
-  await run('cacheDecision: empty, a different model or a rolled-back revision is a reset', () => {
+  await t.test('cacheDecision: empty, a different model or a rolled-back revision is a reset', () => {
     assert.equal(cacheDecision(null, 'bge-m3', 5, 12), 'reset');
     assert.equal(cacheDecision(cache, 'mxbai', 5, 12), 'reset');
     assert.equal(cacheDecision(cache, 'bge-m3', 4, 12), 'reset');
   });
 
-  await run('cacheDecision: a foreign writer is a reset, because we do not know what changed', () => {
+  await t.test('cacheDecision: a foreign writer is a reset, because we do not know what changed', () => {
     // data_version moved up while vectorRevision stayed the same.
     assert.equal(cacheDecision(cache, 'bge-m3', 5, 13), 'reset');
     // Our own writes bump both; that is simply an invalidate.
     assert.equal(cacheDecision(cache, 'bge-m3', 6, 12), 'invalidate');
   });
 
-  await run('mayCache: full is full, and zero bytes is not kept', () => {
+  await t.test('mayCache: full is full, and zero bytes is not kept', () => {
     // Nothing is evicted on purpose: under a sequential scan LRU throws away
     // exactly what is due again a few steps later (measured: 5% hit rate
     // instead of 50%).
@@ -509,14 +519,14 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(mayCache(0, 100, 0), false);
   });
 
-  await run('rewriteAnchor: the fragment moves along with the page', () => {
+  await t.test('rewriteAnchor: the fragment moves along with the page', () => {
     assert.equal(rewriteAnchor('https://old.test/a', 'https://new.test/b', 'https://old.test/a#heading'),
       'https://new.test/b#heading');
     assert.equal(rewriteAnchor('https://old.test/a', 'https://new.test/b', 'https://old.test/a'),
       'https://new.test/b');
   });
 
-  await run('rewriteAnchor: if the prefix does not fit, it becomes the top of the page', () => {
+  await t.test('rewriteAnchor: if the prefix does not fit, it becomes the top of the page', () => {
     // Sticking a fragment onto a different URL would produce a link that goes
     // nowhere; the top of the page is the honest answer.
     assert.equal(rewriteAnchor('https://old.test/a', 'https://new.test/b', 'https://something/other#heading'),
@@ -525,12 +535,12 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= search-worker-client.ts ================= */
 
-  await run('restartDecision: do not restart while shutting down', () => {
+  await t.test('restartDecision: do not restart while shutting down', () => {
     // Otherwise a clean shutdown is a restart loop.
     assert.equal(restartDecision(true, 0, 5, 'exit 0').action, 'stop');
   });
 
-  await run('restartDecision: restart up to the limit, then give up', () => {
+  await t.test('restartDecision: restart up to the limit, then give up', () => {
     // The worker carries the vector matrices, so OOM is the most likely end
     // here — and that is exactly what is recoverable.
     for (let n = 0; n < 5; n++) {
@@ -545,14 +555,14 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= config.ts ================= */
 
-  await run('normalizeHost: host:port is allowed, because fetch wants a full URL', () => {
+  await t.test('normalizeHost: host:port is allowed, because fetch wants a full URL', () => {
     assert.equal(normalizeHost('localhost:11434'), 'http://localhost:11434');
     assert.equal(normalizeHost('  localhost:11434  '), 'http://localhost:11434');
     assert.equal(normalizeHost('http://x.test'), 'http://x.test');
     assert.equal(normalizeHost('HTTPS://x.test'), 'HTTPS://x.test');
   });
 
-  await run('mergeSection: returns a copy and leaves the defaults untouched', () => {
+  await t.test('mergeSection: returns a copy and leaves the defaults untouched', () => {
     // Otherwise a later override pollutes the module-global DEFAULTS object,
     // and you only notice that on the second loadConfig in one process.
     const base = { host: 'a', port: 1 };
@@ -562,7 +572,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.notEqual(out, base);
   });
 
-  await run('mergeSection: an unknown key is an error, not silence', () => {
+  await t.test('mergeSection: an unknown key is an error, not silence', () => {
     // `"timeoutms": 1` loaded without a single word, with the default in it.
     assert.throws(() => mergeSection({ timeoutMs: 1 }, { timeoutms: 2 }, 'chat', 'test.json'),
       /Unknown key "chat\.timeoutms"/);
@@ -570,14 +580,14 @@ export async function testUnitCore(check: Check): Promise<void> {
       /Unknown keys "chat\.c", "chat\.d"/);
   });
 
-  await run('mergeSection: absent is fine, anything other than an object is not', () => {
+  await t.test('mergeSection: absent is fine, anything other than an object is not', () => {
     assert.deepEqual(mergeSection({ a: 1 }, undefined, 'chat', 'test.json'), { a: 1 });
     assert.throws(() => mergeSection({ a: 1 }, 'text', 'chat', 'test.json'), /must be an object/);
     assert.throws(() => mergeSection({ a: 1 }, [1], 'chat', 'test.json'), /must be an object/);
     assert.throws(() => mergeSection({ a: 1 }, null, 'chat', 'test.json'), /must be an object/);
   });
 
-  await run('checkTypes: a field keeps the type of its default', () => {
+  await t.test('checkTypes: a field keeps the type of its default', () => {
     // `concurrency: "four"` ended up as NaN in `Array.from({ length: NaN })`:
     // zero workers, zero pages, and a diagnosis that sent you to the network
     // for a typo in the config.
@@ -587,28 +597,28 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.throws(() => checkTypes({ n: 1 }, { n: -1 }, 'chat', 'x'), /must be a number of 0 or higher/);
   });
 
-  await run('checkTypes: only keepAlive may be a number where text belongs', () => {
+  await t.test('checkTypes: only keepAlive may be a number where text belongs', () => {
     // The number exception applied by accident to *every* text field: `"model": 3`
     // got through that way and only blew up in provider.ts on `.trim()`.
     assert.doesNotThrow(() => checkTypes({ keepAlive: '10m' }, { keepAlive: -1 as never }, 'chat', 'x'));
     assert.throws(() => checkTypes({ model: '' }, { model: 3 as never }, 'chat', 'x'), /must be text/);
   });
 
-  await run('checkTypes: for some fields zero is not a choice but silence', () => {
+  await t.test('checkTypes: for some fields zero is not a choice but silence', () => {
     assert.throws(() => checkTypes({ topK: 8 }, { topK: 0 }, 'search', 'x'), /at least 1/);
     assert.throws(() => checkTypes({ port: 4173 }, { port: 0 }, 'server', 'x'), /at least 1/);
     // recencyBoost *may* be zero: that turns the recency weighting off.
     assert.doesNotThrow(() => checkTypes({ recencyBoost: 0.15 }, { recencyBoost: 0 }, 'search', 'x'));
   });
 
-  await run('checkTypes: whole numbers and upper bounds', () => {
+  await t.test('checkTypes: whole numbers and upper bounds', () => {
     assert.throws(() => checkTypes({ port: 4173 }, { port: 80.5 }, 'server', 'x'), /must be a whole number/);
     assert.throws(() => checkTypes({ topK: 8 }, { topK: 8.5 }, 'search', 'x'), /must be a whole number/);
     assert.throws(() => checkTypes({ minVectorScore: 0.35 }, { minVectorScore: 2 }, 'search', 'x'), /must lie between 0 and 1/);
     assert.doesNotThrow(() => checkTypes({ minScore: 0.01 }, { minScore: 0.5 }, 'search', 'x'));
   });
 
-  await run('mergeSection: a prototype key is an unknown key, not a known one', () => {
+  await t.test('mergeSection: a prototype key is an unknown key, not a known one', () => {
     // `k in base` walks the prototype, so `toString` and `constructor` loaded
     // without a word. `__proto__` as JSON.parse makes it: an own property.
     for (const key of ['toString', 'constructor', 'hasOwnProperty', '__proto__']) {
@@ -619,7 +629,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.deepEqual(mergeSection({ topK: 8 }, { topK: 5 }, 'search', 'x'), { topK: 5 });
   });
 
-  await run('readText: a wrong-typed dbPath, title, subtitle or answerLanguage is an error, not the default', () => {
+  await t.test('readText: a wrong-typed dbPath, title, subtitle or answerLanguage is an error, not the default', () => {
     // `"dbPath": 42` silently put the index back on data/index.db instead of on
     // the volume, where it is gone at the next container restart.
     for (const key of ['dbPath', 'title', 'subtitle', 'answerLanguage']) {
@@ -633,7 +643,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.throws(() => readText({ dbPath: ' ' }, 'dbPath', 'data/index.db', 'x', true), /"dbPath" in x is empty/);
   });
 
-  await run('checkCrossFields: overlap below the chunk size, topK within the candidates', () => {
+  await t.test('checkCrossFields: overlap below the chunk size, topK within the candidates', () => {
     const chunk = { targetChars: 1400, overlapChars: 200, minChars: 120 };
     const search = { candidates: 60, topK: 8 } as Parameters<typeof checkCrossFields>[1];
     assert.doesNotThrow(() => checkCrossFields(chunk, search, 'x'));
@@ -649,7 +659,7 @@ export async function testUnitCore(check: Check): Promise<void> {
   /** A closable that records when it was closed. */
   const closable = (log: string[], name: string) => ({ close: async () => { log.push(name); } });
 
-  await run('createShutdown: a signal during startup waits for it and then closes the store', async () => {
+  await t.test('createShutdown: a signal during startup waits for it and then closes the store', async () => {
     // A signal while `createApp` ran found nothing to close and exited on the
     // spot, with the store open and the WAL not checkpointed.
     const log: string[] = [];
@@ -669,7 +679,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.deepEqual(log, ['machine', 'app', 'exit 0']);
   });
 
-  await run('createShutdown: a second signal forces exit 130', async () => {
+  await t.test('createShutdown: a second signal forces exit 130', async () => {
     const exits: number[] = [];
     const shutdown = createShutdown((code) => exits.push(code), () => {});
     shutdown.starting(new Promise(() => {}));
@@ -678,7 +688,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.deepEqual(exits, [130]);
   });
 
-  await run('createShutdown: a failed startup or a failed close still exits', async () => {
+  await t.test('createShutdown: a failed startup or a failed close still exits', async () => {
     const exits: number[] = [];
     const failed = createShutdown((code) => exits.push(code), () => {});
     failed.starting(Promise.reject(new Error('store locked')));
@@ -695,30 +705,30 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.match(reports[0]!, /Shutting down failed: busy/);
   });
 
-  await run('readSources: a valid list comes back trimmed', () => {
+  await t.test('readSources: a valid list comes back trimmed', () => {
     assert.deepEqual(readSources([{ id: ' jira ', title: ' Jira ' }]), [{ id: 'jira', title: 'Jira' }]);
   });
 
-  await run('readSources: a duplicate id points at the earlier position', () => {
+  await t.test('readSources: a duplicate id points at the earlier position', () => {
     // Two sources with the same id share their pages, their label and their
     // cleanup, and that is invisible in the index.
     assert.throws(() => readSources([{ id: 'a', title: 'A' }, { id: 'a', title: 'B' }]),
       /sources\[1\]\.id "a" is already used by sources\[0\]/);
   });
 
-  await run('readSources: a bare URL string says *why* that is no longer possible', () => {
+  await t.test('readSources: a bare URL string says *why* that is no longer possible', () => {
     assert.throws(() => readSources(['https://x.test']), /a bare URL string cannot carry an "id"/);
     assert.throws(() => readSources([42]), /must be an object/);
   });
 
-  await run('readSources: id and title are both required', () => {
+  await t.test('readSources: id and title are both required', () => {
     assert.throws(() => readSources([{ title: 'A' }]), /sources\[0\] has no "id"/);
     assert.throws(() => readSources([{ id: '  ', title: 'A' }]), /has no "id"/);
     assert.throws(() => readSources([{ id: 'a' }]), /sources\[0\]\.title is missing/);
     assert.throws(() => readSources([{ id: 'a', title: '   ' }]), /title is missing/);
   });
 
-  await run('readSources: the id goes into the query string and is therefore restricted', () => {
+  await t.test('readSources: the id goes into the query string and is therefore restricted', () => {
     for (const id of ['a b', 'a/b', 'a?b', 'a&b', 'ä']) {
       assert.throws(() => readSources([{ id, title: 'A' }]), /may only contain letters, digits/, id);
     }
@@ -727,7 +737,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     }
   });
 
-  await run('readSources: the crawl fields that moved away are refused by name', () => {
+  await t.test('readSources: the crawl fields that moved away are refused by name', () => {
     // "Unknown key" would send you looking for a typo that is not there.
     for (const field of ['url', 'path', 'scope', 'maxPages', 'include', 'exclude']) {
       assert.throws(() => readSources([{ id: 'a', title: 'A', [field]: 'x' }]),
@@ -738,12 +748,12 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= upload.ts ================= */
 
-  await run('applyHeadingAnchors: {#id} becomes a real id on the heading', () => {
+  await t.test('applyHeadingAnchors: {#id} becomes a real id on the heading', () => {
     assert.equal(applyHeadingAnchors('<h2>Comment — X {#comment-88530}</h2>'),
       '<h2 id="comment-88530">Comment — X</h2>');
   });
 
-  await run('applyHeadingAnchors: inline markup in the heading survives', () => {
+  await t.test('applyHeadingAnchors: inline markup in the heading survives', () => {
     // With `[^<]` the match stopped at the first inline tag: the heading got no
     // id (so the citation landed on the top of the page) and `{#comment-1}`
     // stayed there literally — in the heading text, in FTS and in the embedding.
@@ -751,25 +761,25 @@ export async function testUnitCore(check: Check): Promise<void> {
       '<h2 id="comment-1">Comment — <strong>De Vries</strong></h2>');
   });
 
-  await run('applyHeadingAnchors: never runs past the next heading', () => {
+  await t.test('applyHeadingAnchors: never runs past the next heading', () => {
     // With `[\s\S]` the anchor landed on the wrong chunk.
     const out = applyHeadingAnchors('<h2>First</h2><p>text</p><h2>Second {#two}</h2>');
     assert.equal(out, '<h2>First</h2><p>text</p><h2 id="two">Second</h2>');
   });
 
-  await run('applyHeadingAnchors: without an anchor nothing changes', () => {
+  await t.test('applyHeadingAnchors: without an anchor nothing changes', () => {
     assert.equal(applyHeadingAnchors('<h2>Regular heading</h2>'), '<h2>Regular heading</h2>');
     assert.equal(applyHeadingAnchors('<p>Leave {#this} alone</p>'), '<p>Leave {#this} alone</p>');
   });
 
-  await run('applyHeadingAnchors: whitespace around the anchor goes, whatever the kind', () => {
+  await t.test('applyHeadingAnchors: whitespace around the anchor goes, whatever the kind', () => {
     assert.equal(applyHeadingAnchors('<h3>A \t\n{#x}  </h3>'), '<h3 id="x">A</h3>');
     assert.equal(applyHeadingAnchors('<h2>{#only}</h2>'), '<h2 id="only"></h2>');
     // Only the last anchor counts; an earlier one is heading text.
     assert.equal(applyHeadingAnchors('<h2>A {#x} {#y}</h2>'), '<h2 id="y">A {#x}</h2>');
   });
 
-  await run('applyHeadingAnchors: a long run of spaces in a heading is not quadratic', () => {
+  await t.test('applyHeadingAnchors: a long run of spaces in a heading is not quadratic', () => {
     // `(…)*?\s*\{#` tried the `\s*` from every position in the run: 20,000
     // spaces took 0.9 s, 40,000 about four times that — on uploaded content.
     const html = `<h2>a${' '.repeat(40_000)}b</h2>`.repeat(3);
@@ -785,20 +795,20 @@ export async function testUnitCore(check: Check): Promise<void> {
     text, headingPath: ['Title'], anchor: null, code: false, table: false, ...extra,
   } as never);
 
-  await run('splitOversized: what fits stays one block', () => {
+  await t.test('splitOversized: what fits stays one block', () => {
     const pieces = splitOversized(block('short'), 1000);
     assert.equal(pieces.length, 1);
     assert.equal(pieces[0]!.text, 'short');
   });
 
-  await run('splitOversized: every piece stays within the limit', () => {
+  await t.test('splitOversized: every piece stays within the limit', () => {
     const longText = Array.from({ length: 40 }, (_, i) => `Line number ${i} with some text too.`).join(' ');
     const pieces = splitOversized(block(longText), 200);
     assert(pieces.length > 1);
     for (const piece of pieces) assert(piece.text.length <= 200, `${piece.text.length}: ${piece.text}`);
   });
 
-  await run('splitOversized: code is neither trimmed nor duplicated', () => {
+  await t.test('splitOversized: code is neither trimmed nor duplicated', () => {
     // Indentation and significant spaces are content; together the pieces
     // contain exactly the same code, without overlap.
     // A code block arrives here already fenced; that is the assumption of the
@@ -813,7 +823,7 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert(together.includes('    line_0()'), 'indentation gone');
   });
 
-  await run('splitOversized: a table repeats its header row in every piece', () => {
+  await t.test('splitOversized: a table repeats its header row in every piece', () => {
     // Without that, everything after the first piece is no longer a table and
     // the model cannot see what column 3 means.
     const rows = Array.from({ length: 40 }, (_, i) => `| row${i} | value${i} | third${i} |`).join('\n');
@@ -827,14 +837,529 @@ export async function testUnitCore(check: Check): Promise<void> {
     }
   });
 
-  await run('splitOversized: one word longer than the limit yields no empty piece', () => {
+  await t.test('splitOversized: one word longer than the limit yields no empty piece', () => {
     const pieces = splitOversized(block('x'.repeat(500)), 100);
     assert(pieces.length >= 1);
     for (const piece of pieces) assert(piece.text.length > 0);
   });
 
-  await run('splitOversized: never cuts a surrogate pair in half', () => {
+  await t.test('splitOversized: never cuts a surrogate pair in half', () => {
     const pieces = splitOversized(block('😀'.repeat(200)), 100);
     for (const piece of pieces) assert(!/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(piece.text), JSON.stringify(piece.text.slice(-4)));
   });
-}
+});
+
+/**
+ * A second round of unit tests on the core: what was still sitting behind a
+ * route, a cheerio walk or a SQLite connection after the first round, plus a
+ * number of functions that were exported but never called directly — those
+ * showed up in the coverage as "covered" because some integration test happened
+ * to pass by.
+ */
+test('Unit — core logic, round two', async (t) => {
+
+  /* ================= request.ts, second round ================= */
+
+  await t.test('abortOnClose: a completed response is not an aborted request', () => {
+    // Without this guard *every* successful response aborted the work behind it.
+    assert.equal(abortOnClose(true), false);
+    assert.equal(abortOnClose(false), true);
+  });
+
+  await t.test('sseAfterWrite: a full socket means waiting, not an error', () => {
+    assert.equal(sseAfterWrite(true), 'continue');
+    assert.equal(sseAfterWrite(false), 'wait');
+  });
+
+  await t.test('mayHeartbeat: do not knock on a socket that is already full or closed', () => {
+    // The heartbeat skipped the write as soon as `writableNeedDrain` was set,
+    // and therefore did not notice that the consumer was not reading.
+    assert.equal(mayHeartbeat(false, false), true);
+    assert.equal(mayHeartbeat(false, true), false);
+    assert.equal(mayHeartbeat(true, false), false);
+  });
+
+  await t.test('uploadSummary: the four statuses are counted separately', () => {
+    // On a repeated run you want to see *what* changed, not only *that*
+    // something changed.
+    const out = uploadSummary([
+      { status: 'new' }, { status: 'new' }, { status: 'updated' },
+      { status: 'skipped' }, { status: 'skipped' }, { status: 'skipped' }, { status: 'failed' },
+    ], { started: 100, processingStarted: 150, now: 900 });
+    assert.equal(out.new, 2);
+    assert.equal(out.updated, 1);
+    assert.equal(out.skipped, 3);
+    assert.equal(out.failed, 1);
+    assert.equal(out.results.length, 7);
+  });
+
+  await t.test('uploadSummary: queueMs is the waiting time, totalMs the whole request', () => {
+    const out = uploadSummary([], { started: 100, processingStarted: 150.4, now: 900.6 });
+    assert.equal(out.timings.queueMs, 50);
+    assert.equal(out.timings.totalMs, 801);
+    assert.equal(out.new + out.updated + out.skipped + out.failed, 0);
+  });
+
+  /* ================= model.ts ================= */
+
+  await t.test('splitLines: keeps the unfinished tail apart', () => {
+    // A line that falls across two network chunks is the normal course of
+    // events; without keeping the rest, every second `data:` line misses its
+    // beginning.
+    assert.deepEqual(splitLines('one\ntwo\nth'), { lines: ['one', 'two'], rest: 'th' });
+    assert.deepEqual(splitLines('one\ntwo\n'), { lines: ['one', 'two'], rest: '' });
+    assert.deepEqual(splitLines('nothing yet'), { lines: [], rest: 'nothing yet' });
+    assert.deepEqual(splitLines(''), { lines: [], rest: '' });
+  });
+
+  await t.test('splitLines: empty lines stay, because SSE separates with them', () => {
+    assert.deepEqual(splitLines('data: 1\n\ndata: 2\n'), { lines: ['data: 1', '', 'data: 2'], rest: '' });
+  });
+
+  await t.test('unreachableHint: `ollama serve` only where that is the next step', () => {
+    // With protocol `openai` you start nothing with `ollama serve`; sending that
+    // hint is the wrong next step for someone running vLLM.
+    assert.doesNotMatch(unreachableHint('openai'), /ollama serve/);
+    assert.match(unreachableHint('ollama'), /ollama serve/);
+    assert.match(unreachableHint(null), /ollama serve/);
+  });
+
+  /* ================= indexer.ts ================= */
+
+  await t.test('dimensionConflict: measures against the first *new* vector', () => {
+    // Not against `vectors[0]`: that one may be reused and therefore come from
+    // the old model.
+    const old = new Float32Array(1024);
+    const fresh = new Float32Array(768);
+    const vectors: Float32Array[] = [old, fresh];
+    assert.equal(dimensionConflict(vectors, 1), true);
+    assert.equal(dimensionConflict([new Float32Array(768), new Float32Array(768)], 1), false);
+  });
+
+  await t.test('dimensionConflict: skips the holes, because the array is sparsely filled', () => {
+    // `vectors` is assigned per index; `.some()` skips holes, and that breaks
+    // the moment someone turns it into a plain for loop.
+    const vectors: Float32Array[] = [];
+    vectors[0] = new Float32Array(768);
+    vectors[3] = new Float32Array(768);
+    assert.equal(dimensionConflict(vectors, 3), false);
+    assert.equal(dimensionConflict([], 0), false);
+  });
+
+  await t.test('isEmpty: distinguishes an empty extraction from an indexed page', () => {
+    assert.equal(isEmpty({ empty: true, url: 'https://x' } as never), true);
+    assert.equal(isEmpty({ chunks: 3 } as never), false);
+  });
+
+  /* ================= config.ts ================= */
+
+  const endpoint = () => ({ host: 'localhost:11434', protocol: 'auto', keepAlive: '10m' });
+
+  await t.test('validateEndpoint: normalizes the host in place', () => {
+    // `"localhost:11434"` loaded just fine and only died on the first request
+    // with `Invalid URL`, presented as "start `ollama serve`".
+    const ep = endpoint();
+    validateEndpoint(ep, 'chat');
+    assert.equal(ep.host, 'http://localhost:11434');
+  });
+
+  await t.test('validateEndpoint: keepAlive as a string needs a unit', () => {
+    // Ollama parses with Go's time.ParseDuration: `"-1"` gives HTTP 400
+    // ("missing unit in duration"), and that came out as "start ollama serve".
+    assert.throws(() => validateEndpoint({ ...endpoint(), keepAlive: '-1' }, 'chat'), /duration with a unit/);
+    assert.throws(() => validateEndpoint({ ...endpoint(), keepAlive: '10' }, 'chat'), /duration with a unit/);
+    for (const value of ['10m', '30s', '500ms', '2h', '-1h']) {
+      assert.doesNotThrow(() => validateEndpoint({ ...endpoint(), keepAlive: value }, 'chat'), value);
+    }
+    // A number means seconds and may be anything, including -1 for unlimited.
+    assert.doesNotThrow(() => validateEndpoint({ ...endpoint(), keepAlive: -1 }, 'chat'));
+  });
+
+  await t.test('validateEndpoint: protocol knows exactly three values', () => {
+    for (const p of ['auto', 'ollama', 'openai']) {
+      assert.doesNotThrow(() => validateEndpoint({ ...endpoint(), protocol: p }, 'chat'), p);
+    }
+    assert.throws(() => validateEndpoint({ ...endpoint(), protocol: 'vllm' }, 'chat'), /"auto", "ollama" or "openai"/);
+  });
+
+  await t.test('validateEndpoint: a host without a hostname is an error', () => {
+    assert.throws(() => validateEndpoint({ ...endpoint(), host: 'http://' }, 'chat'), /is not a usable URL/);
+    assert.throws(() => validateEndpoint({ ...endpoint(), host: '' }, 'chat'), /is not a usable URL/);
+  });
+
+  await t.test('readEnv: the old AI_SITE_ name is an error, not silence', () => {
+    // Whoever sets `AI_SITE_...` and sees nothing happen thinks the flag works.
+    const name = 'TESTFLAG_UNIT';
+    delete process.env[`SITEMIND_${name}`];
+    delete process.env[`AI_SITE_${name}`];
+    assert.equal(readEnv(name), undefined);
+    process.env[`AI_SITE_${name}`] = '1';
+    try {
+      assert.throws(() => readEnv(name), /since the rename the variable is called SITEMIND_/);
+      // The new name wins and the old one is then no longer looked at.
+      process.env[`SITEMIND_${name}`] = 'new';
+      assert.equal(readEnv(name), 'new');
+      // An empty value is set and not absent.
+      process.env[`SITEMIND_${name}`] = '';
+      assert.equal(readEnv(name), '');
+    } finally {
+      delete process.env[`AI_SITE_${name}`];
+      delete process.env[`SITEMIND_${name}`];
+    }
+  });
+
+  /* ================= extract.ts ================= */
+
+  const state = () => ({ headingPath: [] as string[], anchor: null as string | null, anchorLevel: 0 });
+
+  await t.test('applyHeading: the heading path follows the level', () => {
+    const s = state();
+    applyHeading(s, 1, 'Title', undefined);
+    assert.deepEqual(s.headingPath, ['Title']);
+    applyHeading(s, 2, 'Section', undefined);
+    assert.deepEqual(s.headingPath, ['Title', 'Section']);
+    applyHeading(s, 2, 'Other section', undefined);
+    assert.deepEqual(s.headingPath, ['Title', 'Other section']);
+  });
+
+  await t.test('applyHeading: a skipped level pads instead of inheriting', () => {
+    // Going from h2 to h4 must not take over a heading from another branch.
+    const s = state();
+    applyHeading(s, 2, 'Section', undefined);
+    applyHeading(s, 4, 'Deep', undefined);
+    assert.deepEqual(s.headingPath, ['', 'Section', '', 'Deep']);
+  });
+
+  await t.test('applyHeading: an own id becomes the anchor for everything below it', () => {
+    let s = applyHeading(state(), 2, 'FAQ', 'faq');
+    assert.equal(s.anchor, 'faq');
+    assert.equal(s.anchorLevel, 2);
+    // A deeper heading without an id keeps the anchor of the enclosing section.
+    s = applyHeading(s, 3, 'Subquestion', undefined);
+    assert.equal(s.anchor, 'faq');
+  });
+
+  await t.test('applyHeading: a sibling without an id does *not* inherit the anchor', () => {
+    // Otherwise a "Contact" chunk linked to `#faq` — the anchor of its
+    // predecessor at the same level.
+    let s = applyHeading(state(), 2, 'FAQ', 'faq');
+    s = applyHeading(s, 2, 'Contact', undefined);
+    assert.equal(s.anchor, null);
+    assert.equal(s.anchorLevel, 0);
+    // The same for a higher level.
+    let t = applyHeading(state(), 3, 'Deep', 'deep');
+    t = applyHeading(t, 2, 'New section', undefined);
+    assert.equal(t.anchor, null);
+  });
+
+  await t.test('fenceCode: the fence is longer than the longest run of backticks inside it', () => {
+    // Otherwise the code closes itself halfway.
+    assert.match(fenceCode('plain code'), /^```\n/);
+    const fenced = fenceCode('there is a ``` in here');
+    const fence = /^(`+)\n/.exec(fenced)![1]!;
+    assert(fence.length >= 4, `fence is ${fence.length} long`);
+    assert(fenced.endsWith(`\n${fence}`));
+  });
+
+  /* ================= store.ts ================= */
+
+  await t.test('pageQueries: the id goes before the URL', () => {
+    const q = pageQueries({ source: 'a', externalId: 'PROJ-1', url: 'https://x.test/a' });
+    assert.equal(q.length, 2);
+    assert.match(q[0]!.sql, /external_id = \?/);
+    assert.deepEqual(q[0]!.params, ['a', 'PROJ-1']);
+  });
+
+  await t.test('pageQueries: with an id only a legacy row may be taken over', () => {
+    // Without `external_id IS NULL` one item hijacks the row of another: two
+    // items with the same URL find each other, and the first one wins.
+    const withId = pageQueries({ source: 'a', externalId: 'PROJ-1', url: 'https://x.test/a' });
+    assert.match(withId[1]!.sql, /external_id IS NULL/);
+    const withoutId = pageQueries({ source: 'a', url: 'https://x.test/a' });
+    assert.equal(withoutId.length, 1);
+    assert.doesNotMatch(withoutId[0]!.sql, /external_id IS NULL/);
+  });
+
+  await t.test('pageQueries: without a url and without an id there is nothing to look up', () => {
+    assert.deepEqual(pageQueries({ source: 'a' }), []);
+    assert.equal(pageQueries({ source: 'a', externalId: 'x' }).length, 1);
+  });
+
+  await t.test('LruMap: reading moves an entry to the back, so the hottest one stays', () => {
+    // Without that move it is FIFO, and then the limit throws away exactly the
+    // statements of the startup path.
+    const cache = new LruMap<string, number>(3);
+    cache.set('a', 1); cache.set('b', 2); cache.set('c', 3);
+    assert.equal(cache.get('a'), 1);
+    cache.set('d', 4);
+    assert.equal(cache.get('b'), undefined, 'b was the oldest and should be gone');
+    assert.equal(cache.get('a'), 1);
+    assert.equal(cache.get('c'), 3);
+    assert.equal(cache.get('d'), 4);
+  });
+
+  await t.test('LruMap: the limit is never exceeded', () => {
+    const cache = new LruMap<number, number>(3);
+    for (let i = 0; i < 100; i++) cache.set(i, i);
+    assert.equal(cache.size, 3);
+    assert.deepEqual([...cache.keys()], [97, 98, 99]);
+  });
+
+  /** One block from loose vectors. */
+  const block = (ids: number[], vectors: number[][]): VectorBlock => {
+    const dim = vectors[0]!.length;
+    const matrix = new Float32Array(dim * vectors.length);
+    vectors.forEach((v, i) => matrix.set(v, i * dim));
+    return { ids: Float64Array.from(ids), matrix, dim };
+  };
+
+  await t.test('topKFromBlocks: returns the highest scores in order', () => {
+    const b = block([1, 2, 3], [[1, 0], [0.9, 0.1], [0, 1]]);
+    const out = topKFromBlocks(Float32Array.from([1, 0]), [b], 2);
+    assert.deepEqual(out.map((h) => h.id), [1, 2]);
+    assert(out[0]!.score > out[1]!.score);
+  });
+
+  await t.test('topKFromBlocks: fewer vectors than limit gives fewer, not empty slots', () => {
+    const out = topKFromBlocks(Float32Array.from([1, 0]), [block([7], [[1, 0]])], 5);
+    assert.equal(out.length, 1);
+    assert.equal(out[0]!.id, 7);
+  });
+
+  await t.test('topKFromBlocks: a block with a different dimension does not count', () => {
+    // That is a block from *another* embed model; comparing those produces a
+    // number that means nothing.
+    const other = block([9], [[1, 0, 0]]);
+    const out = topKFromBlocks(Float32Array.from([1, 0]), [other, block([1], [[1, 0]])], 5);
+    assert.deepEqual(out.map((h) => h.id), [1]);
+  });
+
+  await t.test('topKFromBlocks: the pruning never drops a real hit', () => {
+    // This is the dangerous kind of bug: an upper bound that is too low throws
+    // away correct results *without* anything visibly going wrong. The
+    // comparison is therefore against the outcome without pruning, on random
+    // data.
+    let seed = 42;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 - 0.5; };
+    const blocks: VectorBlock[] = [];
+    const all: { id: number; score: number }[] = [];
+    const query = Float32Array.from([rnd(), rnd(), rnd(), rnd()]);
+    let next = 1;
+    for (let b = 0; b < 20; b++) {
+      const base = [rnd(), rnd(), rnd(), rnd()];
+      const vectors = Array.from({ length: 8 }, () => base.map((x) => x + rnd() * 0.2));
+      const ids = vectors.map(() => next++);
+      blocks.push(block(ids, vectors));
+      vectors.forEach((v, i) => {
+        all.push({ id: ids[i]!, score: v.reduce((sum, x, d) => sum + x * query[d]!, 0) });
+      });
+    }
+    const expected = [...all].sort((a, b) => b.score - a.score).slice(0, 10).map((h) => h.id);
+    const out = topKFromBlocks(query, blocks, 10).map((h) => h.id);
+    assert.deepEqual(out, expected);
+  });
+
+  await t.test('LruMap: setting the same key again does not grow it', () => {
+    const cache = new LruMap<string, number>(3);
+    for (let i = 0; i < 10; i++) cache.set('a', i);
+    assert.equal(cache.size, 1);
+    assert.equal(cache.get('a'), 9);
+  });
+
+  /* ================= openai.ts ================= */
+
+  await t.test('foldSystemIntoUser: the system text goes before the first user turn', () => {
+    // Gemma-like chat templates refuse the system role with HTTP 400 from the
+    // Jinja template.
+    const out = foldSystemIntoUser([
+      { role: 'system', content: 'Instructions.' },
+      { role: 'user', content: 'Question?' },
+    ]);
+    assert.deepEqual(out, [{ role: 'user', content: 'Instructions.\n\nQuestion?' }]);
+  });
+
+  await t.test('foldSystemIntoUser: multiple system messages are merged', () => {
+    const out = foldSystemIntoUser([
+      { role: 'system', content: 'One.' },
+      { role: 'system', content: 'Two.' },
+      { role: 'assistant', content: 'Earlier.' },
+      { role: 'user', content: 'Question?' },
+    ]);
+    assert.equal(out.length, 2);
+    assert.equal(out[0]!.role, 'assistant');
+    assert.equal(out[1]!.content, 'One.\n\nTwo.\n\nQuestion?');
+  });
+
+  await t.test('foldSystemIntoUser: without a system message everything stays as it is', () => {
+    const input = [{ role: 'user' as const, content: 'Question?' }];
+    assert.equal(foldSystemIntoUser(input), input);
+  });
+
+  await t.test('foldSystemIntoUser: without a user turn the system text becomes one itself', () => {
+    const out = foldSystemIntoUser([{ role: 'system', content: 'Instructions.' }]);
+    assert.deepEqual(out, [{ role: 'user', content: 'Instructions.' }]);
+  });
+
+  /* ================= provider.ts ================= */
+
+  const cfg = (embed: unknown) => ({
+    chat: { host: 'http://h', model: 'chat', protocol: 'openai' },
+    embed,
+  }) as never;
+
+  await t.test('modelInfo: without an embed endpoint the search mode is keyword-only', () => {
+    // That value drives both the terminal line and the text in the UI.
+    assert.equal(modelInfo(cfg(null)).searchMode, 'keyword');
+    assert.equal(modelInfo(cfg(null)).embedModel, null);
+    assert.equal(modelInfo(cfg({ model: 'bge-m3', protocol: 'ollama' })).searchMode, 'hybrid');
+    assert.equal(modelInfo(cfg({ model: 'bge-m3', protocol: 'ollama' })).embedProtocol, 'ollama');
+  });
+
+  await t.test('initialStatus: the initial state is not-ok and carries the same fields', () => {
+    const status = initialStatus(cfg(null), 'not connected yet');
+    assert.equal(status.ok, false);
+    assert.equal(status.message, 'not connected yet');
+    assert.equal(status.host, 'http://h');
+    assert.equal(status.searchMode, 'keyword');
+  });
+
+  /* ================= chunk.ts ================= */
+
+  await t.test('embeddableText: title and heading as context, then the text', () => {
+    // This string is *also* the key on which vectors are reused; if it drifts
+    // apart from the embed path, reuse silently falls away.
+    assert.equal(embeddableText({ pageTitle: 'Leave', heading: 'Deadlines', text: 'Two weeks.' }),
+      'Leave › Deadlines\n\nTwo weeks.');
+    assert.equal(embeddableText({ pageTitle: 'Leave', heading: '', text: 'Two weeks.' }),
+      'Leave\n\nTwo weeks.');
+    // Without a title and heading only the text remains, with no blank lines in
+    // front of it.
+    assert.equal(embeddableText({ pageTitle: '', heading: '', text: 'Two weeks.' }), 'Two weeks.');
+  });
+
+  const chunk = (text: string, extra: Record<string, unknown> = {}) => ({
+    url: 'https://x.test/a', anchorUrl: 'https://x.test/a', heading: 'Heading',
+    pageTitle: 'Page', text, ordinal: 0, ...extra,
+  } as never);
+
+  await t.test('mergeTinyChunks: small chunks are absorbed into their predecessor', () => {
+    const out = mergeTinyChunks([chunk('a'.repeat(500)), chunk('short')], 100);
+    assert.equal(out.length, 1);
+    assert.match(out[0]!.text, /\nshort$/);
+  });
+
+  await t.test('mergeTinyChunks: only within the same page, heading and anchor', () => {
+    // Otherwise text moves to a section it is not in, together with the deep
+    // link of that other section.
+    for (const other of [{ heading: 'Other heading' }, { anchorUrl: 'https://x.test/a#b' }, { url: 'https://x.test/b' }]) {
+      const out = mergeTinyChunks([chunk('a'.repeat(500)), chunk('short', other)], 100);
+      assert.equal(out.length, 2, JSON.stringify(other));
+    }
+  });
+
+  await t.test('mergeTinyChunks: a heading keeps a short chunk alive', () => {
+    // `<h2>Plugins</h2><p>No longer supported in 3.0.</p>` is 34 characters and
+    // disappeared entirely, while the heading is exactly the question asked.
+    const out = mergeTinyChunks([chunk('No longer supported in 3.0.')], 100);
+    assert.equal(out.length, 1);
+    // Without a heading the same chunk *is* noise.
+    const without = mergeTinyChunks([chunk('No longer supported in 3.0.', { heading: '' })], 100);
+    assert.equal(without.length, 1, 'the fallback keeps the last chunk');
+    const mixed = mergeTinyChunks([
+      chunk('a'.repeat(500), { heading: '' }),
+      chunk('menu · home · contact', { heading: '', url: 'https://x.test/b' }),
+    ], 100);
+    assert.equal(mixed.length, 1);
+    assert.match(mixed[0]!.text, /^a+$/);
+  });
+
+  await t.test('mergeTinyChunks: never throws *everything* away', () => {
+    // If nothing is left, the noise threshold is the wrong answer: apparently
+    // this was all that was on the page.
+    const out = mergeTinyChunks([chunk('short', { heading: '' })], 100);
+    assert.equal(out.length, 1);
+  });
+
+  /* ================= answer.ts ================= */
+
+  await t.test('parseMode: both spellings, just like the client', () => {
+    assert.equal(parseMode({ refs: 'true' }), 'refs');
+    assert.equal(parseMode({ mode: 'refs' }), 'refs');
+    assert.equal(parseMode({}), 'page');
+    assert.equal(parseMode({ refs: 'false' }), 'page');
+    assert.equal(parseMode({ self: 'true' }), 'page');
+  });
+
+  const hit = (n: number, text: string) => ({
+    id: n, pageId: n, url: `https://x.test/${n}`, anchorUrl: `https://x.test/${n}`,
+    pageTitle: `Page ${n}`, heading: '', text, source: 'a', sourceTitle: 'A',
+    sourceUpdated: null, score: 1 / n, from: { keyword: n, vector: null },
+  }) as never;
+
+  const budget = (numCtx: number, maxTokens = 1000) =>
+    ({ chat: { numCtx, maxTokens } }) as never;
+
+  await t.test('selectContext: takes as many passages as the budget allows', () => {
+    // Measured with three passages of 3000 characters: a 6000 window gives
+    // three, 4000 gives two, 3000 gives one.
+    const hits = [1, 2, 3].map((n) => hit(n, String.fromCharCode(96 + n).repeat(3000)));
+    assert.equal(selectContext('Question?', hits, budget(6_000), 0, 'FENCE').length, 3);
+    assert.equal(selectContext('Question?', hits, budget(4_000), 0, 'FENCE').length, 2);
+    assert.equal(selectContext('Question?', hits, budget(3_000), 0, 'FENCE').length, 1);
+  });
+
+  await t.test('selectContext: identical passages from the same page count once', () => {
+    // Only identical text within the same page *and* section is redundant.
+    const same = [hit(1, 'exactly the same text'), hit(1, 'exactly the same text')];
+    assert.equal(selectContext('Question?', same, budget(32_000), 0, 'FENCE').length, 1);
+  });
+
+  await t.test('selectContext: maxTokens counts in full against the budget', () => {
+    // The answer has to fit too. Measured with one passage of 40,000 characters
+    // in a window of 16,000: 40000, 35213 and 23213 characters.
+    const hits = [hit(1, 'a'.repeat(40_000))];
+    const length = (maxTokens: number) => selectContext('Question?', hits, budget(16_000, maxTokens), 0, 'FENCE')[0]!.text.length;
+    assert(length(8000) < length(4000), `${length(8000)} must be shorter than ${length(4000)}`);
+    assert(length(4000) < length(1000), `${length(4000)} must be shorter than ${length(1000)}`);
+  });
+
+  await t.test('selectContext: a single passage that does not fit is truncated, not left out', () => {
+    // If we leave it whole, Ollama truncates it itself — and that may hit
+    // exactly the instructions at the top of the prompt.
+    const out = selectContext('Question?', [hit(1, 'a'.repeat(40_000))], budget(3_000), 0, 'FENCE');
+    assert.equal(out.length, 1);
+    assert(out[0]!.text.length < 40_000, `not truncated: ${out[0]!.text.length}`);
+    assert(out[0]!.text.length > 0);
+  });
+
+  await t.test('selectContext: a window that does not even fit the instructions is an error', () => {
+    assert.throws(() => selectContext('Question?', [hit(1, 'x')], budget(1024, 1000), 0, 'FENCE'),
+      (err: unknown) => (err as { code?: string }).code === 'error.context');
+  });
+
+  /* ================= upload.ts ================= */
+
+  await t.test('readItem: the url is checked before the id', () => {
+    // An item missing both has to report the url: that is the more fundamental
+    // error.
+    const out = readItem({ body: 'text' }, 0) as { reason: string };
+    assert.match(out.reason, /url/);
+  });
+
+  await t.test('readItem: a seconds epoch is refused, milliseconds are not', () => {
+    // Anything below 1e11 ms is before 1973 and therefore almost certainly
+    // seconds; accepting that silently would push the item to 1970 and let it
+    // land at the bottom.
+    const base = { id: 'a', url: 'https://x.test/a', body: 'text' };
+    const seconds = readItem({ ...base, lastUpdated: 1_700_000_000 }, 0) as { reason?: string };
+    assert(seconds.reason, 'seconds epoch was accepted');
+    const ms = readItem({ ...base, lastUpdated: 1_700_000_000_000 }, 0) as { lastUpdated?: number };
+    assert.equal(ms.lastUpdated, 1_700_000_000_000);
+  });
+
+  await t.test('readItem: a valid item comes out as an UploadItem', () => {
+    const out = readItem({ id: 'a', url: 'https://x.test/a', body: 'text', title: 'T' }, 0) as { id: string; reason?: string };
+    assert.equal(out.reason, undefined);
+    assert.equal(out.id, 'a');
+  });
+});

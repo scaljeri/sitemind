@@ -6,6 +6,7 @@
  *
  * The pure decisions come first, then the store on temporary databases.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,6 @@ import {
   statsCacheUsable, indexFingerprintAction, STATS_TTL_MS,
 } from '../src/store.js';
 import { EXTRACTOR_VERSION, indexFingerprint } from '../src/ingest.js';
-import { type Check, runner } from './harness.mjs';
 
 const chunk = (url: string, ordinal: number, text: string, heading = `Heading ${ordinal}`): Chunk => ({
   url, anchorUrl: `${url}#s${ordinal}`, pageTitle: 'Title', heading, ordinal, text,
@@ -41,12 +41,11 @@ const chunkRows = (store: Store, pageId: number) =>
 const revisionOf = (store: Store, pageId: number) =>
   (store['db'].prepare('SELECT revision FROM vector_changes WHERE page_id = ?').get(pageId) as { revision: number } | undefined)?.revision;
 
-export async function testStorage(check: Check): Promise<void> {
-  const run = runner(check);
+test('Storage — write side, FTS and WAL', async (t) => {
 
   /* ================= pure decisions ================= */
 
-  await run('ftsSchema: contentless from SQLite 3.43 on, the old table before it', () => {
+  await t.test('ftsSchema: contentless from SQLite 3.43 on, the old table before it', () => {
     assert.equal(ftsSchema('3.43.0').contentless, true);
     assert.match(ftsSchema('3.53.2').sql, /content='', contentless_delete=1/);
     assert.equal(ftsSchema('3.42.9').contentless, false);
@@ -54,7 +53,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.equal(ftsSchema('4.0.0').contentless, true);
   });
 
-  await run('ftsNeedsRecreate: an old keyword table is replaced, a matching one is left alone', () => {
+  await t.test('ftsNeedsRecreate: an old keyword table is replaced, a matching one is left alone', () => {
     const old = "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, heading, title, tokenize='unicode61')";
     assert.equal(ftsNeedsRecreate(old, true), true);
     assert.equal(ftsNeedsRecreate(ftsSchema('3.53.0').sql, true), false);
@@ -62,7 +61,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.equal(ftsNeedsRecreate(null, true), false);
   });
 
-  await run('pruneCommonTerms: a term in half the chunks goes, the rarest always stays', () => {
+  await t.test('pruneCommonTerms: a term in half the chunks goes, the rarest always stays', () => {
     // BM25 clamps the IDF of df >= N/2 to ~0: scanning it changes no score.
     assert.deepEqual(pruneCommonTerms(['plugin', 'the', 'rare'], [10, 60, 1], 100), ['plugin', 'rare']);
     assert.deepEqual(pruneCommonTerms(['half'], [50], 100), ['half']);
@@ -72,7 +71,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.deepEqual(pruneCommonTerms([], [], 100), []);
   });
 
-  await run('planChunkRewrite: an unchanged passage keeps its row, only the difference is written', () => {
+  await t.test('planChunkRewrite: an unchanged passage keeps its row, only the difference is written', () => {
     const existing = [
       { id: 1, ordinal: 0, heading: 'A', text: 'one', anchorUrl: 'u#a' },
       { id: 2, ordinal: 1, heading: 'B', text: 'two', anchorUrl: 'u#b' },
@@ -99,7 +98,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.deepEqual([moved.keep, moved.insert, moved.remove], [[], [0], [1]]);
   });
 
-  await run('metadataWrite: nothing to write means no transaction at all', () => {
+  await t.test('metadataWrite: nothing to write means no transaction at all', () => {
     const row = { url: 'u', source_updated: 5, external_id: 'X', input_hash: 'h' };
     assert.equal(metadataWrite(row, 'u', 5, 'X', 'h'), 'none');
     assert.equal(metadataWrite(row, 'u', 5, 'X'), 'none');
@@ -108,7 +107,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.equal(metadataWrite(row, 'u', 6, 'X', 'h'), 'full');
   });
 
-  await run('statsCacheUsable: a commit does not force a recompute for two seconds, an empty index does', () => {
+  await t.test('statsCacheUsable: a commit does not force a recompute for two seconds, an empty index does', () => {
     const at = 1_000_000;
     assert.equal(statsCacheUsable(null, 1, at), false);
     assert.equal(statsCacheUsable({ version: 1, at, stale: false, chunks: 5 }, 1, at + 60_000), true);
@@ -120,7 +119,7 @@ export async function testStorage(check: Check): Promise<void> {
     assert.equal(statsCacheUsable({ version: 1, at, stale: true, chunks: 0 }, 1, at + 1), false);
   });
 
-  await run('indexFingerprint: a changed chunk setting or extractor version is a different index', () => {
+  await t.test('indexFingerprint: a changed chunk setting or extractor version is a different index', () => {
     const base = { targetChars: 1400, overlapChars: 200, minChars: 120 };
     const same = indexFingerprint({ ...base });
     assert.equal(indexFingerprint(base), same);
@@ -138,7 +137,7 @@ export async function testStorage(check: Check): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-storage-'));
   const dbPath = (name: string) => join(dir, `${name}.db`);
   try {
-    await run('Store: WAL with synchronous NORMAL and a raised autocheckpoint', () => {
+    await t.test('Store: WAL with synchronous NORMAL and a raised autocheckpoint', () => {
       const store = new Store(dbPath('pragmas'));
       try {
         assert.equal((store['db'].prepare('PRAGMA synchronous').get() as { synchronous: number }).synchronous, 1);
@@ -146,7 +145,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: the keyword index stores no second copy of the text', () => {
+    await t.test('Store: the keyword index stores no second copy of the text', () => {
       const store = new Store(dbPath('contentless'));
       try {
         if (!store.hasFts) return;
@@ -161,7 +160,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: an index with the old keyword table is migrated and rebuilt on open', () => {
+    await t.test('Store: an index with the old keyword table is migrated and rebuilt on open', () => {
       const path = dbPath('fts-migrate');
       const first = new Store(path);
       if (!first.hasFts) { first.close(); return; }
@@ -182,7 +181,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { second.close(); }
     });
 
-    await run('Store: re-indexing a page keeps the unchanged chunk rows and their keyword rows', () => {
+    await t.test('Store: re-indexing a page keeps the unchanged chunk rows and their keyword rows', () => {
       const store = new Store(dbPath('diff'));
       try {
         put(store, 'p', ['alpha block', 'bravo block', 'charlie block', 'delta block']);
@@ -204,7 +203,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: a re-index that changes no vector does not evict the page from the vector cache', () => {
+    await t.test('Store: a re-index that changes no vector does not evict the page from the vector cache', () => {
       const store = new Store(dbPath('same'));
       try {
         put(store, 'p', ['alpha block', 'bravo block']);
@@ -227,7 +226,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: a new page title rewrites the keyword rows, which carry the title', () => {
+    await t.test('Store: a new page title rewrites the keyword rows, which carry the title', () => {
       const store = new Store(dbPath('title'));
       try {
         if (!store.hasFts) return;
@@ -238,7 +237,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: a metadata skip takes no write lock', () => {
+    await t.test('Store: a metadata skip takes no write lock', () => {
       const path = dbPath('skip');
       const store = new Store(path);
       put(store, 'p', ['alpha block']);
@@ -254,7 +253,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { other.exec('ROLLBACK'); other.close(); store.close(); }
     });
 
-    await run('Store: a common term is pruned from the keyword query without changing the top hits', () => {
+    await t.test('Store: a common term is pruned from the keyword query without changing the top hits', () => {
       const path = dbPath('prune');
       const pruning = new Store(path, { ftsPruneMinDocs: 0 });
       const exact = new Store(path, { ftsPruneMinDocs: Number.MAX_SAFE_INTEGER });
@@ -279,7 +278,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { pruning.close(); exact.close(); }
     });
 
-    await run('Store: stats are not recomputed on every commit, but the first chunk shows at once', () => {
+    await t.test('Store: stats are not recomputed on every commit, but the first chunk shows at once', () => {
       const store = new Store(dbPath('stats'));
       try {
         assert.equal(store.stats().chunks, 0);
@@ -292,7 +291,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: a changed chunk fingerprint clears the hashes so the next push re-chunks', () => {
+    await t.test('Store: a changed chunk fingerprint clears the hashes so the next push re-chunks', () => {
       const store = new Store(dbPath('fingerprint'));
       try {
         put(store, 'p', ['alpha block']);
@@ -308,7 +307,7 @@ export async function testStorage(check: Check): Promise<void> {
       } finally { store.close(); }
     });
 
-    await run('Store: the WAL is checkpointed on a timer after writes, and the timer stops on close', async () => {
+    await t.test('Store: the WAL is checkpointed on a timer after writes, and the timer stops on close', async () => {
       const store = new Store(dbPath('checkpoint'), { checkpointMs: 20 });
       await new Promise((r) => setTimeout(r, 80));
       assert.equal(store.checkpoints, 0, 'no writes, no checkpoint');
@@ -326,4 +325,4 @@ export async function testStorage(check: Check): Promise<void> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});

@@ -1,3 +1,4 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
@@ -6,18 +7,16 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runner } from './harness.mjs';
 import { progress } from '../scripts/upload.js';
 
-export async function testUploadProgress(check: (name: string, ok: boolean, detail?: string) => void) {
+test('Upload script — progress display and reachability', async (t) => {
   console.log('\nFixed upload progress');
-  const run = runner(check);
   const script = new URL('../scripts/upload.js', import.meta.url).pathname;
   // Imported directly. This used to be a source fragment run through
   // `vm.runInContext`, because the script called `main()` on load and so could
   // not be imported — and then the test broke on every move of a function.
   // Since `main()` sits behind an entry-point guard this can just be an import.
-  await run('TTY: the bar and the tallies stay on fixed lines, with verbose output and narrow terminals too', () => {
+  await t.test('TTY: the bar and the tallies stay on fixed lines, with verbose output and narrow terminals too', () => {
     const writes: string[] = [];
     let now = 1000;
     const stream = { isTTY: true, columns: 80, write: (text: string) => writes.push(text) };
@@ -38,7 +37,7 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
     display.finish();
     assert.equal(writes.at(-1), '\n');
   });
-  await run('Quiet stays silent and redirected output contains no cursor codes', () => {
+  await t.test('Quiet stays silent and redirected output contains no cursor codes', () => {
     const writes: string[] = [];
     const stream = { isTTY: false, columns: 80, write: (text: string) => writes.push(text) };
     const quiet = progress(true, stream);
@@ -49,7 +48,7 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
     assert.match(writes.join(''), /100% \(2 out of 2\)/);
     assert(!writes.join('').includes('\x1b'));
   });
-  await run('Several items per file and local errors count exactly; no separate item lines by default', async () => {
+  await t.test('Several items per file and local errors count exactly; no separate item lines by default', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sitemind-progress-'));
     let requests = 0;
     const server = http.createServer(async (req, res) => {
@@ -82,7 +81,7 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
       assert(requests > 0 && requests < 4);
     } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); }
   });
-  await run('An app that stops answering ends the run after three silent batches, with a summary', async () => {
+  await t.test('An app that stops answering ends the run after three silent batches, with a summary', async () => {
     // Each batch retries for about twelve seconds. Without a stop, 200,000
     // items against an app that is down meant some three hours of failures.
     const dir = mkdtempSync(join(tmpdir(), 'sitemind-unreachable-'));
@@ -115,4 +114,4 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
       assert(notSent && Number(notSent[1]) >= 36, output);
     } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); }
   });
-}
+});

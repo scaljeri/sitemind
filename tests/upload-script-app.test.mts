@@ -1,3 +1,4 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
@@ -10,7 +11,6 @@ import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { inputHash, readItems } from '../src/upload.js';
 import { embedDocuments } from '../src/embed-batcher.js';
-import { runner } from './harness.mjs';
 
 const child = promisify(execFile);
 const script = new URL('../scripts/upload.js', import.meta.url).pathname;
@@ -24,10 +24,9 @@ const close = async (server: http.Server) => {
 };
 const rawVector = (text: string) => [1 + [...text].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 29, 1, 2, 3];
 
-export async function testUploadPerformance(check: (name: string, ok: boolean, detail?: string) => void) {
+test('Upload script against the real app', async (t) => {
   console.log('\nBulk upload from script to storage');
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-bulk-'));
-  const run = runner(check);
   const invoke = (base: string, path: string, args: string[] = []) => child(process.execPath,
     [script, '--source', 'a', path, '--url', base, '--token', 'test', '--yes', '--quiet', ...args], { timeout: 20000 });
   let embedCalls: string[][] = [];
@@ -84,7 +83,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
     format: 'text', body: `Unique content for document ${i}, describing plugin configuration and workspace permissions in detail.` }));
   items.forEach((item, i) => writeFileSync(join(folder, `${i}.json`), JSON.stringify(item)));
   try {
-    await run('The real script batches files; vectors stay with the right items', async () => {
+    await t.test('The real script batches files; vectors stay with the right items', async () => {
       const result = await invoke(base, folder);
       assert.match(result.stdout, /80 new/); assert.match(result.stdout, /items\/s/);
       batched(uploadedItems, 80);
@@ -100,7 +99,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
         }
       }
     });
-    await run('A repeat run sends only fingerprints; force bypasses the checks and vector reuse', async () => {
+    await t.test('A repeat run sends only fingerprints; force bypasses the checks and vector reuse', async () => {
       uploads = 0; checks = 0; embedCalls = []; checkedItems = [];
       const result = await invoke(base, folder);
       assert.match(result.stdout, /80 skipped/);
@@ -109,7 +108,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       const forced = await invoke(base, join(folder, '0.json'), ['--force']);
       assert.match(forced.stdout, /1 updated/); assert.equal(checks, 0); assert.equal(embedCalls.length, 1);
     });
-    await run('The fingerprint check is authorized, source-bound and checks URL, date and model', async () => {
+    await t.test('The fingerprint check is authorized, source-bound and checks URL, date and model', async () => {
       const normalized = readItems(items[0]).items[0]!;
       const fingerprint = { id: '0', url: normalized.url, hash: inputHash(normalized), lastUpdated: null };
       const request = async (source: string, body: object, auth = true) => app.inject({ method: 'POST',
@@ -123,7 +122,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       try { assert.equal((await request('a', fingerprint)).json().results[0].needed, true); }
       finally { cfg.embed!.model = 'embed'; }
     });
-    await run('Fingerprints also work with guessed formats, Unicode and date changes', async () => {
+    await t.test('Fingerprints also work with guessed formats, Unicode and date changes', async () => {
       const mixed = [
         { id: 'unicode', url: 'https://example.test/unicode', title: 'Référence 😀', body: '## Information\n\nThis manual contains enough information about café settings and plug-ins.' },
         { id: 'guessed-html', url: 'https://example.test/html', body: '<h1>HTML manual</h1><p>Configure plugin permissions and workspace settings using this detailed manual.</p>' },
@@ -139,7 +138,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       assert.equal(embedCalls.length, 0);
       assert.equal(store.pageState({ source: 'a', externalId: 'unicode' })?.sourceUpdated, Date.parse('2026-09-11T10:00:00Z'));
     });
-    await run('A small text change reuses the unchanged chunk, a title change does not', async () => {
+    await t.test('A small text change reuses the unchanged chunk, a title change does not', async () => {
       const page = { id: 'sections', url: 'https://example.test/sections', title: 'Manual', format: 'markdown',
         body: '## Installation\n\nInstall the plugin using the workspace settings. Follow the installation instructions carefully.\n\n' +
           '## Permissions\n\nAdministrators can change project permissions using the access control panel for their workspace.' };
@@ -150,7 +149,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       const renamed = (await upload({ ...edited, title: 'New manual' })).results[0];
       assert.equal(renamed.embeddedChunks, 2); assert.equal(renamed.reusedChunks, 0);
     });
-    await run('An invalid embedding input lets the other items succeed and keeps the old version', async () => {
+    await t.test('An invalid embedding input lets the other items succeed and keeps the old version', async () => {
       const original = { id: 'bad', url: 'https://example.test/bad', title: 'Original', format: 'text', body: 'This original document remains available after a rejected update.' };
       await upload(original);
       const result = await upload([{ ...original, body: 'POISON invalid model input which must not replace the stored original.' },
@@ -159,7 +158,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       assert.equal(store.pageState({ source: 'a', externalId: 'bad' })?.title, 'Original');
       assert([...store.reusableEmbeddings({ source: 'a', externalId: 'bad' }, 'embed').keys()].some((s) => s.includes('original document')));
     });
-    await run('Cancelling a shared document batch only stops once every consumer is gone', async () => {
+    await t.test('Cancelling a shared document batch only stops once every consumer is gone', async () => {
       slow = true;
       const started = new Promise<void>((resolve) => { onStart = resolve; });
       const a = new AbortController(), b = new AbortController();
@@ -178,7 +177,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
         assert.equal(cancelled, 1);
       } finally { a.abort(); b.abort(); slow = false; onStart = null; }
     });
-    await run('The script bounds parallel work, splits on 413 and respects 429 with Retry-After', async () => {
+    await t.test('The script bounds parallel work, splits on 413 and respects 429 with Retry-After', async () => {
       let active = 0, maximum = 0, overloaded = false, splits = 0;
       const accepted: string[] = [];
       const stub = http.createServer(async (req, res) => {
@@ -210,7 +209,7 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
         assert(splits > 0); assert(maximum > 1 && maximum <= 2);
       } finally { await close(stub); }
     });
-    await run('The byte limit bounds UTF-8 batches even when the item limit is higher', async () => {
+    await t.test('The byte limit bounds UTF-8 batches even when the item limit is higher', async () => {
       const sizes: number[] = [];
       const lengths: number[] = [];
       const stub = http.createServer(async (req, res) => {
@@ -231,4 +230,4 @@ export async function testUploadPerformance(check: (name: string, ok: boolean, d
       } finally { await close(stub); }
     });
   } finally { await app.close(); await close(model); rmSync(dir, { recursive: true, force: true }); }
-}
+});

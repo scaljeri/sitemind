@@ -7,6 +7,7 @@
  * therefore untouchable for a test. What lives here is everything that needs no
  * DOM.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseMode, parseQuestion, parseSources, questionUrl, sameSources, shouldReask,
@@ -18,21 +19,19 @@ import {
 } from '../public/view-state.js';
 import { renderMarkdown } from '../public/markdown.js';
 import { DEFAULT_LANGUAGE, browserLanguage, isLanguage } from '../public/i18n.js';
-import { type Check, runner } from './harness.mjs';
 
-export async function testUnitFrontend(check: Check): Promise<void> {
-  const run = runner(check);
+test('Unit — frontend', async (t) => {
 
   /* ================= route-state.js ================= */
 
-  await run('parseQuestion: trimmed, and absent is the same as empty', () => {
+  await t.test('parseQuestion: trimmed, and absent is the same as empty', () => {
     assert.equal(parseQuestion('?q=%20plugins%20'), 'plugins');
     assert.equal(parseQuestion('?lang=nl'), '');
     assert.equal(parseQuestion(''), '');
     assert.equal(parseQuestion('?q='), '');
   });
 
-  await run('parseMode: both spellings, just like parseMode in src/answer.ts', () => {
+  await t.test('parseMode: both spellings, just like parseMode in src/answer.ts', () => {
     // If the client knew only `?refs=true`, the comparison in `route()` stayed
     // permanently false on a `?mode=refs` link — and every back click put the
     // whole question to the model again.
@@ -43,7 +42,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(parseMode('?self=true'), 'page');
   });
 
-  await run('parseSources: missing is everything, and that is null', () => {
+  await t.test('parseSources: missing is everything, and that is null', () => {
     assert.equal(parseSources('?q=x'), null);
     assert.equal(parseSources('?sources='), null);
     assert.equal(parseSources('?sources=%20%20'), null);
@@ -52,7 +51,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.deepEqual(parseSources('?sources=%20a%20,b'), new Set(['a', 'b']));
   });
 
-  await run('sameSources: null is everything and not the same as an empty set', () => {
+  await t.test('sameSources: null is everything and not the same as an empty set', () => {
     assert.equal(sameSources(null, null), true);
     assert.equal(sameSources(null, new Set()), false);
     assert.equal(sameSources(new Set(['a']), new Set(['a'])), true);
@@ -60,7 +59,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(sameSources(new Set(['a']), new Set(['a', 'b'])), false);
   });
 
-  await run('questionUrl: the language is always there, the source filter only when it filters', () => {
+  await t.test('questionUrl: the language is always there, the source filter only when it filters', () => {
     // `?lang=` belongs in the URL of a question always: the answer *is* written
     // in that language, so a shared link without it delivers something other
     // than what it promises. `sources` exactly not, otherwise the link freezes
@@ -76,12 +75,12 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(full.searchParams.get('lang'), 'fr');
   });
 
-  await run('questionUrl: an empty set does not filter and therefore does not belong in it', () => {
+  await t.test('questionUrl: an empty set does not filter and therefore does not belong in it', () => {
     const url = new URL(questionUrl('/', 'x', 'page', 'nl', new Set()), 'http://t');
     assert.equal(url.searchParams.get('sources'), null);
   });
 
-  await run('questionUrl: the same builder serves the site and /api/ask', () => {
+  await t.test('questionUrl: the same builder serves the site and /api/ask', () => {
     // There used to be two builders for four parameters; `route()` compared
     // against the one while the stream was driven by the other.
     const site = new URL(questionUrl('/', 'plugins', 'refs', 'de', new Set(['a'])), 'http://t');
@@ -98,19 +97,19 @@ export async function testUnitFrontend(check: Check): Promise<void> {
   };
   const same = { question: 'plugins', mode: 'page', sources: null };
 
-  await run('shouldReask: the same question on screen is not asked again', () => {
+  await t.test('shouldReask: the same question on screen is not asked again', () => {
     // An `#anchor` click fires popstate; without this guard the whole question
     // went to the model again for a click that went nowhere.
     assert.equal(shouldReask(onScreen, same), false);
   });
 
-  await run('shouldReask: a different question, mode or source filter means again', () => {
+  await t.test('shouldReask: a different question, mode or source filter means again', () => {
     assert.equal(shouldReask(onScreen, { ...same, question: 'something else' }), true);
     assert.equal(shouldReask(onScreen, { ...same, mode: 'refs' }), true);
     assert.equal(shouldReask(onScreen, { ...same, sources: new Set(['a']) }), true);
   });
 
-  await run('shouldReask: a language switch does ask the question again', () => {
+  await t.test('shouldReask: a language switch does ask the question again', () => {
     // Without this a language switch did change the buttons and not the answer,
     // and that looks like a half-broken translation.
     assert.equal(shouldReask({ ...onScreen, language: 'fr' }, same), true);
@@ -119,14 +118,14 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(shouldReask({ ...onScreen, answerLanguage: 'fr', language: 'fr' }, same), false);
   });
 
-  await run('shouldReask: without a question or without an answer on screen, always again', () => {
+  await t.test('shouldReask: without a question or without an answer on screen, always again', () => {
     assert.equal(shouldReask(onScreen, { ...same, question: '' }), true);
     assert.equal(shouldReask({ ...onScreen, view: 'home' }, same), true);
   });
 
   /* ================= view-state.js ================= */
 
-  await run('allSelected: null, empty and complete are all three the same thing', () => {
+  await t.test('allSelected: null, empty and complete are all three the same thing', () => {
     assert.equal(allSelected(null, 3), true);
     assert.equal(allSelected(new Set(), 3), true);
     assert.equal(allSelected(new Set(['a', 'b', 'c']), 3), true);
@@ -135,17 +134,17 @@ export async function testUnitFrontend(check: Check): Promise<void> {
 
   const allIds = ['a', 'b', 'c'];
 
-  await run('nextSources: checking adds, unchecking removes', () => {
+  await t.test('nextSources: checking adds, unchecking removes', () => {
     assert.deepEqual(nextSources(allIds, new Set(['a']), 'b', true), new Set(['a', 'b']));
     assert.deepEqual(nextSources(allIds, new Set(['a', 'b']), 'b', false), new Set(['a']));
   });
 
-  await run('nextSources: from "everything", unchecking starts at the full list', () => {
+  await t.test('nextSources: from "everything", unchecking starts at the full list', () => {
     // Otherwise turning off one checkbox would give a selection of exactly that one.
     assert.deepEqual(nextSources(allIds, null, 'b', false), new Set(['a', 'c']));
   });
 
-  await run('nextSources: unchecking the last one falls back to everything', () => {
+  await t.test('nextSources: unchecking the last one falls back to everything', () => {
     // Zero sources is not a usable state: there is nothing left to search then.
     assert.equal(nextSources(allIds, new Set(['a']), 'a', false), null);
     assert.equal(nextSources(allIds, new Set(['a', 'b']), 'c', true), null);
@@ -153,13 +152,13 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(nextSources(allIds, new Set(['a']), '*', true), null);
   });
 
-  await run('checkedState: "everything" and every row are on when there is no filter', () => {
+  await t.test('checkedState: "everything" and every row are on when there is no filter', () => {
     const out = checkedState(null, allIds);
     assert.equal(out.get('*'), true);
     for (const id of allIds) assert.equal(out.get(id), true, id);
   });
 
-  await run('checkedState: with a filter only the chosen one is on', () => {
+  await t.test('checkedState: with a filter only the chosen one is on', () => {
     const out = checkedState(new Set(['b']), allIds);
     assert.equal(out.get('*'), false);
     assert.equal(out.get('a'), false);
@@ -170,7 +169,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
   const translate = (key: string, values?: Record<string, unknown>) =>
     values ? `${key}:${JSON.stringify(values)}` : key;
 
-  await run('sourcePickLabel: everything, exactly one, or a count', () => {
+  await t.test('sourcePickLabel: everything, exactly one, or a count', () => {
     const sources = [{ id: 'a', title: 'Handbook' }, { id: 'b', title: 'Jira' }, { id: 'c', title: 'Wiki' }];
     assert.equal(sourcePickLabel(null, sources, translate), 'sources.all');
     assert.equal(sourcePickLabel(new Set(['a', 'b', 'c']), sources, translate), 'sources.all');
@@ -180,44 +179,44 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(sourcePickLabel(new Set(['a', 'b']), sources, translate), 'sources.count:{"n":2}');
   });
 
-  await run('sourcePickLabel: a source that no longer exists shows its bare id', () => {
+  await t.test('sourcePickLabel: a source that no longer exists shows its bare id', () => {
     assert.equal(sourcePickLabel(new Set(['gone']), [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }], translate), 'gone');
   });
 
   const languages = { isLanguage, browserLanguage, fallback: DEFAULT_LANGUAGE };
 
-  await run('pickLanguage: the URL wins over everything', () => {
+  await t.test('pickLanguage: the URL wins over everything', () => {
     // So that a shared link gives the same answer.
     assert.equal(pickLanguage({ fromUrl: 'fr', stored: 'de', browserLanguages: ['es'] }, languages), 'fr');
   });
 
-  await run('pickLanguage: then what the visitor chose earlier, then their browser', () => {
+  await t.test('pickLanguage: then what the visitor chose earlier, then their browser', () => {
     assert.equal(pickLanguage({ fromUrl: null, stored: 'de', browserLanguages: ['es'] }, languages), 'de');
     assert.equal(pickLanguage({ fromUrl: null, stored: null, browserLanguages: ['es-ES'] }, languages), 'es');
   });
 
-  await run('pickLanguage: unknown codes are skipped, not used', () => {
+  await t.test('pickLanguage: unknown codes are skipped, not used', () => {
     assert.equal(pickLanguage({ fromUrl: 'kl', stored: 'de', browserLanguages: [] }, languages), 'de');
     assert.equal(pickLanguage({ fromUrl: null, stored: 'kl', browserLanguages: ['fr'] }, languages), 'fr');
     assert.equal(pickLanguage({ fromUrl: null, stored: null, browserLanguages: ['kl'] }, languages), DEFAULT_LANGUAGE);
     assert.equal(pickLanguage({ fromUrl: null, stored: null, browserLanguages: [] }, languages), DEFAULT_LANGUAGE);
   });
 
-  await run('finishState: an interrupted stream says so, whatever the mode', () => {
+  await t.test('finishState: an interrupted stream says so, whatever the mode', () => {
     for (const mode of ['refs', 'page']) {
       const out = finishState({ complete: false, hasText: true, citationCount: 3, mode });
       assert.equal(out.statusKey, 'stream.interrupted');
     }
   });
 
-  await run('finishState: the key follows the mode and whether any text came out', () => {
+  await t.test('finishState: the key follows the mode and whether any text came out', () => {
     assert.equal(finishState({ complete: true, hasText: true, citationCount: 2, mode: 'refs' }).statusKey, 'answer.done');
     assert.equal(finishState({ complete: true, hasText: false, citationCount: 0, mode: 'refs' }).statusKey, 'answer.none');
     assert.equal(finishState({ complete: true, hasText: true, citationCount: 2, mode: 'page' }).statusKey, 'page.done');
     assert.equal(finishState({ complete: true, hasText: false, citationCount: 0, mode: 'page' }).statusKey, 'page.none');
   });
 
-  await run('finishState: no copy button without text, no footer without sources', () => {
+  await t.test('finishState: no copy button without text, no footer without sources', () => {
     const empty = finishState({ complete: true, hasText: false, citationCount: 3, mode: 'page' });
     assert.equal(empty.showActions, false);
     assert.equal(empty.showFoot, false);
@@ -230,32 +229,32 @@ export async function testUnitFrontend(check: Check): Promise<void> {
 
   const i18n = { knows: (code: string) => code === 'error.toolong', translate };
 
-  await run('errorText: a known code is translated, with its values', () => {
+  await t.test('errorText: a known code is translated, with its values', () => {
     assert.equal(errorText({ code: 'error.toolong', message: 'Your question is 1500 characters.', values: { n: 1500 } }, i18n),
       'error.toolong:{"n":1500}');
   });
 
-  await run('errorText: an unknown code leaves the English text standing, never the bare key', () => {
+  await t.test('errorText: an unknown code leaves the English text standing, never the bare key', () => {
     // A new error code from a newer server should give a readable sentence,
     // not "error.toolong".
     const out = errorText({ code: 'error.somethingnew', message: 'Something specific went wrong.' }, i18n);
     assert.equal(out, 'Something specific went wrong.');
   });
 
-  await run('errorText: a bare string is the message itself', () => {
+  await t.test('errorText: a bare string is the message itself', () => {
     // The UI makes a few of them itself; those are already translated.
     assert.equal(errorText('The connection dropped.', i18n), 'The connection dropped.');
     assert.equal(errorText({ message: 'Without a code.' }, i18n), 'Without a code.');
     assert.equal(errorText({}, i18n), '');
   });
 
-  await run('safeSourceHref: only what a browser executes or embeds goes out', () => {
+  await t.test('safeSourceHref: only what a browser executes or embeds goes out', () => {
     for (const url of ['javascript:alert(1)', 'JavaScript:alert(1)', 'data:text/html,<p>', 'vbscript:x', 'blob:https://x/y']) {
       assert.equal(safeSourceHref(url), '#', url);
     }
   });
 
-  await run('safeSourceHref: a scheme of its own is a perfectly good link', () => {
+  await t.test('safeSourceHref: a scheme of its own is a perfectly good link', () => {
     // A second brain addresses its notes with obsidian://.
     for (const url of ['https://wiki.test/a', 'http://x/y', 'obsidian://open?vault=work', 'file:///a.md']) {
       assert.equal(safeSourceHref(url), url, url);
@@ -265,7 +264,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(safeSourceHref(undefined), undefined);
   });
 
-  await run('stripCodeFence: removes the fence that models put around it anyway', () => {
+  await t.test('stripCodeFence: removes the fence that models put around it anyway', () => {
     assert.equal(stripCodeFence('```html\n<p>hi</p>\n```'), '<p>hi</p>\n');
     assert.equal(stripCodeFence('```\n<p>hi</p>\n```'), '<p>hi</p>\n');
     assert.equal(stripCodeFence('  ```HTML\n<p>hi</p>```'), '<p>hi</p>');
@@ -274,19 +273,19 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(stripCodeFence('<p>a ``` in the text</p>'), '<p>a ``` in the text</p>');
   });
 
-  await run('parseI18nAttrs: pairs of attribute and key', () => {
+  await t.test('parseI18nAttrs: pairs of attribute and key', () => {
     assert.deepEqual(parseI18nAttrs('placeholder:search.placeholder,aria-label:search.label'),
       [['placeholder', 'search.placeholder'], ['aria-label', 'search.label']]);
     assert.deepEqual(parseI18nAttrs(' placeholder : search.placeholder '), [['placeholder', 'search.placeholder']]);
   });
 
-  await run('parseI18nAttrs: a key with a colon in it survives', () => {
+  await t.test('parseI18nAttrs: a key with a colon in it survives', () => {
     // With `split(':')` it silently fell away, and an untranslated placeholder
     // is exactly what does not stand out.
     assert.deepEqual(parseI18nAttrs('aria-label:index.a:b'), [['aria-label', 'index.a:b']]);
   });
 
-  await run('parseI18nAttrs: incomplete pairs are skipped', () => {
+  await t.test('parseI18nAttrs: incomplete pairs are skipped', () => {
     assert.deepEqual(parseI18nAttrs(''), []);
     assert.deepEqual(parseI18nAttrs(undefined), []);
     assert.deepEqual(parseI18nAttrs('placeholder'), []);
@@ -294,7 +293,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.deepEqual(parseI18nAttrs(':key'), []);
   });
 
-  await run('citeNumber: knows both renderers', () => {
+  await t.test('citeNumber: knows both renderers', () => {
     // markdown.js sets `data-cite`; what comes out of sanitize.js carries only href.
     assert.equal(citeNumber({ dataCite: '3', href: null }), '3');
     assert.equal(citeNumber({ dataCite: undefined, href: '#source-12' }), '12');
@@ -303,7 +302,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(citeNumber({ dataCite: undefined, href: undefined }), null);
   });
 
-  await run('renderDelay: at least 100 ms, and four times the last render beyond that', () => {
+  await t.test('renderDelay: at least 100 ms, and four times the last render beyond that', () => {
     // A fixed 100 ms spent most of every second rendering once a long page
     // answer cost more than that to render on a slow device.
     assert.equal(MIN_RENDER_INTERVAL_MS, 100);
@@ -317,14 +316,14 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(renderDelay(undefined), 100);
   });
 
-  await run('shouldPollStatus: never from a hidden tab and never twice at once', () => {
+  await t.test('shouldPollStatus: never from a hidden tab and never twice at once', () => {
     assert.equal(shouldPollStatus({ hidden: false, inFlight: false }), true);
     assert.equal(shouldPollStatus({ hidden: true, inFlight: false }), false);
     assert.equal(shouldPollStatus({ hidden: false, inFlight: true }), false);
     assert.equal(shouldPollStatus({ hidden: true, inFlight: true }), false);
   });
 
-  await run('readJson: an error status is a failure, not data', async () => {
+  await t.test('readJson: an error status is a failure, not data', async () => {
     // A 500 from /api/stats left the sheet blank with an unhandled rejection,
     // and one from /api/config made `state.config` the error object.
     const response = (status: number, body: unknown) => ({
@@ -337,7 +336,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
 
   /* ================= markdown.js ================= */
 
-  await run('renderMarkdown streaming: an unclosed fence is code to the end, not markdown', () => {
+  await t.test('renderMarkdown streaming: an unclosed fence is code to the end, not markdown', () => {
     // Rendered literally, the contents of a code block still being typed became
     // markdown for a moment — `# comment` a heading, `[2]` a citation chip —
     // and jumped into a <pre> as soon as the fence closed.
@@ -346,12 +345,12 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert.equal(html, '<p>Run this:</p>\n<pre><code># install first\nnpm ci [2]</code></pre>');
   });
 
-  await run('renderMarkdown streaming: a closed fence and the text after it are unchanged', () => {
+  await t.test('renderMarkdown streaming: a closed fence and the text after it are unchanged', () => {
     const text = '```\nnpm test\n```\n\n## Next [1]\n\nMore **text**.';
     assert.equal(renderMarkdown(text, 2, { streaming: true }), renderMarkdown(text, 2));
   });
 
-  await run('renderMarkdown final: an unclosed fence stays literal text, as in the upload path', () => {
+  await t.test('renderMarkdown final: an unclosed fence stays literal text, as in the upload path', () => {
     // The final render and the upload path keep the rule that a stray fence
     // does not swallow the sections below it.
     const text = '```\n# Heading\n\ntext';
@@ -360,7 +359,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert(html.includes('<h2>Heading</h2>'), html);
   });
 
-  await run('renderMarkdown streaming: an unclosed fence inside a quote runs to the end of the quote', () => {
+  await t.test('renderMarkdown streaming: an unclosed fence inside a quote runs to the end of the quote', () => {
     const html = renderMarkdown('> ```\n> # not a heading', 0, { streaming: true });
     assert.equal(html, '<blockquote><pre><code># not a heading</code></pre></blockquote>');
   });
@@ -370,7 +369,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
   // sizes below: 1.2 s, 2 s, 1.9 s and 1.6 s. The bounds are loose on purpose —
   // linear code does these in a few milliseconds even on a busy machine.
   const renderWithin = (label: string, input: string, check: (html: string) => void) =>
-    run(`renderMarkdown is not quadratic: ${label}`, () => {
+    t.test(`renderMarkdown is not quadratic: ${label}`, () => {
       const started = performance.now();
       const html = renderMarkdown(input, 3);
       const ms = performance.now() - started;
@@ -391,7 +390,7 @@ export async function testUnitFrontend(check: Check): Promise<void> {
     assert(!html.includes('<pre>'));
   });
 
-  await run('renderMarkdown: bold and links keep their exact old behaviour', () => {
+  await t.test('renderMarkdown: bold and links keep their exact old behaviour', () => {
     // The regexes were replaced by scanners; these are the edges the regexes
     // defined, checked against their output before the change.
     assert.equal(renderMarkdown('**a ** b**', 0), '<p><strong>a ** b</strong></p>');
@@ -403,4 +402,4 @@ export async function testUnitFrontend(check: Check): Promise<void> {
       '<p><em>i</em> and <a href="http://y" target="_blank" rel="noopener">l</a></p>');
     assert.equal(renderMarkdown('[a] (http://x) [b](ftp://y)', 0), '<p>[a] (http://x) [b](ftp://y)</p>');
   });
-}
+});
