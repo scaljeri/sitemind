@@ -20,7 +20,7 @@ import type { Chunk } from '../src/chunk.js';
 import {
   PAGES_PER_REMOVE_BATCH, Store, cacheDecision, topKFromBlocks, type VectorBlock,
 } from '../src/store.js';
-import { type Check, runner } from './harness.mjs';
+import { type Check, assertSameTopK, runner } from './harness.mjs';
 
 /** One chunk with everything `upsertPage` reads from it. */
 const chunk = (url: string, ordinal: number, text: string): Chunk => ({
@@ -203,9 +203,13 @@ export async function testAuditStore(check: Check): Promise<void> {
           blocks.push({ ids, matrix, dim });
         }
         for (const limit of [1, 8, 60, all.length + 10]) {
-          const expected = [...all].sort((a, b) => b.score - a.score).slice(0, limit).map((h) => h.id);
-          const got = topKFromBlocks(query, blocks, limit).map((h) => h.id);
-          assert.deepEqual(got, expected, `spread ${spread}, limit ${limit}`);
+          // Both paths: the wasm kernel (default) and the JS loop (`null`). The
+          // kernel sums in f32, so a near-tie may swap; `assertSameTopK` allows
+          // that and nothing else.
+          for (const arena of [undefined, null]) {
+            const got = topKFromBlocks(query, blocks, limit, () => {}, arena);
+            assertSameTopK(got, all, limit, 1e-5, `spread ${spread}, limit ${limit}, ${arena === null ? 'js' : 'wasm'}`);
+          }
         }
       }
     });

@@ -1,6 +1,6 @@
 import type { AppConfig } from './config.js';
 import { embed, resolveEmbedModel, hasEmbedProvider } from './provider.js';
-import type { Store, StoredChunk } from './store.js';
+import { passageDigest, type PassageRef, type Store, type StoredChunk } from './store.js';
 import { QueryCache } from './query-cache.js';
 import type { SearchWorker } from './search-worker-client.js';
 
@@ -15,6 +15,11 @@ export interface Hit extends StoredChunk {
 /** Only identical passages from the same page and heading are redundant. */
 export function passageKey(hit: Pick<StoredChunk, 'source' | 'pageId' | 'url' | 'heading' | 'text'>): string {
   return JSON.stringify([hit.source, hit.pageId ?? hit.url, hit.heading, hit.text.trim()]);
+}
+
+/** `passageKey` for a `PassageRef`: the digest of the text stands in for the text. */
+export function passageRefKey(ref: Pick<PassageRef, 'source' | 'pageId' | 'heading' | 'digest'>): string {
+  return JSON.stringify([ref.source, ref.pageId, ref.heading, `#${ref.digest}`]);
 }
 
 /** Reciprocal Rank Fusion: fuse ranks, not scores on different scales. */
@@ -33,10 +38,11 @@ const RRF_K = 60;
  *
  * The score is `weight / (RRF_K + rank)`, with rank starting at 1.
  */
-export function rrfFuse(
+export function rrfFuse<T = Pick<StoredChunk, 'source' | 'pageId' | 'url' | 'heading' | 'text'>>(
   lists: { hits: readonly { id: number; score: number }[]; field: 'keyword' | 'vector'; weight: number }[],
-  chunks: Map<number, Pick<StoredChunk, 'source' | 'pageId' | 'url' | 'heading' | 'text'>>,
+  chunks: Map<number, T>,
   k = RRF_K,
+  keyOf: (chunk: T) => string = passageKey as unknown as (chunk: T) => string,
 ): Map<number, { score: number; keyword: number | null; vector: number | null }> {
   const representatives = new Map<string, number>();
   const fused = new Map<number, { score: number; keyword: number | null; vector: number | null }>();
@@ -46,7 +52,7 @@ export function rrfFuse(
     for (const hit of hits) {
       const chunk = chunks.get(hit.id);
       if (!chunk) continue;
-      const key = passageKey(chunk);
+      const key = keyOf(chunk);
       if (seen.has(key)) continue;
       seen.add(key);
       const id = representatives.get(key) ?? hit.id;
@@ -104,6 +110,104 @@ export function recencyFactor(
   return 1 + boost * (2 * w - 1);
 }
 
+export interface RankedCandidate { id: number; score: number; keyword: number | null; vector: number | null }
+
+/**
+ * The widening rounds of `search()`, on lists that were fetched once.
+ *
+ * Only fetch more when there are too few unique passages, with a hard upper
+ * bound: the candidate budget starts at `candidates` and doubles up to
+ * `ceiling`. That loop used to call the store once per round, and every round
+ * redid the whole vector scan and keyword query — up to four times per
+ * question, for rounds that only differ in `LIMIT`. A top-K with `LIMIT n` is
+ * the first `n` of the same ranking with a larger limit, so the lists are now
+ * fetched once at the ceiling and each round takes a prefix. What a round sees
+ * is exactly what the old round fetched.
+ *
+ * Per round: `minVectorScore` filters the cosine before RRF; `minScore`
+ * applies to the fused score before the recency weighting (otherwise it shifts
+ * with the age and means something different per chunk); then weigh, sort, and
+ * only then truncate — the age is part of what decides the top-K.
+ *
+ * A round needs a `PassageRef` for every id in its prefixes, and only the
+ * first round's come with the lists. When a round finds ids without one it
+ * stops and names them (`missing`); the caller fetches those and calls again.
+ * An id that is not in the index any more is not missing: the store simply
+ * returns no ref for it, and the caller passes it in `gone`.
+ */
+export function rankCandidates(
+  lists: {
+    vectorHits: readonly { id: number; score: number }[];
+    keywordHits: readonly { id: number; score: number }[];
+  },
+  passages: Map<number, PassageRef>,
+  options: Pick<AppConfig['search'], 'topK' | 'minScore' | 'minVectorScore' | 'recencyBoost' | 'recencyHalfLifeDays'>
+    & { candidates: number; ceiling: number },
+  now = Date.now(),
+  gone: ReadonlySet<number> = new Set(),
+): { hits: RankedCandidate[] } | { missing: number[] } {
+  const { recencyBoost, recencyHalfLifeDays, minScore, minVectorScore, topK, candidates, ceiling } = options;
+  for (let limit = candidates; ; limit = Math.min(ceiling, limit * 2)) {
+    const rawVectors = lists.vectorHits.slice(0, limit);
+    const vectorHits = rawVectors.filter((hit) => hit.score >= minVectorScore);
+    const keywordHits = lists.keywordHits.slice(0, limit);
+    const missing = [...new Set([...vectorHits, ...keywordHits].map((hit) => hit.id))]
+      .filter((id) => !passages.has(id) && !gone.has(id));
+    if (missing.length) return { missing };
+    // Both at 1.0 — the standard form of RRF. With 0.7 for keywords, a chunk
+    // that was found only by BM25 could never make the top-8: its maximum was
+    // 0.7/61 = 0.01148, while a vector hit in position 8 already scores
+    // 1/68 = 0.01471. An exact match on an error code or API name that the
+    // embedding does not recognize was invisible that way — precisely the case
+    // the keyword half exists for.
+    const fused = rrfFuse([
+      { hits: vectorHits, field: 'vector', weight: 1.0 },
+      { hits: keywordHits, field: 'keyword', weight: 1.0 },
+    ], passages, RRF_K, passageRefKey);
+    const weighted: RankedCandidate[] = [];
+    for (const [id, meta] of fused) {
+      const ref = passages.get(id);
+      if (!ref || meta.score < minScore) continue;
+      const factor = recencyFactor(ref.sourceUpdated, recencyBoost, recencyHalfLifeDays, now);
+      weighted.push({ id, score: meta.score * factor, keyword: meta.keyword, vector: meta.vector });
+    }
+    weighted.sort((a, b) => b.score - a.score);
+    const hits = weighted.slice(0, topK);
+    const exhausted = isExhausted(keywordHits.length, rawVectors.length, vectorHits.length, limit);
+    if (hits.length >= topK || exhausted || limit >= ceiling) return { hits };
+  }
+}
+
+/**
+ * Full rows for the ranked candidates, checked against what was ranked.
+ *
+ * The rows come from a second round trip and therefore from a later snapshot.
+ * A chunk that is gone, or whose id now holds other text (SQLite hands out the
+ * highest rowids again after a delete), is `stale`: it is left out, and the
+ * caller searches again rather than cite text nobody ranked.
+ */
+export function attachChunks(
+  ranked: readonly RankedCandidate[],
+  passages: Map<number, PassageRef>,
+  chunks: Map<number, StoredChunk>,
+): { hits: Hit[]; stale: boolean } {
+  const hits: Hit[] = [];
+  let stale = false;
+  for (const candidate of ranked) {
+    const chunk = chunks.get(candidate.id);
+    const ref = passages.get(candidate.id);
+    if (!chunk || !ref || chunk.pageId !== ref.pageId || passageDigest(chunk.text) !== ref.digest) {
+      stale = true;
+      continue;
+    }
+    hits.push({ ...chunk, score: candidate.score, from: { keyword: candidate.keyword, vector: candidate.vector } });
+  }
+  return { hits, stale };
+}
+
+/** How often `search()` starts over when the index changed between its two reads. */
+const SEARCH_ATTEMPTS = 3;
+
 /**
  * `sources` limits the search to a selection of source ids; `null` means
  * everything. Deliberately `null` and not "the empty set": whoever selects
@@ -134,60 +238,39 @@ export async function search(
     return vec!;
   }, signal) : null;
   signal?.throwIfAborted();
-  // Only fetch more when there are too few unique passages, with a hard upper
-  // bound. The question vector is made once; every round uses one DB snapshot.
+  // The question vector is made once; the candidate lists are fetched once, at
+  // the ceiling, in one DB snapshot (see `rankCandidates`).
   const ceiling = Math.max(candidates, Math.min(4096, candidates * 8));
-  for (let limit = candidates; ; limit = Math.min(ceiling, limit * 2)) {
-    const result = await store.searchCandidates(trimmed, queryVec, limit, embedModel, sources,
-      signal);
+  const options = { ...cfg.search, candidates, ceiling };
+  const now = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt >= SEARCH_ATTEMPTS;
+    const lists = await store.searchPassages(trimmed, queryVec, ceiling, embedModel, sources, candidates, signal);
     signal?.throwIfAborted();
-    const vectorHits = result.vectorHits.filter((hit) => hit.score >= cfg.search.minVectorScore);
-    const keywordHits = result.keywordHits;
-
-    const chunks = result.chunks;
-    // Both at 1.0 — the standard form of RRF. With 0.7 for keywords, a chunk
-    // that was found only by BM25 could never make the top-8: its maximum was
-    // 0.7/61 = 0.01148, while a vector hit in position 8 already scores
-    // 1/68 = 0.01471. An exact match on an error code or API name that the
-    // embedding does not recognize was invisible that way — precisely the case
-    // the keyword half exists for.
-    const ranked = [...rrfFuse([
-      { hits: vectorHits, field: 'vector', weight: 1.0 },
-      { hits: keywordHits, field: 'keyword', weight: 1.0 },
-    ], chunks).entries()];
-
-    // First fetch, then weigh, then truncate: the age sits in the chunk row, so
-    // before `getChunks` there is nothing to weigh.
-    //
-    // The second reason that used to stand here — an id that is gone by now
-    // would occupy a place in the top-K — no longer applies. `searchCandidates`
-    // does everything in one snapshot, so `chunks` contains by definition the
-    // union of both hit lists. The `if (!chunk) continue` below and the one in
-    // `add` are therefore unreachable; they stay as a cheap safety net, but do
-    // not defend the order with them.
-    const { recencyBoost, recencyHalfLifeDays, minScore, topK } = cfg.search;
-    const now = Date.now();
-
-    const weighted: Hit[] = [];
-    for (const [id, meta] of ranked) {
-      const chunk = chunks.get(id);
-      if (!chunk) continue;
-      // The lower bound applies to the fused score, before the weighting:
-      // otherwise it shifts along with the age and the same `minScore` means
-      // something different per chunk.
-      if (meta.score < minScore) continue;
-      const factor = recencyFactor(chunk.sourceUpdated, recencyBoost, recencyHalfLifeDays, now);
-      weighted.push({
-        ...chunk,
-        score: meta.score * factor,
-        from: { keyword: meta.keyword, vector: meta.vector },
-      });
+    const passages = new Map(lists.passages);
+    const gone = new Set<number>();
+    let ranked: RankedCandidate[] | null = null;
+    while (!ranked) {
+      const round = rankCandidates(lists, passages, options, now, gone);
+      if ('hits' in round) { ranked = round.hits; break; }
+      const more = await store.passageRefs(round.missing);
+      signal?.throwIfAborted();
+      // Refs from a later snapshot next to lists from an earlier one would
+      // fuse ranks computed for one text with the identity of another.
+      if (more.stamp !== lists.stamp && !last) break;
+      for (const id of round.missing) {
+        const ref = more.passages.get(id);
+        if (ref) passages.set(id, ref);
+        else gone.add(id);
+      }
     }
-
-    weighted.sort((a, b) => b.score - a.score);
-    const hits = weighted.slice(0, topK);
-    const exhausted = isExhausted(keywordHits.length, result.vectorHits.length, vectorHits.length, limit);
-    if (hits.length >= topK || exhausted || limit >= ceiling) return hits;
+    if (!ranked) continue;
+    // Text only for what made the top-K; see `attachChunks` for why the rows
+    // are checked against the digests they were ranked with.
+    const chunks = ranked.length ? await store.getChunks(ranked.map((hit) => hit.id)) : new Map<number, StoredChunk>();
+    signal?.throwIfAborted();
+    const { hits, stale } = attachChunks(ranked, passages, chunks);
+    if (!stale || last) return hits;
   }
 }
 

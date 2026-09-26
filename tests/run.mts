@@ -45,6 +45,7 @@ import { testAuditIngest } from './audit-ingest.mjs';
 import { testAuditFrontend } from './audit-frontend.mjs';
 import { testAuditStore } from './audit-store.mjs';
 import { testStorage } from './storage.mjs';
+import { testVectorSearch } from './vector-search.mjs';
 import { testAuditMcp } from './audit-mcp.mjs';
 
 /** The upload script, as a path: it cannot be imported, because it runs on load. */
@@ -2436,6 +2437,7 @@ suite('Audit — ingest pipeline');
 await testAuditIngest(check);
 suite('Audit — store');
 await testAuditStore(check);
+await testVectorSearch(check);
 suite('Storage — write side, FTS and WAL');
 await testStorage(check);
 suite('Audit — frontend');

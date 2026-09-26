@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
+import { hash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { Chunk } from './chunk.js';
 import { embeddableText } from './chunk.js';
+import { ArenaBlock, SCORE_ROWS, createArena, scratchArenaFor, type VectorArena } from './vector-kernel.js';
 
 export interface StoredChunk {
   id: number;
@@ -22,6 +24,31 @@ export interface StoredChunk {
    * "old", because a crawled page never carries a date.
    */
   sourceUpdated: number | null;
+}
+
+/**
+ * What fusion needs to know about a candidate, without its text.
+ *
+ * Search fetches its candidate lists once, at the ceiling of the candidate
+ * budget, and runs the widening rounds on prefixes of them. At the ceiling that
+ * is up to 2 × 4096 candidates; shipping the full text of each across the
+ * worker boundary to throw nearly all of it away is what this avoids. The
+ * `digest` stands in for the text in the dedup key (identical text within the
+ * same page and section), and lets the final fetch prove that a chunk id still
+ * holds the text it was ranked for — SQLite reuses the highest rowids after a
+ * delete, so between two round trips an id can come to mean another passage.
+ */
+export interface PassageRef {
+  pageId: number;
+  source: string;
+  heading: string;
+  digest: string;
+  sourceUpdated: number | null;
+}
+
+/** The dedup identity of a passage's text; trimmed, as `passageKey` compares it. */
+export function passageDigest(text: string): string {
+  return hash('sha256', text.trim(), 'base64url');
 }
 
 /** One row on the statistics page. */
@@ -487,9 +514,11 @@ export function pageQueries(key: PageKey): { sql: string; params: (string | numb
  *
  * Real LRU then, and not FIFO: without that move the bound throws away exactly
  * the statements of the startup path, and those are the hottest. The SQL
- * variation is unbounded because `IN` lists carry their placeholders in the
- * string; with the doubling candidate budget that runs up to 8192 variants,
- * and compiling costs 0.8 ms each there.
+ * variation used to be unbounded because `IN` lists carried their placeholders
+ * in the string — up to 8192 variants with the doubling candidate budget, at
+ * 0.8 ms of compiling each. The read paths now pass a list as one JSON
+ * parameter (`IN (SELECT value FROM json_each(?))`); the bound stays as the
+ * guard against the next string that varies.
  */
 export class LruMap<K, V> {
   private readonly items = new Map<K, V>();
@@ -542,36 +571,70 @@ export class LruMap<K, V> {
  * 500 and 4096 — which is what `tests/audit-store.mts` keeps checking against a
  * full sort, because a bound that comes out too low drops correct hits without
  * any error: just a worse answer.
+ *
+ * The dot product itself runs in a wasm SIMD kernel (`vector-kernel.ts`):
+ * 259 ms in JS against 34 ms per 100,000 × 1024 on a Raspberry Pi 5. Cached
+ * blocks live in the store's arena and are scored in place; any other block is
+ * copied into scratch first (still about 2.7× faster than JS, measured under
+ * load). The kernel sums in f32, so near-ties can order differently than the
+ * JS loop — the tests compare with a tolerance for exactly that.
  */
 export function topKFromBlocks(
   query: Float32Array,
   blocks: Iterable<VectorBlock>,
   limit: number,
   check: () => void = () => {},
+  // `undefined` takes the shared scratch arena; `null` forces the JS loop (the
+  // fallback when this build has no WebAssembly SIMD, and the reference the
+  // tests compare the kernel against).
+  arena: VectorArena | null | undefined = undefined,
 ): { id: number; score: number }[] {
   if (limit <= 0) return [];
   const ids = new Float64Array(limit);
   const scores = new Float64Array(limit).fill(-Infinity);
   let filled = 0;
+  const insert = (dot: number, id: number) => {
+    if (filled === limit && dot <= scores[filled - 1]!) return;
+    let pos = Math.min(filled, limit - 1);
+    while (pos > 0 && scores[pos - 1]! < dot) {
+      scores[pos] = scores[pos - 1]!;
+      ids[pos] = ids[pos - 1]!;
+      pos--;
+    }
+    scores[pos] = dot;
+    ids[pos] = id;
+    if (filled < limit) filled++;
+  };
+  const kernel = arena === undefined ? scratchArenaFor() : arena;
+  const simd = kernel !== null && kernel.setQuery(query);
   for (const page of blocks) {
     check();
     // A block from a different embed model has a different dimension; comparing
     // those would give a number that means nothing.
     if (page.dim !== query.length) continue;
-    for (let i = 0; i < page.ids.length; i++) {
+    const rows = page.ids.length;
+    if (simd) {
+      // Scored in place when the block already lives in this arena (the cached
+      // path); copied into scratch otherwise. Views on wasm memory are taken
+      // fresh per call: the arena may have grown since the last block.
+      const inPlace = page instanceof ArenaBlock && page.arena === kernel;
+      const step = inPlace ? SCORE_ROWS : kernel.copyRows(page.dim);
+      const matrix = inPlace ? null : page.matrix;
+      for (let from = 0; from < rows; from += step) {
+        const n = Math.min(step, rows - from);
+        const out = inPlace
+          ? kernel.scoreAt(page.slot.offset + from * page.dim * 4, n, page.dim)
+          : kernel.scoreCopy(matrix!, from, n, page.dim);
+        for (let i = 0; i < n; i++) insert(out[i]!, page.ids[from + i]!);
+      }
+      continue;
+    }
+    const matrix = page.matrix;
+    for (let i = 0; i < rows; i++) {
       let dot = 0;
       const offset = i * page.dim;
-      for (let d = 0; d < page.dim; d++) dot += page.matrix[offset + d]! * query[d]!;
-      if (filled === limit && dot <= scores[filled - 1]!) continue;
-      let pos = Math.min(filled, limit - 1);
-      while (pos > 0 && scores[pos - 1]! < dot) {
-        scores[pos] = scores[pos - 1]!;
-        ids[pos] = ids[pos - 1]!;
-        pos--;
-      }
-      scores[pos] = dot;
-      ids[pos] = page.ids[i]!;
-      if (filled < limit) filled++;
+      for (let d = 0; d < page.dim; d++) dot += matrix[offset + d]! * query[d]!;
+      insert(dot, page.ids[i]!);
     }
   }
   return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
@@ -591,10 +654,26 @@ export class Store {
   private vectorCache: {
     pages: Map<number, CachedVectors>; bytes: number;
     revision: number; dataVersion: number; foreignWrites: number; model: string;
+    /**
+     * The ordered page ids per source selection, as scanned. Without this the
+     * `SELECT id FROM pages … ORDER BY id` ran on every search even with a warm
+     * cache: 25 ms per 20,000 pages, a temp b-tree sort included. It is only
+     * valid while nothing was written, so it lives and dies with the cache
+     * decision: kept on 'reuse', cleared on 'invalidate', gone on 'reset'.
+     */
+    pageIds: LruMap<string, Float64Array>;
   } | null = null;
+  /** Wasm memory for the cached matrices; `null` without SIMD or without a cache budget. */
+  private arena: VectorArena | null | undefined;
   private readonly maxVectorCacheBytes: number;
   vectorCacheStats() {
-    return { pages: this.vectorCache?.pages.size ?? 0, bytes: this.vectorCache?.bytes ?? 0, maxBytes: this.maxVectorCacheBytes };
+    const arena = this.arena?.usage();
+    return {
+      pages: this.vectorCache?.pages.size ?? 0, bytes: this.vectorCache?.bytes ?? 0, maxBytes: this.maxVectorCacheBytes,
+      pageIdLists: this.vectorCache?.pageIds.size ?? 0,
+      // Matrix bytes held in wasm memory by live slots; what a leak would grow.
+      arenaLiveBytes: arena ? arena.top - arena.freed : 0,
+    };
   }
   private statsCache: { version: number; at: number; stale: boolean; value: IndexStats } | null = null;
 
@@ -1021,6 +1100,7 @@ export class Store {
     this.checkpointTimer = null;
     this.statements.clear();
     this.vectorCache = null;
+    this.arena = null;
     this.statsCache = null;
     this.db.close();
   }
@@ -1492,12 +1572,12 @@ export class Store {
            FROM chunks_fts f
            JOIN chunks c ON c.id = f.rowid
            JOIN pages p ON p.id = c.page_id
-           WHERE chunks_fts MATCH ? AND p.source IN (${[...sources].map(() => '?').join(',')})
+           WHERE chunks_fts MATCH ? AND p.source IN (SELECT value FROM json_each(?))
            ORDER BY score LIMIT ?`
         : `SELECT f.rowid AS id, bm25(chunks_fts, 1.0, 2.0, 1.5) AS score
            FROM chunks_fts f
            WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?`;
-      const run = (query: string) => (this.prepare(sql).all(query, ...(sources ? [...sources] : []), limit) as {
+      const run = (query: string) => (this.prepare(sql).all(query, ...(sources ? [JSON.stringify([...sources])] : []), limit) as {
         id: number;
         score: number;
       }[]).map((r) => ({ id: r.id, score: -r.score }));
@@ -1575,7 +1655,10 @@ export class Store {
     return reset;
   }
 
-  /** Source filter before vector I/O; LRU bounds the matrices, large pages stream. */
+  /**
+   * Source filter before vector I/O; the budget bounds the matrices, large
+   * pages stream.
+   */
   private *loadVectors(model: string, sources: Set<string> | null, cancelled: () => boolean): Generator<VectorBlock> {
     const check = () => { if (cancelled()) throw new DOMException('Search cancelled', 'AbortError'); };
     check();
@@ -1586,22 +1669,34 @@ export class Store {
     // reader cannot see a stranger by itself once one of our own writes lands
     // in the same window.
     const foreignWrites = Number(this.getMeta('foreignWrites') ?? 0);
+    if (this.arena === undefined) this.arena = this.maxVectorCacheBytes > 0 ? createArena(this.maxVectorCacheBytes) : null;
+    const arena = this.arena;
+    const release = (blocks: VectorBlock[]) => {
+      for (const block of blocks) if (block instanceof ArenaBlock) block.arena.free(block.slot);
+    };
     let cache = this.vectorCache;
     const decision = cacheDecision(cache, model, revision, dataVersion, foreignWrites);
     // `|| !cache` is there for the type check: with an empty cache
     // `cacheDecision` always returns 'reset', but `tsc` does not know that.
     if (decision === 'reset' || !cache) {
-      cache = this.vectorCache = { model, revision, dataVersion, foreignWrites, pages: new Map(), bytes: 0 };
+      arena?.reset();
+      cache = this.vectorCache = {
+        model, revision, dataVersion, foreignWrites, pages: new Map(), bytes: 0, pageIds: new LruMap(16),
+      };
     } else if (decision === 'invalidate') {
       for (const row of this.prepare('SELECT page_id FROM vector_changes WHERE revision > ?').iterate(cache.revision)) {
         check();
         const id = Number(row.page_id);
         const old = cache.pages.get(id);
-        if (old) { cache.bytes -= old.bytes; cache.pages.delete(id); }
+        if (old) { cache.bytes -= old.bytes; cache.pages.delete(id); release(old.blocks); }
       }
       cache.revision = revision;
       cache.dataVersion = dataVersion;
+      cache.pageIds.clear();
     }
+    // Only here, before the first block is handed out: compaction moves
+    // matrices, and a block that is being scored must not move under the kernel.
+    arena?.compactIfWorthIt();
     // Full is full: do *not* evict to make room.
     //
     // The scan below runs on every search in `ORDER BY id`, and that is the
@@ -1619,53 +1714,88 @@ export class Store {
     const save = (id: number, blocks: VectorBlock[], bytes: number) => {
       if (mayCache(cache.bytes, bytes, this.maxVectorCacheBytes)) {
         cache.pages.set(id, { blocks, bytes }); cache.bytes += bytes;
-      }
+      } else release(blocks);
     };
     const read = function* (this: Store, ids: number[]): Generator<VectorBlock> {
-      const sql = `SELECT id,page_id,embedding FROM chunks WHERE page_id IN (${ids.map(() => '?').join(',')})
+      // `json_each` and not `IN (?,?,…)`: a placeholder list makes every length
+      // a different SQL string, and each one a statement to compile and cache.
+      const sql = `SELECT id,page_id,embedding FROM chunks WHERE page_id IN (SELECT value FROM json_each(?))
         AND embedding IS NOT NULL ORDER BY page_id,id`;
       let pageId = -1, dim = 0, rows: { id: number; embedding: Uint8Array }[] = [];
-      let blocks: VectorBlock[] = [], bytes = 0, retain = true;
+      let blocks: VectorBlock[] = [], bytes = 0, retain = true, finished = false;
       const pageBudget = Math.min(this.maxVectorCacheBytes, 8 * 1024 * 1024);
       const block = (): VectorBlock => {
-        const matrix = new Float32Array(rows.length * dim);
-        const chunkIds = new Float64Array(rows.length);
+        const n = rows.length, matrixBytes = n * dim * 4, blockBytes = matrixBytes + n * 8;
+        const chunkIds = new Float64Array(n);
+        // Straight into the arena when this page can still be cached, so the
+        // cached path is scored in place; the check mirrors `save` exactly.
+        const slot = arena && retain && bytes + blockBytes <= pageBudget &&
+          mayCache(cache.bytes, bytes + blockBytes, this.maxVectorCacheBytes) ? arena.alloc(matrixBytes) : null;
+        const plain = slot ? null : new Uint8Array(matrixBytes);
+        try {
+          // One copy, from the SQLite blob into the matrix. `toVector` first
+          // made a Float32Array of its own and `matrix.set` then copied that
+          // again: measured 19% of a cold load. The arena view is taken after
+          // `alloc`, because a `grow` detaches older ones.
+          const target = slot ? new Uint8Array(arena!.memory.buffer, slot.offset, matrixBytes) : plain!;
+          rows.forEach((row, i) => {
+            check();
+            target.set(row.embedding, i * dim * 4);
+            chunkIds[i] = row.id;
+          });
+        } catch (err) {
+          if (slot) arena!.free(slot);
+          throw err;
+        }
         // No radius any more: it fed the block bound in `topKFromBlocks`, which
         // pruned nothing, and computing it was a second full pass over every
         // vector — 31.8 ms per cold load of 100,000 rows at 512 dimensions.
-        rows.forEach((row, i) => {
-          check();
-          matrix.set(toVector(row.embedding), i * dim);
-          chunkIds[i] = row.id;
-        });
-        const value = { ids: chunkIds, matrix, dim };
-        bytes += matrix.byteLength + chunkIds.byteLength;
-        if (bytes > pageBudget) { retain = false; blocks = []; }
+        const value: VectorBlock = slot
+          ? new ArenaBlock(chunkIds, dim, slot, arena!)
+          : { ids: chunkIds, matrix: new Float32Array(plain!.buffer), dim };
+        bytes += blockBytes;
+        // Freeing only marks the slot: the data stays put until the next
+        // compaction, which never runs in the middle of a search, so the block
+        // can still be scored after this.
+        if (bytes > pageBudget) { retain = false; release(blocks); blocks = []; }
         if (retain) blocks.push(value);
+        else release([value]);
         rows = [];
         return value;
       };
-      for (const raw of this.prepare(sql).iterate(...ids)) {
-        check();
-        const row = raw as unknown as { id: number; page_id: number; embedding: Uint8Array };
-        const nextDim = row.embedding.byteLength / 4;
-        if (!Number.isInteger(nextDim) || nextDim <= 0) continue;
-        if (rows.length && (row.page_id !== pageId || dim !== nextDim || rows.length >= 128 || (rows.length + 1) * dim * 4 > 1024 * 1024)) yield block();
-        if (row.page_id !== pageId) {
-          if (retain && pageId !== -1) save(pageId, blocks, bytes);
-          pageId = row.page_id; blocks = []; bytes = 0; retain = true;
+      try {
+        for (const raw of this.prepare(sql).iterate(JSON.stringify(ids))) {
+          check();
+          const row = raw as unknown as { id: number; page_id: number; embedding: Uint8Array };
+          const nextDim = row.embedding.byteLength / 4;
+          if (!Number.isInteger(nextDim) || nextDim <= 0) continue;
+          if (rows.length && (row.page_id !== pageId || dim !== nextDim || rows.length >= 128 || (rows.length + 1) * dim * 4 > 1024 * 1024)) yield block();
+          if (row.page_id !== pageId) {
+            if (retain && pageId !== -1) save(pageId, blocks, bytes);
+            pageId = row.page_id; blocks = []; bytes = 0; retain = true;
+          }
+          dim = nextDim; rows.push(row);
         }
-        dim = nextDim; rows.push(row);
+        if (rows.length) yield block();
+        if (retain && pageId !== -1) save(pageId, blocks, bytes);
+        finished = true;
+      } finally {
+        // Cancelled halfway through a page: its arena slots belong to nobody.
+        if (!finished) release(blocks);
       }
-      if (rows.length) yield block();
-      if (retain && pageId !== -1) save(pageId, blocks, bytes);
     }.bind(this);
-    const selected = sources?.size ? [...sources] : null;
-    const sql = `SELECT id FROM pages WHERE embed_model=?${selected ? ` AND source IN (${selected.map(() => '?').join(',')})` : ''} ORDER BY id`;
-    const pending: number[] = [];
-    for (const row of this.prepare(sql).iterate(model, ...(selected ?? []))) {
+    const key = sources?.size ? JSON.stringify([...sources].sort()) : '*';
+    let pageIds = cache.pageIds.get(key);
+    if (!pageIds) {
+      const sql = `SELECT id FROM pages WHERE embed_model=?${sources?.size ? ' AND source IN (SELECT value FROM json_each(?))' : ''} ORDER BY id`;
+      const rows = this.prepare(sql).all(...(sources?.size ? [model, JSON.stringify([...sources])] : [model])) as { id: number }[];
+      pageIds = Float64Array.from(rows, (row) => Number(row.id));
       check();
-      const id = Number(row.id);
+      cache.pageIds.set(key, pageIds);
+    }
+    const pending: number[] = [];
+    for (const id of pageIds) {
+      check();
       const hit = cache.pages.get(id);
       if (hit) {
         // Handle earlier ids first: equal scores keep a stable order.
@@ -1703,6 +1833,69 @@ export class Store {
     } finally {
       this.db.exec('COMMIT');
     }
+  }
+
+  /**
+   * `searchCandidates` for `search()`: both hit lists, fetched once at the
+   * ceiling of the candidate budget, plus a `PassageRef` for the first
+   * `refsFor` of each list — what the first widening round reads. Further
+   * refs come from `passageRefs` only when a round needs them; in the common
+   * case one round decides, and looking up 960 chunk rows to use 120 of them
+   * cost more than the rest of the search after the vector scan.
+   *
+   * `stamp` names the snapshot. A later `passageRefs` with a different stamp
+   * means the index changed in between: the lists and the refs no longer
+   * describe the same data, and `search()` starts over.
+   */
+  searchPassages(question: string, vector: Float32Array | null, limit: number, model: string,
+    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal, cancelled?: () => boolean) {
+    this.db.exec('BEGIN');
+    try {
+      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, cancelled ?? (() => signal?.aborted ?? false)) : [];
+      const keywordHits = this.keywordSearch(question, limit, sources);
+      const ids = [...new Set([...vectorHits.slice(0, refsFor), ...keywordHits.slice(0, refsFor)].map((h) => h.id))];
+      return { vectorHits, keywordHits, passages: this.readPassageRefs(ids), stamp: this.snapshotStamp() };
+    } finally {
+      this.db.exec('COMMIT');
+    }
+  }
+
+  /** More refs for a later widening round, with the stamp of the snapshot they came from. */
+  passageRefs(ids: number[]): { passages: Map<number, PassageRef>; stamp: string } {
+    this.db.exec('BEGIN');
+    try {
+      return { passages: this.readPassageRefs(ids), stamp: this.snapshotStamp() };
+    } finally {
+      this.db.exec('COMMIT');
+    }
+  }
+
+  /**
+   * What changes whenever the indexed content does: `data_version` for commits
+   * by other connections (the search worker never writes), `vectorRevision` for
+   * our own — `data_version` does not move for those.
+   */
+  private snapshotStamp(): string {
+    return `${this.dataVersion()}:${this.getMeta('vectorRevision') ?? 0}`;
+  }
+
+  private readPassageRefs(ids: number[]): Map<number, PassageRef> {
+    const passages = new Map<number, PassageRef>();
+    if (!ids.length) return passages;
+    const rows = this.prepare(
+      `SELECT c.id, c.page_id, c.heading, c.text, p.source, p.source_updated
+       FROM chunks c JOIN pages p ON p.id = c.page_id
+       WHERE c.id IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(ids)) as {
+      id: number; page_id: number; heading: string; text: string; source: string; source_updated: number | null;
+    }[];
+    for (const r of rows) {
+      passages.set(r.id, {
+        pageId: r.page_id, source: r.source, heading: r.heading,
+        digest: passageDigest(r.text), sourceUpdated: r.source_updated,
+      });
+    }
+    return passages;
   }
 
   /**
@@ -1751,14 +1944,14 @@ export class Store {
   getChunks(ids: number[]): Map<number, StoredChunk> {
     const out = new Map<number, StoredChunk>();
     if (!ids.length) return out;
-    const placeholders = ids.map(() => '?').join(',');
+    // `json_each`: one statement for every list length (see `loadVectors`).
     const rows = this
       .prepare(
         `SELECT c.id, p.id AS page_id, p.url, c.anchor_url, p.title, c.heading, c.text, p.source, p.source_updated
          FROM chunks c JOIN pages p ON p.id = c.page_id
-         WHERE c.id IN (${placeholders})`,
+         WHERE c.id IN (SELECT value FROM json_each(?))`,
       )
-      .all(...ids) as {
+      .all(JSON.stringify(ids)) as {
       id: number;
       page_id: number;
       url: string;

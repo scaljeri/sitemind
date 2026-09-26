@@ -64,3 +64,32 @@ export function fakeModel(options: FakeModelOptions = {}): http.Server {
     });
   });
 }
+
+/**
+ * Is `got` the same top-K as the full-sort `reference`, up to float noise?
+ *
+ * The wasm kernel sums in f32 and a reference in f64, so scores differ in the
+ * last bits and two hits that are nearly tied may swap. What must *not* happen
+ * is a missing hit: so every position has to carry a score within `eps` of the
+ * reference at that position, and the id there has to be one whose own
+ * reference score is that close too. A dropped correct hit fails both.
+ */
+export function assertSameTopK(
+  got: readonly { id: number; score: number }[],
+  reference: readonly { id: number; score: number }[],
+  limit: number,
+  eps = 1e-5,
+  message = '',
+): void {
+  const byId = new Map(reference.map((hit) => [hit.id, hit.score]));
+  const sorted = [...reference].sort((a, b) => b.score - a.score).slice(0, limit);
+  if (got.length !== sorted.length) throw new Error(`${message}: ${got.length} hits, expected ${sorted.length}`);
+  if (new Set(got.map((hit) => hit.id)).size !== got.length) throw new Error(`${message}: an id appears twice`);
+  got.forEach((hit, i) => {
+    const want = sorted[i]!.score;
+    const own = byId.get(hit.id);
+    if (own === undefined || Math.abs(own - want) > eps || Math.abs(hit.score - want) > eps) {
+      throw new Error(`${message}: position ${i} holds ${hit.id} (${own}), expected ${sorted[i]!.id} (${want})`);
+    }
+  });
+}

@@ -12,6 +12,7 @@ import { extractPage, ExtractionError } from '../src/extract.js';
 import { search } from '../src/search.js';
 import { embedDocuments } from '../src/embed-batcher.js';
 import { normalize } from '../src/model.js';
+import { assertSameTopK } from './harness.mjs';
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 async function fixture(work: (cfg: Awaited<ReturnType<typeof loadConfig>>, store: Store) => Promise<void>) {
@@ -66,9 +67,9 @@ async function retrieval() {
         Array.from({ length: copies }, (_, ordinal) => ({ url, anchorUrl: url, pageTitle: 'Onboarding', heading: 'Training', ordinal,
           text: `Onboarding training takes ${id === 'new' ? 'thirty' : 'twenty'} days.` })), Array.from({ length: copies }, () => new Float32Array([1, 0])));
     }
-    const original = store.searchCandidates.bind(store);
+    const original = store.searchPassages.bind(store);
     const limits: number[] = [];
-    store.searchCandidates = (...args) => { limits.push(args[2]); return original(...args); };
+    store.searchPassages = (...args) => { limits.push(args[2]); return original(...args); };
     const oldFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => Response.json(init?.method === 'POST' ? { data: [{ index: 0, embedding: [1, 0] }] } : { data: [{ id: 'test' }] });
     try {
@@ -77,19 +78,21 @@ async function retrieval() {
         const hits = await search('onboarding', { ...cfg, embed }, store);
         assert.equal(hits.length, 2);
         assert(hits[0]!.url.endsWith('/new'));
-        assert.deepEqual(limits, [60, 120]);
+        // One fetch at the ceiling; the widening rounds run on its prefixes.
+        // The old loop called the store once per round: [60, 120] here.
+        assert.deepEqual(limits, [480]);
         assert.equal((await search('onboarding', { ...cfg, embed }, store, new Set(['missing']))).length, 0);
       }
       // The budget stays bounded, even when every candidate is redundant.
       const repeated = original('onboarding', null, 1, '', null);
       limits.length = 0;
-      store.searchCandidates = (...args) => {
+      store.searchPassages = (...args) => {
         limits.push(args[2]);
         return { ...repeated, keywordHits: Array(args[2]).fill(repeated.keywordHits[0]!), vectorHits: [] };
       };
-      await search('onboarding', cfg, store);
-      assert.deepEqual(limits, [60, 120, 240, 480]);
-    } finally { globalThis.fetch = oldFetch; store.searchCandidates = original; }
+      assert.equal((await search('onboarding', cfg, store)).length, 1);
+      assert.deepEqual(limits, [480]);
+    } finally { globalThis.fetch = oldFetch; store.searchPassages = original; }
   });
 }
 
@@ -146,19 +149,19 @@ async function vectorCache() {
         vecs.map((_, ordinal) => ({ url, anchorUrl: url, pageTitle: 'Vectors', heading: '', ordinal, text: 'Vector test content.' })), vecs);
       vecs.forEach((vec, i) => expected.push({ id: page * 16 + i + 1, vec, source }));
     }
+    // The full list: `assertSameTopK` sorts it and tolerates f32-vs-f64 noise.
     const brute = (query: Float32Array, sources: Set<string> | null) => expected.filter(e => !sources || sources.has(e.source))
-      .map(e => ({ id: e.id, score: e.vec.reduce((sum, v, i) => sum + v * query[i]!, 0) }))
-      .sort((a, b) => b.score - a.score || a.id - b.id).slice(0, 10);
+      .map(e => ({ id: e.id, score: e.vec.reduce((sum, v, i) => sum + v * query[i]!, 0) }));
     const reader = new Store(cfg.dbPath, { vectorCacheBytes: 8192 });
     try {
       const query = normalize(Float32Array.from({ length: 16 }, random));
-      assert.deepEqual(reader.vectorSearch(query, 10, 'test', new Set(['a'])), brute(query, new Set(['a'])));
+      assertSameTopK(reader.vectorSearch(query, 10, 'test', new Set(['a'])), brute(query, new Set(['a'])), 10);
       assert.equal(reader.vectorCacheStats().pages, 4);
       assert(reader.vectorCacheStats().bytes < 8192);
       for (let i = 0; i < 8; i++) {
         const q = normalize(Float32Array.from({ length: 16 }, random));
         for (const sources of [null, new Set(['a']), new Set<string>()]) {
-          assert.deepEqual(reader.vectorSearch(q, 10, 'test', sources), brute(q, sources));
+          assertSameTopK(reader.vectorSearch(q, 10, 'test', sources), brute(q, sources), 10);
           assert(reader.vectorCacheStats().bytes <= 8192);
         }
       }
