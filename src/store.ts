@@ -1436,4 +1436,13 @@ export class Store {
     }
     return out;
   }
+
+  /**
+   * Is there at least one chunk? Every question used to call `stats()` for
+   * this, which counts pages and chunks and groups per source whenever the
+   * data version moved — and during an upload it moves all the time.
+   */
+  hasChunks(): boolean {
+    return this.prepare('SELECT 1 FROM chunks LIMIT 1').get() !== undefined;
+  }
 }

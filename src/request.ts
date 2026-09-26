@@ -13,7 +13,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { ExtractionError } from './extract.js';
 import { QueueFullError } from './work-queue.js';
-import { IncompleteAnswerError, ModelError } from './model.js';
+import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError } from './model.js';
 import { ContextBudgetError, isAnswerLanguage } from './answer.js';
 import type { Source } from './config.js';
 
@@ -254,6 +254,54 @@ export function countsAsOutage(
   return err.status === null || err.status >= 500;
 }
 
+/**
+ * How recently the model server must have delivered a token for a timeout
+ * elsewhere to count as "slow", not "gone". The idle limit of a stream: a
+ * server that produced something within it is demonstrably running.
+ */
+export const RECENT_PROGRESS_MS = IDLE_TIMEOUT_MS;
+
+/**
+ * What an error means for the online status: `outage` marks the app offline,
+ * `none` leaves it alone, `check` asks the caller to see whether the server
+ * still answers (a cheap GET) before deciding with `outageAfterCheck`.
+ *
+ * A timeout is not proof of an outage. On a CPU a long prompt takes minutes to
+ * its first token, and while that answer ran into its budget another visitor's
+ * answer was streaming fine — yet the null status put the app offline for
+ * everybody. So a timeout only counts once the server has shown no progress
+ * recently *and* does not answer a probe either. A refused connection or a 5xx
+ * stays an outage straight away.
+ */
+export type OutageVerdict = 'outage' | 'none' | 'check';
+export function outageVerdict(
+  err: unknown,
+  generation: number,
+  currentGeneration: number,
+  statusIsOk: boolean,
+  msSinceProgress: number | null,
+): OutageVerdict {
+  if (!countsAsOutage(err, generation, currentGeneration, statusIsOk)) return 'none';
+  if (!err.timedOut) return 'outage';
+  if (msSinceProgress !== null && msSinceProgress < RECENT_PROGRESS_MS) return 'none';
+  return 'check';
+}
+
+/**
+ * The second half of a `check`: only if the server does not answer, and the
+ * connection it failed on is still the current one and still counted as ok.
+ * The generation is compared again because the probe takes time, during which a
+ * reconnect may already have happened.
+ */
+export function outageAfterCheck(
+  serverAnswers: boolean,
+  generation: number,
+  currentGeneration: number,
+  statusIsOk: boolean,
+): boolean {
+  return !serverAnswers && generation === currentGeneration && statusIsOk;
+}
+
 /** Age of the index in human language; minutes are precise enough here. */
 export function ageLabel(ms: number): string {
   const minutes = Math.round(ms / 60_000);
@@ -350,6 +398,68 @@ export function abortOnClose(writableFinished: boolean): boolean {
 export type SseAction = 'continue' | 'wait';
 export function sseAfterWrite(written: boolean): SseAction {
   return written ? 'continue' : 'wait';
+}
+
+/**
+ * Merges the tokens of one tick into one SSE frame.
+ *
+ * Every token was its own `token` event: a frame of ~40 bytes of overhead
+ * around a token of four, JSON-encoded, chunk-framed and parsed again by the
+ * browser — two hundred times for a burst that one read of the model stream
+ * delivered at once. Tokens pushed within one tick now leave as one frame on
+ * the next. (Corking the socket instead does not help: Node already batches
+ * the writes of one tick into one `writev`, and a corked chunked response
+ * measured 205 socket writes for 200 tokens against 3 without.)
+ *
+ * Backpressure stays intact: while a frame waits for `drain`, `push` waits
+ * too, so the model stream is not read any faster than the visitor reads,
+ * and the 30 s drain deadline of the writer still ends a consumer that does
+ * not read. A failed write rejects the next `push` or `flush` instead of
+ * becoming an unhandled rejection, which would end the process.
+ */
+export function tokenCoalescer(
+  write: (text: string) => Promise<void>,
+  schedule: (fn: () => void) => void = process.nextTick,
+): { push: (text: string) => Promise<void>; flush: () => Promise<void> } {
+  let pending = '';
+  let scheduled = false;
+  let blocked: Promise<void> | null = null;
+  let failure: { err: unknown } | null = null;
+
+  const writeNow = (): Promise<void> => {
+    const text = pending;
+    pending = '';
+    const written = write(text);
+    const tracked: Promise<void> = written.then(
+      () => { if (blocked === tracked) blocked = null; },
+      (err) => { failure = { err }; if (blocked === tracked) blocked = null; },
+    );
+    blocked = tracked;
+    return written;
+  };
+
+  const push = async (text: string): Promise<void> => {
+    while (blocked) await blocked;
+    if (failure) throw failure.err;
+    pending += text;
+    if (scheduled) return;
+    scheduled = true;
+    schedule(() => {
+      // An explicit `flush` may already have taken these.
+      if (!scheduled) return;
+      scheduled = false;
+      if (pending && !failure) void writeNow().catch(() => {});
+    });
+  };
+
+  const flush = async (): Promise<void> => {
+    scheduled = false;
+    while (blocked) await blocked;
+    if (failure) throw failure.err;
+    if (pending) await writeNow();
+  };
+
+  return { push, flush };
 }
 
 /** A heartbeat does not go out while the previous one has not left yet. */

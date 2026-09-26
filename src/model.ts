@@ -19,11 +19,19 @@ export class ModelError extends Error {
    * is often a model reload, a 4xx means the model is gone.
    */
   readonly status: number | null;
+  /**
+   * Our own clock ran out, as opposed to a refused connection. A timeout on a
+   * chat stream while the server still answers is a slow model (CPU, long
+   * prompt), not an outage; `outageVerdict` in request.ts decides on this, so it
+   * must not disappear into the generic `status === null`.
+   */
+  readonly timedOut: boolean;
 
-  constructor(message: string, readonly hint?: string, status: number | null = null) {
+  constructor(message: string, readonly hint?: string, status: number | null = null, timedOut = false) {
     super(message);
     this.name = 'ModelError';
     this.status = status;
+    this.timedOut = timedOut;
   }
 }
 
@@ -36,6 +44,26 @@ export class ModelError extends Error {
 export const REQUEST_TIMEOUT_MS = 120_000;
 /** Silence between two pieces of an answer before we give up. */
 export const IDLE_TIMEOUT_MS = 60_000;
+/**
+ * How long a chat stream may take to its first token: model load, queueing in
+ * the model server and prompt evaluation together. Ollama sends no headers
+ * before the first token, so with `REQUEST_TIMEOUT_MS` as the header deadline a
+ * long prompt on a CPU (>120 s) failed as a null-status timeout, and that put
+ * the app offline for everyone. `chat.firstTokenTimeoutMs` overrides it.
+ */
+export const FIRST_TOKEN_TIMEOUT_MS = 600_000;
+
+/**
+ * Finish reasons that mean "the model ended on its own". `stop` is the OpenAI
+ * and Ollama spelling; TGI says `eos_token` or `stop_sequence`, and
+ * Anthropic-shaped gateways `end_turn`. Only `stop` used to count, which made
+ * every answer from those servers an `error.incomplete`. `length` and a
+ * missing reason stay incomplete.
+ */
+const COMPLETE_REASONS = new Set(['stop', 'eos_token', 'stop_sequence', 'end_turn']);
+export function isCompleteFinish(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && COMPLETE_REASONS.has(reason);
+}
 
 /**
  * Combines the visitor's signal with our own deadline.
@@ -132,16 +160,21 @@ export function unreachableHint(protocol: Protocol | null): string {
     : OLLAMA_NOT_STARTED;
 }
 
-export async function post(
+/**
+ * Sends the request and waits for the headers, under `timeoutMs`. The caller
+ * owns the returned deadline and must `detach()` it once it is done with the
+ * body: a JSON call used to leave its timer plus an `AbortSignal.any` behind
+ * for the full 120 s — thousands of them during a bulk upload.
+ */
+async function open(
   host: string,
   path: string,
   body: unknown,
   protocol: Protocol,
-  signal?: AbortSignal,
-  /** Set this for a streaming answer; see `withDeadline`. */
-  streaming = false,
-): Promise<Response> {
-  const deadline = withDeadline(signal, REQUEST_TIMEOUT_MS);
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<{ res: Response; deadline: ReturnType<typeof withDeadline> }> {
+  const deadline = withDeadline(signal, timeoutMs);
   let res: Response;
   try {
     res = await fetch(new URL(path, host), {
@@ -157,8 +190,10 @@ export async function post(
     if (isClientAbort(signal)) throw err;
     if ((err as Error).name === 'TimeoutError') {
       throw new ModelError(
-        `${host} did not answer within ${REQUEST_TIMEOUT_MS / 1000}s on ${path}.`,
+        `${host} did not answer within ${timeoutMs / 1000}s on ${path}.`,
         'Is the model still loading, or is the machine swapping? Look in the server log.',
+        null,
+        true,
       );
     }
     // `fetch failed` on its own says nothing: DNS, TLS and a closed port look
@@ -188,10 +223,70 @@ export async function post(
       res.status,
     );
   }
-  // The headers are in. For a stream the clock may now be released, otherwise
-  // it truncates the answer itself; for a JSON answer it must cover the body.
-  if (streaming) deadline.detach();
+  return { res, deadline };
+}
+
+/**
+ * A streaming answer. `timeoutMs` is the first-token budget and covers the
+ * headers, because Ollama sends none before the first token. Once they are in
+ * the clock is released — otherwise it truncates the answer itself — and
+ * `readLines` guards what is left of that budget, then the silence.
+ */
+export async function postStream(
+  host: string,
+  path: string,
+  body: unknown,
+  protocol: Protocol,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  deadline.detach();
   return res;
+}
+
+/** A JSON answer: the deadline covers the body as well, and is always cleared. */
+export async function postJson(
+  host: string,
+  path: string,
+  body: unknown,
+  protocol: Protocol,
+  signal?: AbortSignal,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<unknown> {
+  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  try {
+    return await readJson(res, signal);
+  } catch (err) {
+    if (deadline.signal.aborted && !isClientAbort(signal)) {
+      throw new ModelError(`${host} did not finish its answer within ${timeoutMs / 1000}s on ${path}.`,
+        'Is the machine swapping? Look in the server log.', null, true);
+    }
+    throw err;
+  } finally {
+    deadline.detach();
+  }
+}
+
+/**
+ * A call whose body does not matter, only its status (probe, preload). The
+ * body is cancelled rather than left unread: that kept the connection out of
+ * the pool until the garbage collector got to it.
+ */
+export async function postDiscard(
+  host: string,
+  path: string,
+  body: unknown,
+  protocol: Protocol,
+  signal?: AbortSignal,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<void> {
+  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  try {
+    await res.body?.cancel().catch(() => {});
+  } finally {
+    deadline.detach();
+  }
 }
 
 export async function get(
@@ -264,7 +359,7 @@ export function warnAboutContext(slot: StreamSlot, numCtx: number, protocol: Pro
           'This server does not truncate but refuses with HTTP 400; set "chat.numCtx" equal to --max-model-len.',
     );
   }
-  if (slot.reason && slot.reason !== 'stop') {
+  if (slot.reason && !isCompleteFinish(slot.reason)) {
     console.warn(`  ⚠️  The answer stopped on "${slot.reason}", not on a natural ending.`);
   }
 }
@@ -289,9 +384,27 @@ export function splitLines(buffer: string): { lines: string[]; rest: string } {
   return { lines, rest };
 }
 
+/**
+ * The first-token clock of one stream: an absolute time, set to 0 by the
+ * protocol parser as soon as real content arrives. Until then a read may wait
+ * for what is left of the budget instead of `IDLE_TIMEOUT_MS`. "A line
+ * arrived" is not enough: vLLM sends its headers and a role-only delta at once
+ * and only then evaluates the prompt, and an SSE keepalive is a line too.
+ */
+export interface StreamPace { firstTokenBy: number }
+
+/** How long the next read may take; see `StreamPace`. */
+export function readTimeout(pace: StreamPace | undefined, now: number): { ms: number; firstToken: boolean } {
+  if (pace && pace.firstTokenBy > 0) {
+    return { ms: Math.max(1, pace.firstTokenBy - now), firstToken: true };
+  }
+  return { ms: IDLE_TIMEOUT_MS, firstToken: false };
+}
+
 export async function* readLines(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal | undefined,
+  pace?: StreamPace,
 ): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -299,6 +412,7 @@ export async function* readLines(
 
   const readWithDeadline = async (): Promise<{ done?: boolean; value?: Uint8Array }> => {
     let timer: NodeJS.Timeout | undefined;
+    const { ms, firstToken } = readTimeout(pace, Date.now());
     try {
       return await Promise.race([
         reader.read(),
@@ -306,12 +420,21 @@ export async function* readLines(
           timer = setTimeout(
             () =>
               reject(
-                new ModelError(
-                  `The model server sent nothing for ${IDLE_TIMEOUT_MS / 1000}s; the answer was cut off.`,
-                  'Is the model still running? Look in the server log.',
-                ),
+                firstToken
+                  ? new ModelError(
+                    'The model server produced no first token within the first-token budget; the answer was given up.',
+                    'Is the model loading, or evaluating a very long prompt on a CPU? Raise "chat.firstTokenTimeoutMs" or lower "search.topK".',
+                    null,
+                    true,
+                  )
+                  : new ModelError(
+                    `The model server sent nothing for ${IDLE_TIMEOUT_MS / 1000}s; the answer was cut off.`,
+                    'Is the model still running? Look in the server log.',
+                    null,
+                    true,
+                  ),
               ),
-            IDLE_TIMEOUT_MS,
+            ms,
           );
         }),
       ]);

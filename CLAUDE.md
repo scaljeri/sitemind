@@ -365,7 +365,10 @@ that skill for its `evaluation.md` and `mcp_best_practices.md`, and read the
 actual SDK for the code.
 
 `search` shares the `questions` queue with `/api/search`. Without that, one
-agent can occupy all the answer slots and a visitor gets nothing anymore. And
+agent can occupy all the answer slots and a visitor gets nothing anymore.
+`/api/ask` holds a `questions` slot only for its search; the generation waits in
+a separate `answers` queue. Holding the search slot for the whole answer made
+every search and MCP call wait minutes behind two streaming answers. And
 the source filter goes along inside the search query, just like everywhere else:
 filtering afterwards would make `LIMIT` apply to the unfiltered list. An unknown
 source id is an error that names the known ids, and not a silent empty result —
@@ -786,10 +789,20 @@ sends a line every 100 ms was truncated by a deadline of 500 ms after 4 of the
 over three minutes against a `REQUEST_TIMEOUT_MS` of 120 s — and because that
 error carries *no* status, `noteOllamaFailure` afterwards put the app offline
 for *every* visitor. `withDeadline()` therefore returns a `detach()`, and
-`post(..., streaming = true)` calls it as soon as the headers are in; from that
-point on `IDLE_TIMEOUT_MS` guards the silence. Set `streaming` only on the two
-`chatStream` calls, never on `embed` or a probe: there the clock very much does
-have to cover the body.
+`postStream()` calls it as soon as the headers are in. Use `postStream` only for
+the two `chatStream` calls; `embed` goes through `postJson` (the clock covers the
+body and is cleared in `finally` — it used to leak one 120 s timer per call) and
+a probe or preload through `postDiscard` (cancels the unread body).
+
+**The wait for the first token has its own budget.** Model load, queueing and
+prompt evaluation on a CPU easily exceed 120 s, and Ollama sends no headers
+before the first token. `chat.firstTokenTimeoutMs` (10 min) is the header
+deadline of a chat stream *and*, through `StreamPace`, the read limit until real
+content arrives — not until the first line: vLLM sends headers and a role-only
+delta at once. Only after that does `IDLE_TIMEOUT_MS` apply. A timed-out
+`ModelError` carries `timedOut`; `outageVerdict()` in `request.ts` does not put
+the app offline for it while another answer streamed recently or the server
+still answers a cheap GET.
 
 **The vector cache must not evict and must not reorder.** `loadVectors` scans
 every single search in `ORDER BY id`, and that is the pessimal case for LRU.
@@ -842,7 +855,9 @@ markdown table, 2.09 for a list of ids and 1.89 for minified JSON — exactly wh
 a Confluence or Jira export produces. Underestimating costs you the system
 prompt (Ollama truncates from the front, vLLM refuses with HTTP 400);
 overestimating costs one chunk. See `tokenCost()`; the truncation branch uses
-the same measure.
+the same measure. The factor rises smoothly from 1 to 2 with punctuation plus
+half the digits; a hard jump at 20 % counted an id list at exactly 20 % as
+prose. The measured bounds are test anchors in `unit-core.mts`.
 
 **`detectFormat` separates block tags from inline tags, and looks past code.**
 You do not accidentally write block tags in markdown and they decide
@@ -934,7 +949,18 @@ app at the same time. The `onRequest` hook counts the announced bytes;
 HTTP 400 from inside the Jinja template. `provider.ts` tries it once, and after
 that folds the system text into the first user turn (`foldSystemIntoUser`). That
 retry is safe because the 400 falls before the first token; do not move it to a
-place where streaming may already have started.
+place where streaming may already have started. The fold is remembered per
+endpoint (a WeakMap, like the thinking capability), not process-wide.
+
+**Every Ollama chat call sends the same `num_ctx`.** Probe, preload and answer
+go through `loadOptions()`; a probe without `num_ctx` made Ollama load the model
+twice, and again on every reconnect. `chat.preload` loads the model while a
+question is being searched — fire and forget, never an outage.
+
+**Do not cork the SSE response.** Node already sends the writes of one tick as
+one `writev` (3 socket writes for 200 tokens); `res.cork()` on a chunked
+response made that 205, and a response ended while corked lost its tokens.
+`tokenCoalescer()` merges the tokens of one tick into one frame instead.
 
 **Historical measurement from before the search worker.** Measured on a
 synthetic index of 800,000 chunks (roughly 200,000 Confluence pages), 1024

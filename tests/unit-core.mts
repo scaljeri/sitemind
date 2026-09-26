@@ -9,12 +9,12 @@ import assert from 'node:assert/strict';
 import { truncateToBudget, stripSkillPreamble, tokenCost } from '../src/answer.js';
 import { retryDelayMs, maySplit, takeBatch } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
-import { ModelError, hintForStatus, unwrapError } from '../src/model.js';
-import { looksLikeSystemRoleError, modelAvailable } from '../src/provider.js';
+import { IDLE_TIMEOUT_MS, ModelError, hintForStatus, isCompleteFinish, readTimeout, unwrapError } from '../src/model.js';
+import { findModel, looksLikeSystemRoleError, modelAvailable, shouldPreload } from '../src/provider.js';
 import { isExhausted, passageKey, rrfFuse } from '../src/search.js';
 import { cacheDecision, rewriteAnchor, mayCache, needsFtsRebuild } from '../src/store.js';
 import { restartDecision } from '../src/search-worker-client.js';
-import { checkTypes, readSources, mergeSection, normalizeHost } from '../src/config.js';
+import { checkTypes, readSources, mergeSection, normalizeHost, type ChatEndpoint } from '../src/config.js';
 import { applyHeadingAnchors } from '../src/upload.js';
 import { splitOversized } from '../src/chunk.js';
 import { fenceCode } from '../src/extract.js';
@@ -25,14 +25,45 @@ export async function testUnitCore(check: Check): Promise<void> {
 
   /* ================= answer.ts ================= */
 
-  await run('tokenCost: running text counts bytes, dense text counts double', () => {
+  await run('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
     // ~3 bytes per token holds for prose. Measured upper bounds for other
     // shapes: markdown table 2.68, id list 2.09, minified JSON 1.89 — exactly
-    // what a Confluence or Jira export produces.
-    const prose = 'Leave requests are submitted through the human resources department portal.';
-    assert.equal(tokenCost(prose), Buffer.byteLength(prose));
-    const json = '{"a":1,"b":[2,3],"c":{"d":"e"}}';
-    assert.equal(tokenCost(json), Buffer.byteLength(json) * 2);
+    // what a Confluence or Jira export produces. The budget counts 3 bytes per
+    // token, so a shape with r bytes per token must cost at least 3/r × bytes.
+    const anchors: [string, string, number][] = [
+      ['prose', 'Leave requests are submitted through the human resources department portal.', 3],
+      ['markdown table', '| Name | Status | Owner | Updated |\n|---|---|---|---|\n| Plugins | Supported | Jan de Vries | 2026-01-12 |\n| Themes | Deprecated | Anna | 2025-11-03 |', 2.68],
+      ['id list', 'PROJ-123, PROJ-124, PROJ-125, PROJ-1260, OPS-77, OPS-78, SEC-9001, SEC-9002', 2.09],
+      ['hex list', 'a3f9c2e1 7b4d0f88 19ce22ab 00ff13c4 d2e9a7b1 4c6e8f02', 2.09],
+      ['minified JSON', '{"id":"PROJ-123","fields":{"status":{"name":"Open"},"labels":["a","b"],"priority":{"id":"3"}}}', 1.89],
+      ['tiny JSON', '{"a":1,"b":[2,3],"c":{"d":"e"}}', 1.89],
+    ];
+    for (const [name, text, bytesPerToken] of anchors) {
+      const needed = Buffer.byteLength(text) * 3 / bytesPerToken;
+      assert(tokenCost(text) >= needed, `${name}: ${tokenCost(text)} < ${needed.toFixed(1)}`);
+    }
+    // And prose is not punished for its full stop: at most 10 % over.
+    const prose = anchors[0]![1];
+    assert(tokenCost(prose) <= Buffer.byteLength(prose) * 1.1);
+  });
+
+  await run('tokenCost: an id list at exactly 20 % punctuation no longer counts as prose', () => {
+    // The old threshold was `dense > 0.2`: this list sat on it, counted 1×,
+    // and one more comma doubled it.
+    const ids = 'PROJ-123, PROJ-124, PROJ-125, PROJ-1260, OPS-77, OPS-78, SEC-9001, SEC-9002';
+    assert(tokenCost(ids) > Buffer.byteLength(ids) * 1.4);
+  });
+
+  await run('tokenCost: the factor rises smoothly with density, without a jump', () => {
+    // 100 characters, from 0 to 50 punctuation marks: one extra mark may move
+    // the cost by a few bytes, never by double.
+    let previous = tokenCost('a'.repeat(100));
+    for (let marks = 1; marks <= 50; marks++) {
+      const cost = tokenCost('-'.repeat(marks) + 'a'.repeat(100 - marks));
+      assert(cost >= previous, `not monotonic at ${marks}`);
+      assert(cost - previous <= 5, `jump of ${cost - previous} at ${marks} marks`);
+      previous = cost;
+    }
   });
 
   await run('tokenCost: empty text is zero and not NaN', () => {
@@ -65,6 +96,20 @@ export async function testUnitCore(check: Check): Promise<void> {
     const dense = '{"a":1},'.repeat(50);
     const out = truncateToBudget(dense, 100);
     assert(tokenCost(out) <= 100, `${tokenCost(out)} > 100`);
+  });
+
+  await run('truncateToBudget: keeps the longest prefix that fits, not half of it', () => {
+    // Halving threw away up to half of a chunk that was only a few bytes over.
+    for (const text of ['{"a":1},'.repeat(50), 'word '.repeat(200), 'é'.repeat(300)]) {
+      for (const budget of [37, 100, 333]) {
+        const out = truncateToBudget(text, budget);
+        assert(text.startsWith(out));
+        assert(tokenCost(out) <= budget, `${tokenCost(out)} > ${budget}`);
+        const oneMore = [...text].slice(0, [...out].length + 1).join('');
+        assert(oneMore === out || tokenCost(oneMore) > budget,
+          `${JSON.stringify(text.slice(0, 10))} at ${budget}: ${[...out].length} chars kept, one more still fits`);
+      }
+    }
   });
 
   await run('truncateToBudget: if the whole thing fits, the whole thing stays', () => {
@@ -224,6 +269,48 @@ export async function testUnitCore(check: Check): Promise<void> {
     assert.equal(modelAvailable([], 'qwen2.5'), false);
     // A different base name never counts, not even if it starts with it.
     assert.equal(modelAvailable(['qwen2.5-coder:7b'], 'qwen2.5:7b'), false);
+  });
+
+  await run('findModel: an exact tag wins over the first variant of the same family', () => {
+    // Family-only matching let the first listed variant decide the thinking
+    // capability for all of them.
+    const models = [
+      { name: 'qwen3:8b', capabilities: [] as string[] },
+      { name: 'qwen3:32b', capabilities: ['thinking'] },
+      { name: 'llama3', capabilities: [] as string[] },
+    ];
+    assert.equal(findModel(models, 'qwen3:32b')?.name, 'qwen3:32b');
+    // A missing tag is `latest`, on either side.
+    assert.equal(findModel(models, 'llama3:latest')?.name, 'llama3');
+    assert.equal(findModel([{ name: 'llama3:latest' }], 'llama3')?.name, 'llama3:latest');
+    // Only without an exact entry does the family decide.
+    assert.equal(findModel(models, 'qwen3:14b')?.name, 'qwen3:8b');
+    assert.equal(findModel(models, 'mistral'), undefined);
+  });
+
+  await run('isCompleteFinish: stop, eos_token, stop_sequence and end_turn are natural endings', () => {
+    // Only `stop` counted, so every TGI answer (`eos_token`) was reported as
+    // incomplete.
+    for (const reason of ['stop', 'eos_token', 'stop_sequence', 'end_turn']) assert.equal(isCompleteFinish(reason), true, reason);
+    for (const reason of ['length', 'content_filter', '', null, undefined]) assert.equal(isCompleteFinish(reason), false, String(reason));
+  });
+
+  await run('readTimeout: the first-token budget until content arrives, then the idle limit', () => {
+    // The idle limit of 60 s started right after the headers, so a vLLM that
+    // sent its headers at once and evaluated a long prompt for 90 s was cut off.
+    assert.deepEqual(readTimeout({ firstTokenBy: 1_000_000 + 500_000 }, 1_000_000), { ms: 500_000, firstToken: true });
+    assert.deepEqual(readTimeout({ firstTokenBy: 0 }, 1_000_000), { ms: IDLE_TIMEOUT_MS, firstToken: false });
+    assert.deepEqual(readTimeout(undefined, 1_000_000), { ms: IDLE_TIMEOUT_MS, firstToken: false });
+    // An exhausted budget fires at once instead of never.
+    assert.equal(readTimeout({ firstTokenBy: 5 }, 1_000_000).ms, 1);
+  });
+
+  await run('shouldPreload: Ollama only, and only when switched on', () => {
+    const ep = { protocol: 'ollama', preload: true } as ChatEndpoint;
+    assert.equal(shouldPreload(ep), true);
+    assert.equal(shouldPreload({ ...ep, preload: false }), false);
+    // An OpenAI server keeps its model loaded and has no load-only request.
+    assert.equal(shouldPreload({ ...ep, protocol: 'openai' }), false);
   });
 
   await run('looksLikeSystemRoleError: only a 400 that is about the system role', () => {

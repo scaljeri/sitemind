@@ -10,7 +10,7 @@
  * starts.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, get, readLines, normalize, post, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
 
 /** The models this server serves. With vLLM that is exactly one. */
 export async function listModels(host: string): Promise<string[]> {
@@ -21,8 +21,9 @@ export async function listModels(host: string): Promise<string[]> {
 }
 
 export async function embed(host: string, model: string, input: string[], signal?: AbortSignal): Promise<Float32Array[]> {
-  const res = await post(host, '/v1/embeddings', { model, input }, 'openai', signal);
-  const data = (await readJson(res, signal)) as { data?: { embedding?: number[]; index?: number }[] };
+  const data = (await postJson(host, '/v1/embeddings', { model, input }, 'openai', signal)) as {
+    data?: { embedding?: number[]; index?: number }[];
+  };
   const rows = data.data ?? [];
   if (rows.length !== input.length) {
     throw new ModelError(
@@ -52,12 +53,14 @@ export async function embed(host: string, model: string, input: string[], signal
 }
 
 /** The smallest possible chat call: proves that chatting works. */
-export async function chatProbe(host: string, model: string): Promise<void> {
-  await post(
+export async function chatProbe(host: string, model: string, timeoutMs = FIRST_TOKEN_TIMEOUT_MS): Promise<void> {
+  await postDiscard(
     host,
     '/v1/chat/completions',
     { model, messages: [{ role: 'user', content: 'ok' }], max_tokens: 1, stream: false },
     'openai',
+    undefined,
+    timeoutMs,
   );
 }
 
@@ -72,10 +75,12 @@ export interface OpenAiChatOptions {
    * user turn instead of sending it as its own message.
    */
   foldSystem: boolean;
+  /** Budget up to the first token; see `FIRST_TOKEN_TIMEOUT_MS`. */
+  firstTokenMs?: number;
 }
 
 interface StreamChunk {
-  choices?: { delta?: { content?: string }; finish_reason?: string | null }[];
+  choices?: { delta?: { content?: string; reasoning_content?: string }; finish_reason?: string | null }[];
   usage?: { prompt_tokens?: number } | null;
   error?: { message?: string } | string;
 }
@@ -102,7 +107,9 @@ export async function* chatStream(
   slot: StreamSlot,
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
-  const res = await post(
+  const firstTokenMs = opt.firstTokenMs ?? FIRST_TOKEN_TIMEOUT_MS;
+  const pace = { firstTokenBy: Date.now() + firstTokenMs };
+  const res = await postStream(
     opt.host,
     '/v1/chat/completions',
     {
@@ -119,12 +126,14 @@ export async function* chatStream(
     },
     'openai',
     signal,
-    // Streaming: see `withDeadline` in model.ts.
-    true,
+    // Streaming: see `postStream` in model.ts.
+    firstTokenMs,
   );
   if (!res.body) throw new ModelError('The model server returned no streaming body.');
 
-  for await (const line of readLines(res.body, signal)) {
+  // vLLM sends the headers and a role-only delta right away and only then
+  // evaluates the prompt: the idle clock may only start at real output.
+  for await (const line of readLines(res.body, signal, pace)) {
     const trimmed = line.trim();
     // SSE also knows empty lines (record separation) and comments (`: keepalive`).
     if (!trimmed || trimmed.startsWith(':')) continue;
@@ -152,6 +161,7 @@ export async function* chatStream(
     if (parsed.usage?.prompt_tokens) slot.promptTokens = parsed.usage.prompt_tokens;
     const choice = parsed.choices?.[0];
     if (choice?.finish_reason) slot.reason = choice.finish_reason;
+    if (choice?.delta?.content || choice?.delta?.reasoning_content || choice?.finish_reason) pace.firstTokenBy = 0;
     const token = choice?.delta?.content;
     if (token) yield token;
   }

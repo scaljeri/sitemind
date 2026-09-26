@@ -14,15 +14,15 @@ import { createMcpServer } from './mcp.js';
 import { readItems } from './upload.js';
 import { search, buildCitations } from './search.js';
 import { buildPrompt, emptyAnswer, parseMode, DEFAULT_MODE } from './answer.js';
-import { chatStream, connect, initialStatus, modelInfo, resolveEmbedModel, ModelError, type ProviderStatus } from './provider.js';
+import { chatStream, chatServerAnswers, connect, initialStatus, modelInfo, preloadChat, resolveEmbedModel, ModelError, type ProviderStatus } from './provider.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
 import {
   AppError, SSE_WRITE_TIMEOUT_MS, announcedBytes, abortOnClose, describeError,
   ftsWarning, authorized, ageLabel, readSourceFilter, readLanguage, readQuestion, routePath, uploadRoute,
-  emptyIndexHint, mayAdmit, mayHeartbeat, sseComment, sseFrame, sseAfterWrite, countsAsOutage,
-  uploadSummary,
+  emptyIndexHint, mayAdmit, mayHeartbeat, sseComment, sseFrame, sseAfterWrite, outageVerdict, outageAfterCheck,
+  uploadSummary, tokenCoalescer,
 } from './request.js';
 
 export async function createApp(
@@ -74,6 +74,15 @@ export async function createApp(
   let closing = false;
   const searchWorker = new SearchWorker(cfg);
   const questions = new WorkQueue(cfg.server.questionConcurrency, cfg.server.maxQueuedRequests);
+  /**
+   * The streaming answers, apart from `questions`. That queue is the shared
+   * *search* queue (site, `/api/search`, MCP); an answer used to hold its slot
+   * for the whole generation, so two answers of a few minutes each made every
+   * search and every MCP call wait minutes for a retrieval of milliseconds.
+   */
+  const answers = new WorkQueue(cfg.server.questionConcurrency, cfg.server.maxQueuedRequests);
+  /** When the chat server last delivered a token; see `outageVerdict`. */
+  let lastModelProgressAt: number | null = null;
   // Requests and items are bounded; withItemLock serializes the same identity.
   const uploads = new WorkQueue(cfg.server.uploadConcurrency, cfg.server.maxQueuedRequests);
 
@@ -506,41 +515,50 @@ export async function createApp(
 
     void (async () => {
       try {
-        await questions.run(async () => {
-          await stream.send('mode', { mode });
-          const q = question(req);
-          if (!q) throw new AppError('error.noquestion', 'Ask a question first.');
-          if (!ollama.ok) {
-            // Without a code, so untranslated: this message names a host and
-            // sometimes a command ("start `ollama serve`"). That is the next step
-            // for whoever runs the app; translating it would make it unrecognizable.
-            throw new AppError('', ollama.hint ? `${ollama.message} — ${ollama.hint}` : ollama.message);
-          }
-          if (store.stats().chunks === 0) {
-            // The extended version is for whoever runs the app and names the command;
-            // that belongs in the log and not in the browser of a visitor.
-            app.log.warn(explainEmptyIndex());
-            throw new AppError('error.empty', 'There is nothing in the index yet.');
-          }
-          const lang = answerLanguage(req);
-          const hits = await search(q, cfg, searchWorker, sourceFilter(req), abort.signal);
-          if (!hits.length) {
-            await stream.send('sources', []);
-            await stream.send('token', { text: emptyAnswer(mode, lang) });
-            await stream.send('done', { ok: true });
-            return;
-          }
-
-          // Only the chunks the model actually gets are shown as a source —
-          // otherwise there is a source in the list of which the model says
-          // that it does not exist.
-          const { messages, used } = await buildPrompt(q, hits, cfg, mode, lang);
-          await stream.send('sources', buildCitations(used, { compact: true }));
-          for await (const token of chatStream(cfg, messages, abort.signal)) {
-            await stream.send('token', { text: token });
-          }
+        await stream.send('mode', { mode });
+        const q = question(req);
+        if (!q) throw new AppError('error.noquestion', 'Ask a question first.');
+        if (!ollama.ok) {
+          // Without a code, so untranslated: this message names a host and
+          // sometimes a command ("start `ollama serve`"). That is the next step
+          // for whoever runs the app; translating it would make it unrecognizable.
+          throw new AppError('', ollama.hint ? `${ollama.message} — ${ollama.hint}` : ollama.message);
+        }
+        // `stats()` counts every table just to answer "is there anything?".
+        if (!store.hasChunks()) {
+          // The extended version is for whoever runs the app and names the command;
+          // that belongs in the log and not in the browser of a visitor.
+          app.log.warn(explainEmptyIndex());
+          throw new AppError('error.empty', 'There is nothing in the index yet.');
+        }
+        const lang = answerLanguage(req);
+        // An Ollama model unloaded after `keepAlive` starts loading now, in
+        // parallel with the search, instead of after it. Never awaited, never
+        // an outage: `preloadChat` swallows its own errors.
+        void preloadChat(cfg);
+        // Only the search holds a slot of the shared search queue; the answer
+        // waits in `answers`. See there.
+        const hits = await questions.run(
+          () => search(q, cfg, searchWorker, sourceFilter(req), abort.signal), abort.signal);
+        if (!hits.length) {
+          await stream.send('sources', []);
+          await stream.send('token', { text: emptyAnswer(mode, lang) });
           await stream.send('done', { ok: true });
+          return;
+        }
+
+        // Only the chunks the model actually gets are shown as a source —
+        // otherwise there is a source in the list of which the model says
+        // that it does not exist.
+        const { messages, used } = await buildPrompt(q, hits, cfg, mode, lang);
+        await stream.send('sources', buildCitations(used, { compact: true }));
+        await answers.run(async () => {
+          for await (const token of chatStream(cfg, messages, abort.signal)) {
+            lastModelProgressAt = Date.now();
+            await stream.token(token);
+          }
         }, abort.signal);
+        await stream.send('done', { ok: true });
       } catch (err) {
         if (!abort.signal.aborted) {
           noteOllamaFailure(err, generation);
@@ -590,9 +608,19 @@ export async function createApp(
   let connectionGeneration = 0;
 
   function noteOllamaFailure(err: unknown, generation = connectionGeneration): void {
-    if (!countsAsOutage(err, generation, connectionGeneration, ollama.ok)) return;
-    ollama = { ...ollama, ok: false, version: null, message: err.message, hint: err.hint ?? null };
-    scheduleReconnect();
+    const since = lastModelProgressAt === null ? null : Date.now() - lastModelProgressAt;
+    const verdict = outageVerdict(err, generation, connectionGeneration, ollama.ok, since);
+    if (verdict === 'none') return;
+    const markOffline = () => {
+      const e = err as ModelError;
+      ollama = { ...ollama, ok: false, version: null, message: e.message, hint: e.hint ?? null };
+      scheduleReconnect();
+    };
+    if (verdict === 'outage') return markOffline();
+    // A timeout: slow or gone? `chatServerAnswers` never rejects.
+    void chatServerAnswers(cfg).then((answering) => {
+      if (outageAfterCheck(answering, generation, connectionGeneration, ollama.ok)) markOffline();
+    });
   }
 
   /** The response socket also closes if the request body had already been fully received. */
@@ -611,7 +639,7 @@ export async function createApp(
     });
     const closed = new AbortController();
     reply.raw.once('close', () => closed.abort());
-    return {
+    const frames = {
       async send(event: string, data: unknown) {
         closed.signal.throwIfAborted();
         if (sseAfterWrite(reply.raw.write(sseFrame(event, data))) === 'wait') {
@@ -634,6 +662,16 @@ export async function createApp(
           }
         }
       },
+    };
+    // Tokens that arrive in one tick leave as one frame; see `tokenCoalescer`.
+    const tokens = tokenCoalescer((text) => frames.send('token', { text }));
+    return {
+      /** Any other event first flushes the tokens before it, to keep the order. */
+      async send(event: string, data: unknown) {
+        await tokens.flush();
+        await frames.send(event, data);
+      },
+      token: tokens.push,
       comment(text: string) {
         if (mayHeartbeat(closed.signal.aborted, reply.raw.writableNeedDrain)) reply.raw.write(sseComment(text));
       },

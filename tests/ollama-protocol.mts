@@ -16,8 +16,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
-import { connect, embed, detectProtocol } from '../src/provider.js';
-import { ModelError } from '../src/model.js';
+import { chatStream, connect, embed, detectProtocol, preloadChat } from '../src/provider.js';
+import { chatProbe } from '../src/ollama.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ModelError, REQUEST_TIMEOUT_MS } from '../src/model.js';
 import { type Check, close, listen, runner } from './harness.mjs';
 
 interface Options {
@@ -29,11 +31,17 @@ interface Options {
   tooFew?: boolean;
   /** Puts a non-finite number into the vector. */
   broken?: boolean;
+  /** Sends the headers of `/api/chat` and then never finishes the body. */
+  hangingBody?: boolean;
 }
 
 /** A server that behaves like Ollama: `/api/version` exists, `/v1` does not. */
 function fakeOllama(options: Options = {}) {
   const seen: string[] = [];
+  /** The parsed bodies of every `/api/chat` request, in order. */
+  const chats: Record<string, unknown>[] = [];
+  /** How many `/api/chat` responses the client closed before they ended. */
+  let abandoned = 0;
   const server = http.createServer((req, res) => {
     const url = req.url ?? '';
     seen.push(url);
@@ -50,9 +58,20 @@ function fakeOllama(options: Options = {}) {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       if (url === '/api/chat') {
+        const parsed = JSON.parse(body || '{}') as Record<string, unknown>;
+        chats.push(parsed);
         if (options.chatStatus) {
           res.statusCode = options.chatStatus;
           return void res.end(JSON.stringify({ error: 'model could not be loaded' }));
+        }
+        if (options.hangingBody) {
+          res.on('close', () => { if (!res.writableFinished) abandoned++; });
+          return void res.write('{"message":{"content":"o');
+        }
+        if (parsed.stream) {
+          res.setHeader('content-type', 'application/x-ndjson');
+          res.write(`${JSON.stringify({ message: { content: 'ok' }, done: false })}\n`);
+          return void res.end(`${JSON.stringify({ message: { content: '' }, done: true, done_reason: 'stop' })}\n`);
         }
         return void res.end(JSON.stringify({ message: { content: 'ok' }, done: true }));
       }
@@ -71,7 +90,7 @@ function fakeOllama(options: Options = {}) {
       res.end('{}');
     });
   });
-  return { server, seen };
+  return { server, seen, chats, abandoned: () => abandoned };
 }
 
 export async function testOllamaProtocol(check: Check): Promise<void> {
@@ -165,6 +184,85 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
         // case "start `ollama serve`" is the wrong next step.
         assert.doesNotMatch(status.hint ?? '', /ollama serve/);
       } finally { await close(server); }
+    });
+
+    await run('Probe, preload and answer send the same num_ctx, so Ollama does not reload the model', async () => {
+      // The probe left `num_ctx` out: Ollama loaded the model with its default
+      // window at startup, reloaded it with ours at the first real question,
+      // and again after every reconnect.
+      const { server, chats } = fakeOllama();
+      const port = await listen(server);
+      try {
+        const cfg = await configFor(`http://127.0.0.1:${port}`, { numCtx: 12288, keepAlive: '30m', warmup: true });
+        assert.equal((await connect(cfg, () => {})).ok, true);
+        await preloadChat(cfg);
+        for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        assert.equal(chats.length, 3, JSON.stringify(chats));
+        const [probe, preload, answer] = chats as { options?: { num_ctx?: number }; keep_alive?: unknown; messages?: unknown[]; stream?: boolean }[];
+        for (const sent of [probe, preload, answer]) {
+          assert.equal(sent!.options?.num_ctx, 12288, JSON.stringify(sent));
+          assert.equal(sent!.keep_alive, '30m');
+        }
+        // A preload is a load-only request: no messages, nothing generated.
+        assert.deepEqual(preload!.messages, []);
+        assert.equal(answer!.stream, true);
+      } finally { await close(server); }
+    });
+
+    await run('connect asks /api/version and /api/tags once, even with chat and embed on one host', async () => {
+      // Detection read the version and `connect` asked again; the model check,
+      // the thinking capability and the embed check each fetched the tags.
+      const { server, seen } = fakeOllama();
+      const port = await listen(server);
+      try {
+        const cfg = await configFor(`http://127.0.0.1:${port}`);
+        const status = await connect(cfg, () => {});
+        assert.equal(status.ok, true);
+        assert.equal(status.version, '0.5.7');
+        assert.equal(seen.filter((u) => u === '/api/version').length, 1, seen.join(', '));
+        assert.equal(seen.filter((u) => u === '/api/tags').length, 1, seen.join(', '));
+      } finally { await close(server); }
+    });
+
+    await run('A probe releases the response body instead of leaving it hanging', async () => {
+      // The probe only needs the status. Its unread body kept the connection
+      // out of the pool until the garbage collector got to it.
+      const fake = fakeOllama({ hangingBody: true });
+      const port = await listen(fake.server);
+      try {
+        await chatProbe(`http://127.0.0.1:${port}`, 'qwen2.5:7b', '10m', 8192, 5_000);
+        for (let i = 0; i < 50 && fake.abandoned() === 0; i++) await delay(20);
+        assert.equal(fake.abandoned(), 1, 'the probe left the body open');
+      } finally { await close(fake.server); }
+    });
+
+    await run('A JSON call clears its deadline instead of leaving a 120 s timer behind', async () => {
+      // Every embed batch left a timer plus an `AbortSignal.any` alive for the
+      // full deadline; during a bulk upload that was thousands of them.
+      const { server } = fakeOllama();
+      const port = await listen(server);
+      const pending = new Set<unknown>();
+      const originalSet = globalThis.setTimeout;
+      const originalClear = globalThis.clearTimeout;
+      try {
+        const cfg = await configFor(`http://127.0.0.1:${port}`);
+        await embed(cfg, ['warm']); // endpoint resolution out of the way
+        globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+          const timer = originalSet(fn, ms);
+          if (ms === REQUEST_TIMEOUT_MS) pending.add(timer);
+          return timer;
+        }) as typeof setTimeout;
+        globalThis.clearTimeout = ((timer: Parameters<typeof clearTimeout>[0]) => {
+          pending.delete(timer);
+          return originalClear(timer);
+        }) as typeof clearTimeout;
+        for (let i = 0; i < 5; i++) await embed(cfg, [`text ${i}`]);
+        assert.equal(pending.size, 0, `${pending.size} deadline timer(s) still pending`);
+      } finally {
+        globalThis.setTimeout = originalSet;
+        globalThis.clearTimeout = originalClear;
+        await close(server);
+      }
     });
 
     await run('An unknown tag is rejected before the first question', async () => {

@@ -4,7 +4,7 @@
  * for it is decided by `provider.ts`.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, get, readLines, normalize, post, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
 
 export interface OllamaModel {
   name: string;
@@ -56,8 +56,9 @@ export async function embed(
   keepAlive: string | number,
   signal?: AbortSignal,
 ): Promise<Float32Array[]> {
-  const res = await post(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama', signal);
-  const data = (await readJson(res, signal)) as { embeddings?: number[][] };
+  const data = (await postJson(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama', signal)) as {
+    embeddings?: number[][];
+  };
   const vectors = data.embeddings ?? [];
   if (vectors.length !== input.length) {
     throw new ModelError(`Ollama gave ${vectors.length} embeddings for ${input.length} texts.`);
@@ -68,23 +69,59 @@ export async function embed(
   return vectors.map((v) => normalize(Float32Array.from(v)));
 }
 
+/**
+ * The options that decide *how* Ollama loads the model. Every chat call —
+ * probe, preload and the real answer — has to send the same ones: Ollama
+ * reloads the runner as soon as they differ. The probe used to leave out
+ * `num_ctx`, so the model was loaded with the default window at startup and
+ * again with ours at the first real question, and again on every reconnect.
+ */
+export function loadOptions(numCtx: number): { num_ctx: number } {
+  return { num_ctx: numCtx };
+}
+
 /** The smallest possible chat call; loads the model warm if `warm` is on. */
 export async function chatProbe(
   host: string,
   model: string,
   keepAlive: string | number,
+  numCtx: number,
+  timeoutMs = FIRST_TOKEN_TIMEOUT_MS,
 ): Promise<void> {
-  await post(
+  await postDiscard(
     host,
     '/api/chat',
     {
       model,
       messages: [{ role: 'user', content: 'ok' }],
       stream: false,
-      options: { num_predict: 1 },
+      options: { ...loadOptions(numCtx), num_predict: 1 },
       keep_alive: keepAlive,
     },
     'ollama',
+    undefined,
+    timeoutMs,
+  );
+}
+
+/**
+ * Loads the model without generating anything: Ollama answers an empty
+ * `messages` with `done_reason: "load"` once the runner is up.
+ */
+export async function preload(
+  host: string,
+  model: string,
+  keepAlive: string | number,
+  numCtx: number,
+  timeoutMs = FIRST_TOKEN_TIMEOUT_MS,
+): Promise<void> {
+  await postDiscard(
+    host,
+    '/api/chat',
+    { model, messages: [], stream: false, options: loadOptions(numCtx), keep_alive: keepAlive },
+    'ollama',
+    undefined,
+    timeoutMs,
   );
 }
 
@@ -101,6 +138,8 @@ export interface OllamaChatOptions {
    * process.
    */
   thinking: boolean;
+  /** Budget up to the first token; see `FIRST_TOKEN_TIMEOUT_MS`. */
+  firstTokenMs?: number;
 }
 
 interface ChatChunk {
@@ -118,7 +157,9 @@ export async function* chatStream(
   slot: StreamSlot,
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
-  const res = await post(
+  const firstTokenMs = opt.firstTokenMs ?? FIRST_TOKEN_TIMEOUT_MS;
+  const pace = { firstTokenBy: Date.now() + firstTokenMs };
+  const res = await postStream(
     opt.host,
     '/api/chat',
     {
@@ -129,7 +170,7 @@ export async function* chatStream(
       ...(opt.thinking ? { think: false } : {}),
       options: {
         temperature: opt.temperature,
-        num_ctx: opt.numCtx,
+        ...loadOptions(opt.numCtx),
         // Without an upper bound a model that gives no EOS keeps generating
         // until the context window is full: at 10 tok/s that is thirteen
         // minutes per question, with an Ollama slot occupied.
@@ -138,13 +179,13 @@ export async function* chatStream(
     },
     'ollama',
     signal,
-    // Streaming: the deadline applies up to the headers, after that
-    // `IDLE_TIMEOUT_MS` guards the silence. See `withDeadline` in model.ts.
-    true,
+    // Ollama sends its headers with the first token, so the first-token budget
+    // covers them; after that `readLines` guards the silence.
+    firstTokenMs,
   );
   if (!res.body) throw new ModelError('Ollama returned no streaming body.');
 
-  for await (const line of readLines(res.body, signal)) {
+  for await (const line of readLines(res.body, signal, pace)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let parsed: ChatChunk;
@@ -154,6 +195,9 @@ export async function* chatStream(
       throw new ModelError(`Unexpected answer from Ollama: ${trimmed.slice(0, 200)}`);
     }
     if (parsed.error) throw new ModelError(parsed.error);
+    // Every NDJSON line is a generated piece (content or reasoning): from here
+    // on silence is measured with `IDLE_TIMEOUT_MS`.
+    pace.firstTokenBy = 0;
     if (parsed.message?.content) yield parsed.message.content;
     if (parsed.done) {
       slot.promptTokens = parsed.prompt_eval_count ?? null;

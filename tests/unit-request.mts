@@ -12,6 +12,7 @@ import {
   AppError, MAX_QUESTION_CHARS, QuestionTooLong, announcedBytes, bearerToken, describeError,
   ftsWarning, authorized, ageLabel, readSourceFilter, readPort, readLanguage, readQuestion,
   emptyIndexHint, machineBanner, mayAdmit, sseComment, sseFrame, countsAsOutage, tokenMatches,
+  outageVerdict, outageAfterCheck, RECENT_PROGRESS_MS, tokenCoalescer,
 } from '../src/request.js';
 import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
@@ -264,6 +265,97 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   await run('countsAsOutage: if the status is already not-ok there is nothing to report', () => {
     assert.equal(countsAsOutage(outage(), 1, 1, false), false);
+  });
+
+  const timeout = () => new ModelError('no first token', undefined, null, true);
+
+  await run('outageVerdict: a chat timeout while another answer streams does not put the app offline', () => {
+    // A long prompt on a CPU ran into its deadline while another visitor's
+    // answer was streaming fine; the null status put the app offline for all.
+    assert.equal(outageVerdict(timeout(), 1, 1, true, 5_000), 'none');
+    assert.equal(outageVerdict(timeout(), 1, 1, true, RECENT_PROGRESS_MS - 1), 'none');
+  });
+
+  await run('outageVerdict: a timeout without recent progress asks for a liveness check first', () => {
+    assert.equal(outageVerdict(timeout(), 1, 1, true, null), 'check');
+    assert.equal(outageVerdict(timeout(), 1, 1, true, RECENT_PROGRESS_MS), 'check');
+  });
+
+  await run('outageVerdict: a refused connection or a 5xx stays an outage at once', () => {
+    assert.equal(outageVerdict(new ModelError('gone'), 1, 1, true, 5_000), 'outage');
+    assert.equal(outageVerdict(outage(), 1, 1, true, 5_000), 'outage');
+    // And everything `countsAsOutage` rejects stays rejected, timeouts included.
+    assert.equal(outageVerdict(timeout(), 1, 2, true, null), 'none');
+    assert.equal(outageVerdict(timeout(), 1, 1, false, null), 'none');
+    assert.equal(outageVerdict(new ModelError('bad', undefined, 400), 1, 1, true, null), 'none');
+  });
+
+  await run('outageAfterCheck: only a server that does not answer, on the same healthy connection', () => {
+    assert.equal(outageAfterCheck(false, 1, 1, true), true);
+    assert.equal(outageAfterCheck(true, 1, 1, true), false);
+    // The probe takes time: a reconnect in between makes the old error moot.
+    assert.equal(outageAfterCheck(false, 1, 2, true), false);
+    assert.equal(outageAfterCheck(false, 1, 1, false), false);
+  });
+
+  /* ---------------- SSE token frames ---------------- */
+
+  /** A scheduler the test drives by hand, instead of `process.nextTick`. */
+  const manualTicks = () => {
+    const queue: (() => void)[] = [];
+    return { schedule: (fn: () => void) => void queue.push(fn), tick: () => queue.splice(0).forEach((fn) => fn()) };
+  };
+
+  await run('tokenCoalescer: the tokens of one tick become one frame, in order', async () => {
+    // Every token was its own `token` event: 200 frames for one burst.
+    const written: string[] = [];
+    const ticks = manualTicks();
+    const tokens = tokenCoalescer(async (text) => { written.push(text); }, ticks.schedule);
+    for (const t of ['a', 'b', 'c']) await tokens.push(t);
+    assert.deepEqual(written, []);
+    ticks.tick();
+    await tokens.push('d');
+    ticks.tick();
+    await tokens.flush();
+    assert.deepEqual(written, ['abc', 'd']);
+  });
+
+  await run('tokenCoalescer: flush writes what is pending before the next event, and only once', async () => {
+    const written: string[] = [];
+    const ticks = manualTicks();
+    const tokens = tokenCoalescer(async (text) => { written.push(text); }, ticks.schedule);
+    await tokens.push('x');
+    await tokens.flush();
+    assert.deepEqual(written, ['x']);
+    ticks.tick(); // the scheduled flush finds nothing left
+    assert.deepEqual(written, ['x']);
+  });
+
+  await run('tokenCoalescer: push waits while a frame waits for drain', async () => {
+    // Backpressure: the model stream must not be read faster than the visitor
+    // reads, otherwise the 30 s drain deadline never sees a slow consumer.
+    let release!: () => void;
+    const ticks = manualTicks();
+    const tokens = tokenCoalescer(() => new Promise<void>((r) => { release = r; }), ticks.schedule);
+    await tokens.push('a');
+    ticks.tick();
+    let pushed = false;
+    const next = tokens.push('b').then(() => { pushed = true; });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pushed, false, 'push went past a blocked frame');
+    release();
+    await next;
+    assert.equal(pushed, true);
+  });
+
+  await run('tokenCoalescer: a failed frame fails the next push instead of an unhandled rejection', async () => {
+    // An unhandled rejection ends the process.
+    const ticks = manualTicks();
+    const tokens = tokenCoalescer(async () => { throw new Error('drain timeout'); }, ticks.schedule);
+    await tokens.push('a');
+    ticks.tick();
+    await assert.rejects(tokens.push('b'), /drain timeout/);
+    await assert.rejects(tokens.flush(), /drain timeout/);
   });
 
   /* ---------------- texts ---------------- */
