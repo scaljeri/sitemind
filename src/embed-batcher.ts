@@ -13,7 +13,7 @@ type Entry = {
   batch?: { controller: AbortController; entries: Entry[] };
 };
 
-/** Deel documentembeddings over itemgrenzen; vraagembeddings houden hun eigen voorrang. */
+/** Share document embeddings across item boundaries; question embeddings keep their own priority. */
 class EmbedBatcher {
   private pending: Entry[] = [];
   private active = 0;
@@ -70,19 +70,13 @@ class EmbedBatcher {
 
   private schedule() {
     if (this.timer || !this.pending.length || this.active >= this.cfg.server.embedConcurrency) return;
-    // Ook kleine uploads vullen samen één batch; maximaal 5 ms extra wachttijd.
+    // Small uploads fill one batch together too; at most 5 ms of extra waiting.
     this.timer = setTimeout(() => { this.timer = null; this.flush(); }, 5);
   }
 
   private flush() {
     while (this.pending.length && this.active < this.cfg.server.embedConcurrency) {
-      const entries: Entry[] = [];
-      let bytes = 0;
-      while (this.pending.length && entries.length < this.cfg.server.embedBatchSize) {
-        const next = this.pending[0]!;
-        if (entries.length && bytes + next.bytes > this.cfg.server.embedBatchBytes) break;
-        this.pending.shift(); entries.push(next); bytes += next.bytes;
-      }
+      const entries = takeBatch(this.pending, this.cfg.server.embedBatchSize, this.cfg.server.embedBatchBytes);
       const batch = { entries, controller: new AbortController() };
       entries.forEach((e) => { e.batch = batch; });
       this.active++;
@@ -109,21 +103,63 @@ class EmbedBatcher {
       for (let attempt = 0; ; attempt++) {
         try { vectors = await embed(this.cfg, live.map((e) => e.text), signal, 1); break; }
         catch (err) {
-          const retry = err instanceof ModelError && (err.status === null || err.status === 429 || err.status >= 500);
-          if (signal.aborted || !retry || attempt >= 2) throw err;
-          await delay([1000, 3000][attempt]!, undefined, { signal });
+          const wait = retryDelayMs(err, attempt, signal.aborted);
+          if (wait === null) throw err;
+          await delay(wait, undefined, { signal });
         }
       }
       live.forEach((e, i) => { if (!e.signal?.aborted) e.resolve(vectors[i]!); });
     } catch (err) {
-      // Eén te lange/ongeldige input mag de andere items niet mee laten mislukken.
-      if (!signal.aborted && live.length > 1 && err instanceof ModelError && [400, 413, 422].includes(err.status ?? 0)) {
+      // One input that is too long or invalid must not drag the other items down with it.
+      if (!signal.aborted && maySplit(err, live.length)) {
         const half = Math.ceil(live.length / 2);
         await this.execute(live.slice(0, half), signal);
         await this.execute(live.slice(half), signal);
       } else live.forEach((e) => e.reject(err));
     }
   }
+}
+
+/** Backoff per attempt. Its length determines how often a retry happens. */
+const BACKOFF_MS = [1000, 3000];
+
+/**
+ * May this embed attempt be retried, and after how many milliseconds?
+ *
+ * Only if the model server said nothing (connection error), was busy (429) or
+ * fell over itself (5xx). A 400 or 422 is about the input and comes back
+ * exactly the same on a retry; that one belongs to `maySplit`.
+ */
+export function retryDelayMs(err: unknown, attempt: number, aborted: boolean): number | null {
+  if (aborted) return null;
+  if (!(err instanceof ModelError)) return null;
+  if (!(err.status === null || err.status === 429 || err.status >= 500)) return null;
+  return BACKOFF_MS[attempt] ?? null;
+}
+
+/**
+ * One input that is too long or invalid must not drag the other items of the
+ * batch down with it; it is isolated by halving the batch. With one item there
+ * is nothing left to split and the error belongs to that item.
+ */
+export function maySplit(err: unknown, batchSize: number): boolean {
+  return batchSize > 1 && err instanceof ModelError && [400, 413, 422].includes(err.status ?? 0);
+}
+
+/**
+ * Takes the next batch off the queue. The `entries.length &&` guard is
+ * essential: one text that on its own exceeds `maxBytes` goes alone, because
+ * otherwise its turn never comes and the queue jams instead of failing.
+ */
+export function takeBatch<E extends { bytes: number }>(pending: E[], maxCount: number, maxBytes: number): E[] {
+  const entries: E[] = [];
+  let bytes = 0;
+  while (pending.length && entries.length < maxCount) {
+    const next = pending[0]!;
+    if (entries.length && bytes + next.bytes > maxBytes) break;
+    pending.shift(); entries.push(next); bytes += next.bytes;
+  }
+  return entries;
 }
 
 const batchers = new WeakMap<AppConfig, EmbedBatcher>();

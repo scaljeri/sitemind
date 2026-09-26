@@ -2,7 +2,7 @@ import type { AppConfig } from './config.js';
 import type { Store } from './store.js';
 import { indexPage, isEmpty } from './indexer.js';
 import { resolveEmbedModel } from './provider.js';
-import { itemAlsDocument, itemHash, inputHash, type UploadItem } from './upload.js';
+import { itemAsDocument, itemHash, inputHash, type UploadItem } from './upload.js';
 import { WorkQueue } from './work-queue.js';
 
 const locks = new WeakMap<Store, Map<string, { queue: WorkQueue; users: number }>>();
@@ -18,7 +18,47 @@ export async function withItemLock<T>(store: Store, source: string, id: string, 
   finally { if (--entry.users === 0) map.delete(key); }
 }
 
-/** Dezelfde beslissing voor API en tests; metadata hoeft niet opnieuw door het model. */
+/**
+ * May we trust the stored content hash instead of rendering the document again?
+ *
+ * The same inference that `/api/upload/:source/check` already makes: an equal
+ * transport fingerprint (version 1) means an equal title, body and explicit
+ * format, and therefore the same document. Without this, a nightly run of 4000
+ * items went through `renderMarkdown` 4000 times only to say `skipped` 3980
+ * times afterwards.
+ *
+ * All five conditions are needed. If the stored hash is missing there is
+ * nothing to reuse; a different embed model means the vectors have to be redone
+ * anyway; and a different URL can change both the derived title and the
+ * relative links in the text.
+ */
+export function decideReuse(
+  known: { hash: string | null; inputHash: string | null; embedModel: string | null; url: string } | null,
+  url: string,
+  fingerprint: string,
+  model: string,
+  force: boolean,
+): { reuseHash: boolean } {
+  return {
+    reuseHash: !force && known?.hash != null && known.inputHash === fingerprint &&
+      known.embedModel === model && known.url === url,
+  };
+}
+
+/**
+ * Is this item already in the index exactly like this? Then only the metadata
+ * needs updating, and the vectors stay where they are.
+ */
+export function isUnchanged(
+  known: { hash: string | null; embedModel: string | null; url: string } | null,
+  url: string,
+  model: string,
+  hash: string,
+): boolean {
+  return Boolean(known && known.url === url && known.embedModel === model && known.hash === hash);
+}
+
+/** The same decision for the API and for tests; metadata does not have to go through the model again. */
 export async function ingestItem(item: UploadItem, source: string, cfg: AppConfig, store: Store,
   force = false, signal?: AbortSignal) {
   return withItemLock(store, source, item.id, () => ingestUnlocked(item, source, cfg, store, force, signal), signal);
@@ -31,28 +71,21 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   const key = { source, externalId: item.id, url: item.url };
   const known = store.pageState(key);
   const fingerprint = inputHash(item);
-  // Renderen en hashen gebeurt pas als het moet. Dezelfde gevolgtrekking die
-  // `/api/upload/:source/check` al maakt: gelijke transportvingerafdruk
-  // (versie 1) betekent gelijke titel, body en expliciete format, en dus
-  // hetzelfde document. Zonder dit ging een nachtelijke run van 4000 items
-  // 4000 keer door `renderMarkdown` heen om daarna 3980 keer `skipped` te
-  // zeggen.
-  const zelfdeInvoer = !force && known?.hash != null && known.inputHash === fingerprint &&
-    known.embedModel === model && known.url === item.url;
-  let gerenderd: string | null = null;
-  const document = () => (gerenderd ??= itemAlsDocument(item));
-  const hash = zelfdeInvoer ? known!.hash! : itemHash(item, document());
-  // Een verhuizing kan de afgeleide titel én relatieve links in de tekst
-  // veranderen. Extraheer dan opnieuw; indexPage hergebruikt ongewijzigde vectoren.
-  const unchanged = known && known.url === item.url && known.embedModel === model &&
-    known.hash === hash;
-  if (!force && unchanged) {
+  // Rendering and hashing only happen when they have to; see `decideReuse`.
+  const { reuseHash } = decideReuse(known, item.url, fingerprint, model, force);
+  let rendered: string | null = null;
+  const document = () => (rendered ??= itemAsDocument(item));
+  const hash = reuseHash ? known!.hash! : itemHash(item, document());
+  // A move can change both the derived title and relative links in the text.
+  // Extract again in that case; indexPage reuses unchanged vectors.
+  if (!force && isUnchanged(known, item.url, model, hash)) {
     const changed = store.updatePageMetadata(key, item.url, item.lastUpdated, fingerprint);
-    // `false` betekent óf "niets te wijzigen" óf "de rij is er niet meer". Dat
-    // tweede is bereikbaar binnen één verzoek: twee items met dezelfde URL
-    // kunnen allebei dezelfde legacy-rij zonder id vinden, waarna de eerste hem
-    // opeist. Zonder dit onderscheid meldde het tweede item `skipped` terwijl
-    // het nergens stond — succes in de uitkomst, gat in de index.
+    // `false` means either "nothing to change" or "the row is gone". That
+    // second case is reachable within one request: two items with the same URL
+    // can both find the same legacy row without an id, after which the first
+    // one claims it. Without this distinction the second item reported
+    // `skipped` while it was nowhere to be found — success in the result, a gap
+    // in the index.
     if (changed || store.pageState(key)) {
       return changed
         ? { status: 'updated' as const, reason: 'metadata updated; embeddings reused' }

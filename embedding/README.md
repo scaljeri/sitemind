@@ -20,7 +20,7 @@ So a ready-made index does not remove the need for this endpoint — it only
 removes the *indexing* from the critical path, not the *asking*.
 
 That is why `"embed": null` in the config is a real decision and not an
-optimisation. It switches vector search off entirely and leaves keyword search
+optimization. It switches vector search off entirely and leaves keyword search
 (BM25) alone. The app says so out loud at startup, and if the Node build also
 lacks FTS5 it warns separately, because those two together leave nothing to
 search with.
@@ -192,8 +192,8 @@ curl -s http://localhost:11435/api/embed -d '{"model":"bge-m3","input":"test"}' 
 Then start the app. It says which endpoint and protocol it settled on:
 
 ```
-  chat: Ollama op http://127.0.0.1:11434.
-  embed: Ollama op http://127.0.0.1:11435.
+  chat: Ollama at http://127.0.0.1:11434.
+  embed: Ollama at http://127.0.0.1:11435.
 ```
 
 If the model is missing the app lists what the server does have, rather than

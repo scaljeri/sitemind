@@ -1,15 +1,15 @@
 /*
- * Opmaaktaal voor gegenereerde pagina's.
+ * Markup vocabulary for generated pages.
  *
- * Dit is de complete woordenschat die het model tot zijn beschikking heeft; de
- * beschrijving ervan staat in skills/page-render.md en gaat mee de prompt in.
- * Elke klasse die je hier toevoegt, moet daar én in de allowlist van
- * public/sanitize.js worden bijgeschreven — anders wordt hij er bij het
- * renderen weer uitgefilterd.
+ * This is the complete vocabulary the model has at its disposal; the
+ * description of it lives in skills/page-render.md and goes along into the
+ * prompt. Every class you add here has to be written up there and in the
+ * allowlist in public/sanitize.js as well — otherwise it gets filtered back out
+ * during rendering.
  *
- * Ontwerpuitgangspunt: redactioneel, rustig, één kolom die ademt. De inhoud
- * komt van een website en moet lezen als een geschreven pagina, niet als een
- * chatantwoord met kopjes.
+ * Design premise: editorial, calm, a single column that breathes. The content
+ * comes from a website and has to read like a written page, not like a chat
+ * answer with headings.
  */
 
 .doc {
@@ -21,11 +21,11 @@
   color: var(--text);
 }
 
-/* De volledige afstandsregeling staat onderaan, bij "afstand tussen broers".
-   Ze moet ná de componenten staan die hun eigen `margin: 0` zetten, anders
-   verliest ze het van hen — zie de toelichting daar. */
+/* The complete spacing arrangement lives at the bottom, under "spacing between
+   siblings". It has to come after the components that set their own `margin: 0`,
+   otherwise it loses to them — see the explanation there. */
 
-/* ---------- typografie ---------- */
+/* ---------- typography ---------- */
 
 .doc h1,
 .doc h2,
@@ -64,42 +64,6 @@
 .doc strong { font-weight: 620; }
 .doc a { color: var(--accent); text-underline-offset: 2px; }
 
-/* ---------- afstand tussen broers ----------
- *
- * Alle verticale ruimte in een gegenereerde pagina wordt hier geregeld, en de
- * plek in het bestand is geen ordekwestie maar de reden dat het werkt.
- *
- * De valkuil: `.doc > * + *` is maar (0,1,0), terwijl elke component hierboven
- * zijn eigen `margin: 0` zet mét een typeselector erin — `.doc p` en
- * `.doc h1, .doc h2, .doc h3` zijn (0,1,1) en wonnen dus altijd. Alleen
- * elementen zónder eigen margeregel (`.grid`, `.callout`) kregen hun 30px; de
- * lede plakte aan de titel en elke kop aan het blok erboven. Er stond ooit een
- * `margin-bottom: -12px` op de koppen om dat te maskeren, en die lekte
- * vervolgens in elke container met een kleinere eigen afstand: in een `.card`
- * werd 8 − 12 = −4 en schoof de kop over zijn eigen alinea heen.
- *
- * Daarom staat elke regel hier met minstens één typeselector, zodat hij even
- * zwaar weegt als de reset, en helemaal onderaan, zodat de gelijke stand op
- * bronvolgorde in ons voordeel valt. Verplaats dit blok niet naar boven en
- * gebruik hier nooit een negatieve marge: het eerste maakt het stil kapot, het
- * tweede lekt in elke container.
- *
- * De volgorde binnen het blok telt ook: van ruim naar krap, want bij gelijke
- * specificiteit wint de laatste. */
-.doc > * + * { margin-top: var(--doc-gap); }
-.doc > * + h1,
-.doc > * + h2,
-.doc > * + h3,
-.doc > * + p { margin-top: var(--doc-gap); }
-
-/* Uitzonderingen: wat bij elkaar hoort, staat dichter bij elkaar. */
-.doc > p + p { margin-top: 14px; }
-.doc > h2 + *,
-.doc > h3 + * { margin-top: 18px; }
-.doc > .eyebrow + * { margin-top: 12px; }
-.doc > .title + .lede { margin-top: 14px; }
-.doc > * + .divider { margin-top: var(--doc-gap); }
-
 .doc code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.88em;
@@ -119,20 +83,20 @@
 }
 .doc pre code { background: none; border: 0; padding: 0; font-size: 13.5px; line-height: 1.6; }
 
-/* ---------- ritme ---------- */
+/* ---------- rhythm ---------- */
 
 .stack { display: flex; flex-direction: column; gap: 16px; }
 .stack > * { margin: 0 !important; }
 
 .divider { border: 0; border-top: 1px solid var(--border); margin: 0; }
 
-/* ---------- lijsten ---------- */
+/* ---------- lists ---------- */
 
 .doc ul, .doc ol { margin: 0; padding-left: 22px; }
 .doc li + li { margin-top: 7px; }
 .doc li::marker { color: var(--text-muted); }
 
-/* Genummerde stappen met een eigen cijferschijfje. */
+/* Numbered steps with a little number disc of their own. */
 .doc .steps { list-style: none; padding: 0; counter-reset: step; display: flex; flex-direction: column; gap: 14px; }
 .doc .steps > li {
   counter-increment: step;
@@ -156,7 +120,7 @@
   place-items: center;
 }
 
-/* ---------- blokken ---------- */
+/* ---------- blocks ---------- */
 
 .grid { display: grid; gap: 14px; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
@@ -168,9 +132,9 @@
   border-radius: 12px;
   padding: 16px 18px;
 }
-/* `.doc` ervoor, om dezelfde reden als bij `.tags` verderop: zonder die extra
-   klasse is `.card > * + *` maar (0,1,0) en wint `.doc p { margin: 0 }` — dan
-   staat de tekst in de kaart strak tegen zijn eigen kopje aan. */
+/* `.doc` in front, for the same reason as with `.tags` further down: without
+   that extra class `.card > * + *` is only (0,1,0) and `.doc p { margin: 0 }`
+   wins — and then the text in the card sits tight against its own heading. */
 .doc .card > * + * { margin-top: 10px; }
 .card h3 { font-size: 15.5px; }
 
@@ -196,16 +160,16 @@
   color: var(--text-muted);
 }
 
-/* Sleutel-waardetabel: definities, specificaties, opties. */
+/* Key-value table: definitions, specifications, options. */
 .kv { width: 100%; border-collapse: collapse; font-size: 14.5px; display: block; overflow-x: auto; }
 .kv th, .kv td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .kv thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); font-weight: 620; }
 .kv tbody tr:last-child th, .kv tbody tr:last-child td { border-bottom: 0; }
 .kv tbody th { font-weight: 600; white-space: nowrap; padding-right: 20px; }
 
-/* `.doc ul` en `.doc li + li` hebben hogere specificiteit dan een kale
-   componentklasse en wonnen daarvan, ongeacht bronvolgorde: stappenlijsten
-   stonden 22px ingesprongen en tagchips 7px getrapt. Vandaar `.doc` ervoor. */
+/* `.doc ul` and `.doc li + li` have higher specificity than a bare component
+   class and beat it regardless of source order: step lists were indented 22px
+   and tag chips stepped down 7px. Hence `.doc` in front. */
 .doc .tags { display: flex; flex-wrap: wrap; gap: 7px; padding: 0; list-style: none; }
 .doc .tags > li { margin: 0; }
 .doc .tag {
@@ -217,7 +181,7 @@
   padding: 3px 11px;
 }
 
-/* Inline bronverwijzing: klein superscript-chipje achter een bewering. */
+/* Inline source reference: small superscript chip after a claim. */
 .ref {
   display: inline-block;
   min-width: 16px;
@@ -239,3 +203,56 @@
   .doc { --doc-gap: 24px; font-size: 16px; }
   .lede { font-size: 17.5px; }
 }
+
+/* ---------- spacing between siblings ----------
+ *
+ * All vertical space in a generated page is arranged here, and its place in the
+ * file is not a matter of tidiness but the reason it works.
+ *
+ * The trap: `.doc > * + *` is only (0,1,0), while every component sets its own
+ * `margin: 0` with a type selector in it — `.doc p` and
+ * `.doc h1, .doc h2, .doc h3` are (0,1,1) and therefore always won. Only
+ * elements *without* a margin rule of their own (`.grid`, `.callout`) got their
+ * 30px; the lede stuck to the title and every heading to the block above it.
+ * There once was a `margin-bottom: -12px` on the headings to mask that, and it
+ * then leaked into every container with a smaller spacing of its own: in a
+ * `.card` it became 8 − 12 = −4 and the heading slid over its own paragraph.
+ *
+ * That is why every rule here carries at least one type selector, so that it
+ * weighs as much as the reset, and sits all the way at the bottom, so that the
+ * tie falls our way on source order. Do not move this block up and never use a
+ * negative margin here: the first breaks it silently, the second leaks into
+ * every container.
+ *
+ * And then the same bug came back a second time, in both halves at once. The
+ * block claimed the bottom of the file but actually sat in the middle, above
+ * `.doc pre { margin: 0 }` and `.doc ul, .doc ol { margin: 0 }`; and it named
+ * only `h1, h2, h3, p`, so `ul`, `ol`, `pre` and `.quote` had nothing here that
+ * weighed as much as their reset. Measured in a running page: `UL` 0px, `PRE`
+ * 0px, `BLOCKQUOTE.quote` 0px, while `H2` and `.card` did get their 30px — and
+ * the markup `skills/page-render.md` teaches the model hits that on every
+ * generated page. So: every element type that resets its own margin needs a
+ * line here, and this block really does have to be the last thing in the file.
+ * `.quote` is (0,1,0) and loses to `.doc > * + blockquote` at (0,1,1), which is
+ * why the element and not the class is named.
+ *
+ * The order within the block matters too: from roomy to tight, because at equal
+ * specificity the last one wins. */
+.doc > * + * { margin-top: var(--doc-gap); }
+.doc > * + h1,
+.doc > * + h2,
+.doc > * + h3,
+.doc > * + p,
+.doc > * + ul,
+.doc > * + ol,
+.doc > * + pre,
+.doc > * + table,
+.doc > * + blockquote { margin-top: var(--doc-gap); }
+
+/* Exceptions: what belongs together sits closer together. */
+.doc > p + p { margin-top: 14px; }
+.doc > h2 + *,
+.doc > h3 + * { margin-top: 18px; }
+.doc > .eyebrow + * { margin-top: 12px; }
+.doc > .title + .lede { margin-top: 14px; }
+.doc > * + .divider { margin-top: var(--doc-gap); }

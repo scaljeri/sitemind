@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Give your static site a mind. Ontvangt inhoud via een upload-API, indexeert die lokaal en beantwoordt vragen met bronvermelding.",
+  "description": "Give your static site a mind. Receives content through an upload API, indexes it locally and answers questions with citations.",
   "engines": {
     "node": ">=24"
   },
@@ -19,9 +19,12 @@
   },
   "dependencies": {
     "@fastify/static": "^10.1.3",
+    "@modelcontextprotocol/node": "^2.1.0",
+    "@modelcontextprotocol/server": "^2.1.0",
     "cheerio": "^1.2.0",
     "domhandler": "^6.0.1",
-    "fastify": "^5.12.1"
+    "fastify": "^5.12.1",
+    "zod": "^4.2.0"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",

@@ -1,18 +1,18 @@
 /**
- * De OpenAI-compatibele API, zoals vLLM, llama.cpp en TGI hem serveren:
- * `/v1/chat/completions` met SSE, `/v1/embeddings`, `/v1/models`.
+ * The OpenAI-compatible API, the way vLLM, llama.cpp and TGI serve it:
+ * `/v1/chat/completions` with SSE, `/v1/embeddings`, `/v1/models`.
  *
- * Drie dingen die anders zijn dan bij Ollama en die je makkelijk over het hoofd
- * ziet: de stroom is SSE (`data: {…}` met een `[DONE]`-sluitregel) in plaats van
- * NDJSON, het token staat in `choices[0].delta.content` in plaats van
- * `message.content`, en er is geen `keep_alive` of contextvenster per verzoek —
- * het model staat altijd geladen en `--max-model-len` ligt vast bij het starten
- * van de server.
+ * Three things that are different from Ollama and that are easy to overlook:
+ * the stream is SSE (`data: {…}` with a `[DONE]` closing line) instead of
+ * NDJSON, the token sits in `choices[0].delta.content` instead of
+ * `message.content`, and there is no `keep_alive` or context window per request
+ * — the model is always loaded and `--max-model-len` is fixed when the server
+ * starts.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, get, leesRegels, normalize, post, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, get, readLines, normalize, post, readJson } from './model.js';
 
-/** De modellen die deze server serveert. Bij vLLM is dat er precies één. */
+/** The models this server serves. With vLLM that is exactly one. */
 export async function listModels(host: string): Promise<string[]> {
   const data = (await readJson(await get(host, '/v1/models', 'openai'))) as {
     data?: { id?: string }[];
@@ -26,32 +26,32 @@ export async function embed(host: string, model: string, input: string[], signal
   const rows = data.data ?? [];
   if (rows.length !== input.length) {
     throw new ModelError(
-      `De modelserver gaf ${rows.length} embeddings voor ${input.length} teksten.`,
-      'Serveert deze server wel een embedding-model? Een server die voor generatie is gestart heeft geen /v1/embeddings.',
+      `The model server gave ${rows.length} embeddings for ${input.length} texts.`,
+      'Does this server actually serve an embedding model? A server that was started for generation has no /v1/embeddings.',
     );
   }
-  // De OpenAI-vorm mag ze in willekeurige volgorde teruggeven; `index` is
-  // leidend. Op volgorde vertrouwen koppelt stilzwijgend de verkeerde vector
-  // aan het verkeerde fragment, en dat is van buiten niet te zien.
+  // The OpenAI shape is allowed to return them in arbitrary order; `index` is
+  // leading. Trusting the order silently couples the wrong vector to the wrong
+  // chunk, and that is invisible from the outside.
   const vectors: Float32Array[] = new Array(input.length);
   rows.forEach((row, i) => {
     const at = row.index ?? i;
     if (!Number.isInteger(at) || at < 0 || at >= input.length || vectors[at] || !row.embedding?.length || !row.embedding.every(Number.isFinite)) {
-      throw new ModelError(`Embedding ${at} kwam zonder geldige, unieke vector terug.`);
+      throw new ModelError(`Embedding ${at} came back without a valid, unique vector.`);
     }
     vectors[at] = normalize(Float32Array.from(row.embedding));
   });
-  // Dezelfde controle als de Ollama-kant. Hij ontbrak hier, terwijl de
-  // embed-batcher teksten over itemgrenzen bundelt: een batch met afwijkende
-  // dimensies kan dan over twee documenten verdeeld raken en per document
-  // consistent lijken, waarna de controle in `indexPage` niets ziet.
+  // The same check as on the Ollama side. It was missing here, while the embed
+  // batcher bundles texts across item boundaries: a batch with deviating
+  // dimensions can then end up spread over two documents and look consistent
+  // per document, after which the check in `indexPage` sees nothing.
   if (vectors.some((v) => v.length !== vectors[0]!.length)) {
-    throw new ModelError('De modelserver gaf vectoren met verschillende dimensies binnen één batch.');
+    throw new ModelError('The model server gave vectors with different dimensions within one batch.');
   }
   return vectors;
 }
 
-/** De kleinst mogelijke chat-aanroep: bewijst dat chatten werkt. */
+/** The smallest possible chat call: proves that chatting works. */
 export async function chatProbe(host: string, model: string): Promise<void> {
   await post(
     host,
@@ -61,17 +61,17 @@ export async function chatProbe(host: string, model: string): Promise<void> {
   );
 }
 
-export interface OpenAiChatOpties {
+export interface OpenAiChatOptions {
   host: string;
   model: string;
   temperature: number;
   maxTokens: number;
   /**
-   * Gemma-achtige chat-templates kennen geen system-role en geven dan HTTP 400
-   * vanuit de template. Staat dit aan, dan vouwen we de systeemtekst in de
-   * eerste user-beurt in plaats van hem als eigen bericht te sturen.
+   * Gemma-like chat templates do not know a system role and then give HTTP 400
+   * from the template. If this is on, we fold the system text into the first
+   * user turn instead of sending it as its own message.
    */
-  vouwSysteem: boolean;
+  foldSystem: boolean;
 }
 
 interface StreamChunk {
@@ -81,23 +81,23 @@ interface StreamChunk {
 }
 
 /**
- * De system-role in de eerste user-beurt vouwen. Zonder dit weigert elke
- * template die geen system kent het hele verzoek, en de melding komt uit de
- * Jinja-template — daar is van buiten niets aan af te lezen.
+ * Fold the system role into the first user turn. Without this every template
+ * that does not know system refuses the whole request, and the message comes
+ * out of the Jinja template — nothing about that is readable from the outside.
  */
-export function vouwSysteemIn(messages: ChatMessage[]): ChatMessage[] {
-  const systeem = messages.filter((m) => m.role === 'system').map((m) => m.content);
-  if (!systeem.length) return messages;
+export function foldSystemIntoUser(messages: ChatMessage[]): ChatMessage[] {
+  const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
+  if (!system.length) return messages;
   const rest = messages.filter((m) => m.role !== 'system');
-  const eerste = rest.findIndex((m) => m.role === 'user');
-  const tekst = systeem.join('\n\n');
-  if (eerste === -1) return [{ role: 'user', content: tekst }, ...rest];
-  return rest.map((m, i) => (i === eerste ? { ...m, content: `${tekst}\n\n${m.content}` } : m));
+  const first = rest.findIndex((m) => m.role === 'user');
+  const text = system.join('\n\n');
+  if (first === -1) return [{ role: 'user', content: text }, ...rest];
+  return rest.map((m, i) => (i === first ? { ...m, content: `${text}\n\n${m.content}` } : m));
 }
 
-/** Streamt de tokens van `/v1/chat/completions`; het laatste stukje vult `slot`. */
+/** Streams the tokens from `/v1/chat/completions`; the last piece fills `slot`. */
 export async function* chatStream(
-  opt: OpenAiChatOpties,
+  opt: OpenAiChatOptions,
   messages: ChatMessage[],
   slot: StreamSlot,
   signal?: AbortSignal,
@@ -107,31 +107,31 @@ export async function* chatStream(
     '/v1/chat/completions',
     {
       model: opt.model,
-      messages: opt.vouwSysteem ? vouwSysteemIn(messages) : messages,
+      messages: opt.foldSystem ? foldSystemIntoUser(messages) : messages,
       stream: true,
       temperature: opt.temperature,
-      // Zonder bovengrens praat een model dat geen EOS geeft door tot het
-      // contextvenster vol is.
+      // Without an upper bound a model that gives no EOS keeps talking until
+      // the context window is full.
       max_tokens: opt.maxTokens,
-      // Zonder dit komt er in een stream géén `usage` mee, en dan is de
-      // afkapwaarschuwing die bij Ollama bestaat hier stilzwijgend weg.
+      // Without this no `usage` comes along in a stream, and then the
+      // truncation warning that exists with Ollama is silently gone here.
       stream_options: { include_usage: true },
     },
     'openai',
     signal,
-    // Streamend: zie `metDeadline` in model.ts.
+    // Streaming: see `withDeadline` in model.ts.
     true,
   );
-  if (!res.body) throw new ModelError('De modelserver gaf geen streaming body terug.');
+  if (!res.body) throw new ModelError('The model server returned no streaming body.');
 
-  for await (const line of leesRegels(res.body, signal)) {
+  for await (const line of readLines(res.body, signal)) {
     const trimmed = line.trim();
-    // SSE kent ook lege regels (recordscheiding) en commentaar (`: keepalive`).
+    // SSE also knows empty lines (record separation) and comments (`: keepalive`).
     if (!trimmed || trimmed.startsWith(':')) continue;
     if (!trimmed.startsWith('data:')) continue;
     const payload = trimmed.slice(5).trim();
     if (payload === '[DONE]') {
-      if (!slot.reden) throw new IncompleteAnswerError('missing finish_reason');
+      if (!slot.reason) throw new IncompleteAnswerError('missing finish_reason');
       return;
     }
 
@@ -139,19 +139,19 @@ export async function* chatStream(
     try {
       parsed = JSON.parse(payload) as StreamChunk;
     } catch {
-      throw new ModelError(`Onverwacht antwoord van de modelserver: ${payload.slice(0, 200)}`);
+      throw new ModelError(`Unexpected answer from the model server: ${payload.slice(0, 200)}`);
     }
     if (parsed.error) {
       throw new ModelError(
-        typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'onbekende fout'),
+        typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'unknown error'),
       );
     }
-    // `usage` komt in een eigen slotstukje zónder choices; `finish_reason` juist
-    // op het laatste stukje mét choices. Allebei onthouden, niet returnen: pas
-    // `[DONE]` sluit de stroom af.
+    // `usage` comes in its own closing piece *without* choices; `finish_reason`
+    // precisely on the last piece *with* choices. Remember both, do not return:
+    // only `[DONE]` closes the stream.
     if (parsed.usage?.prompt_tokens) slot.promptTokens = parsed.usage.prompt_tokens;
     const choice = parsed.choices?.[0];
-    if (choice?.finish_reason) slot.reden = choice.finish_reason;
+    if (choice?.finish_reason) slot.reason = choice.finish_reason;
     const token = choice?.delta?.content;
     if (token) yield token;
   }

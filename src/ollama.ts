@@ -1,42 +1,44 @@
 /**
- * De eigen API van Ollama: `/api/chat` met NDJSON, `/api/embed`, `/api/tags`.
- * Alleen het protocol staat hier; wie welk model gebruikt en welke server
- * daarvoor wordt aangesproken, beslist `provider.ts`.
+ * Ollama's own API: `/api/chat` with NDJSON, `/api/embed`, `/api/tags`. Only
+ * the protocol lives here; who uses which model and which server is addressed
+ * for it is decided by `provider.ts`.
  */
 import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, get, leesRegels, normalize, post, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, get, readLines, normalize, post, readJson } from './model.js';
 
 export interface OllamaModel {
   name: string;
-  /** `thinking`, `vision`, … — zie `chatModelDenkt` in provider.ts. */
+  /** `thinking`, `vision`, … — see `thinkingPerEndpoint` in provider.ts. */
   capabilities: string[];
 }
 
 /**
- * Versienummer van de draaiende server; faalt als er niets luistert.
+ * Version number of the running server; fails if nothing is listening.
  *
- * Het `version`-veld moet er écht in staan. Hierop hangt de protocoldetectie, en
- * een gateway of proxy die elk pad met 200 beantwoordt werd zo als Ollama
- * herkend — waarna de app `keep_alive` en `num_ctx` ging sturen naar een server
- * die daar niets mee doet. Gemeten in de rooktest: "Verbonden met Ollama
- * onbekend", en daarna een 404 op een model dat er wél was.
+ * The `version` field really has to be in there. Protocol detection hangs on
+ * this, and a gateway or proxy that answers every path with 200 was recognized
+ * as Ollama that way — after which the app started sending `keep_alive` and
+ * `num_ctx` to a server that does nothing with them. Measured in the smoke
+ * test: "Connected to Ollama unknown", and then a 404 on a model that did
+ * exist.
  */
 export async function version(host: string): Promise<string> {
   const data = (await readJson(await get(host, '/api/version', 'ollama'))) as { version?: unknown };
   if (typeof data.version !== 'string' || !data.version.trim()) {
     throw new ModelError(
-      `${host}/api/version antwoordde zonder versienummer; dit is geen Ollama.`,
-      'Draait hier een proxy of gateway die elk pad met 200 beantwoordt? Zet "protocol" dan expliciet in de config.',
+      `${host}/api/version answered without a version number; this is not Ollama.`,
+      'Is there a proxy or gateway here that answers every path with 200? Then set "protocol" explicitly in the config.',
     );
   }
   return data.version;
 }
 
 /**
- * `/api/tags` geeft per model ook zijn capabilities. Die gooiden we ooit weg, en
- * daardoor wist niets dat het chatmodel een denkend model is — met als gevolg
- * een pagina die minutenlang leeg blijft. Gemeten met een 26B-denkmodel: 2665
- * tekens redenering, 0 tekens `content`, eerste token na 92 seconden.
+ * `/api/tags` also gives each model's capabilities. We used to throw those
+ * away, and because of that nothing knew that the chat model is a thinking
+ * model — with a page that stays empty for minutes as the result. Measured with
+ * a 26B thinking model: 2665 characters of reasoning, 0 characters of
+ * `content`, first token after 92 seconds.
  */
 export async function listModels(host: string): Promise<OllamaModel[]> {
   const data = (await readJson(await get(host, '/api/tags', 'ollama'))) as {
@@ -58,15 +60,15 @@ export async function embed(
   const data = (await readJson(res, signal)) as { embeddings?: number[][] };
   const vectors = data.embeddings ?? [];
   if (vectors.length !== input.length) {
-    throw new ModelError(`Ollama gaf ${vectors.length} embeddings voor ${input.length} teksten.`);
+    throw new ModelError(`Ollama gave ${vectors.length} embeddings for ${input.length} texts.`);
   }
   if (vectors.some((v) => !v.length || !v.every(Number.isFinite) || v.length !== vectors[0]!.length)) {
-    throw new ModelError('Ollama gaf ongeldige embedding-vectoren.');
+    throw new ModelError('Ollama gave invalid embedding vectors.');
   }
   return vectors.map((v) => normalize(Float32Array.from(v)));
 }
 
-/** De kleinst mogelijke chat-aanroep; laadt het model warm als `warm` aanstaat. */
+/** The smallest possible chat call; loads the model warm if `warm` is on. */
 export async function chatProbe(
   host: string,
   model: string,
@@ -86,7 +88,7 @@ export async function chatProbe(
   );
 }
 
-export interface OllamaChatOpties {
+export interface OllamaChatOptions {
   host: string;
   model: string;
   temperature: number;
@@ -94,10 +96,11 @@ export interface OllamaChatOpties {
   maxTokens: number;
   keepAlive: string | number;
   /**
-   * `think: false` blind meesturen kan niet: een model zónder die capability
-   * antwoordt met HTTP 400. `provider.ts` zoekt het één keer per proces op.
+   * Sending `think: false` blindly is not possible: a model *without* that
+   * capability answers with HTTP 400. `provider.ts` looks it up once per
+   * process.
    */
-  denkt: boolean;
+  thinking: boolean;
 }
 
 interface ChatChunk {
@@ -108,9 +111,9 @@ interface ChatChunk {
   error?: string;
 }
 
-/** Streamt de tokens van `/api/chat`; het laatste stukje vult `slot`. */
+/** Streams the tokens from `/api/chat`; the last piece fills `slot`. */
 export async function* chatStream(
-  opt: OllamaChatOpties,
+  opt: OllamaChatOptions,
   messages: ChatMessage[],
   slot: StreamSlot,
   signal?: AbortSignal,
@@ -123,38 +126,38 @@ export async function* chatStream(
       messages,
       stream: true,
       keep_alive: opt.keepAlive,
-      ...(opt.denkt ? { think: false } : {}),
+      ...(opt.thinking ? { think: false } : {}),
       options: {
         temperature: opt.temperature,
         num_ctx: opt.numCtx,
-        // Zonder bovengrens genereert een model dat geen EOS geeft door tot het
-        // contextvenster vol is: bij 10 tok/s is dat dertien minuten per vraag,
-        // met een bezet Ollama-slot.
+        // Without an upper bound a model that gives no EOS keeps generating
+        // until the context window is full: at 10 tok/s that is thirteen
+        // minutes per question, with an Ollama slot occupied.
         num_predict: opt.maxTokens,
       },
     },
     'ollama',
     signal,
-    // Streamend: de deadline geldt tot de headers, daarna bewaakt
-    // `IDLE_TIMEOUT_MS` de stilte. Zie `metDeadline` in model.ts.
+    // Streaming: the deadline applies up to the headers, after that
+    // `IDLE_TIMEOUT_MS` guards the silence. See `withDeadline` in model.ts.
     true,
   );
-  if (!res.body) throw new ModelError('Ollama gaf geen streaming body terug.');
+  if (!res.body) throw new ModelError('Ollama returned no streaming body.');
 
-  for await (const line of leesRegels(res.body, signal)) {
+  for await (const line of readLines(res.body, signal)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let parsed: ChatChunk;
     try {
       parsed = JSON.parse(trimmed) as ChatChunk;
     } catch {
-      throw new ModelError(`Onverwacht antwoord van Ollama: ${trimmed.slice(0, 200)}`);
+      throw new ModelError(`Unexpected answer from Ollama: ${trimmed.slice(0, 200)}`);
     }
     if (parsed.error) throw new ModelError(parsed.error);
     if (parsed.message?.content) yield parsed.message.content;
     if (parsed.done) {
       slot.promptTokens = parsed.prompt_eval_count ?? null;
-      slot.reden = parsed.done_reason ?? 'stop';
+      slot.reason = parsed.done_reason ?? 'stop';
       return;
     }
   }

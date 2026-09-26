@@ -1,27 +1,27 @@
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runner } from './harness.mjs';
+import { progress } from '../scripts/upload.js';
 
 export async function testUploadProgress(check: (name: string, ok: boolean, detail?: string) => void) {
-  console.log('\nVaste uploadvoortgang');
+  console.log('\nFixed upload progress');
   const run = runner(check);
   const script = new URL('../scripts/upload.js', import.meta.url).pathname;
-  const source = readFileSync(script, 'utf8');
-  const reporting = source.slice(source.indexOf('/* ---------------- reporting'), source.indexOf('/* ---------------- main'));
-  await run('TTY: balk en tellers blijven op vaste regels, ook bij verbose en smalle terminals', () => {
+  // Imported directly. This used to be a source fragment run through
+  // `vm.runInContext`, because the script called `main()` on load and so could
+  // not be imported — and then the test broke on every move of a function.
+  // Since `main()` sits behind an entry-point guard this can just be an import.
+  await run('TTY: the bar and the tallies stay on fixed lines, with verbose output and narrow terminals too', () => {
     const writes: string[] = [];
     let now = 1000;
     const stream = { isTTY: true, columns: 80, write: (text: string) => writes.push(text) };
-    const context = vm.createContext({ process: { stdout: stream, env: {} }, Date });
-    vm.runInContext(`${reporting}\nglobalThis.createProgress = progress;`, context);
-    const display = context.createProgress(false, stream, () => now);
+    const display = progress(false, stream, () => now);
     display.update(23, 12312312, { skipped: 3, failed: 0, updated: 10, new: 10 });
     assert.match(writes.join(''), /0% \(23 out of 12312312\)\nSkipped: +3   Failed: +0   Updated: +10   New: +10/);
     now += 200;
@@ -38,20 +38,18 @@ export async function testUploadProgress(check: (name: string, ok: boolean, deta
     display.finish();
     assert.equal(writes.at(-1), '\n');
   });
-  await run('Quiet blijft stil en omgeleide output bevat geen cursorcodes', () => {
+  await run('Quiet stays silent and redirected output contains no cursor codes', () => {
     const writes: string[] = [];
     const stream = { isTTY: false, columns: 80, write: (text: string) => writes.push(text) };
-    const context = vm.createContext({ process: { stdout: stream, env: {} }, Date });
-    vm.runInContext(`${reporting}\nglobalThis.createProgress = progress;`, context);
-    const quiet = context.createProgress(true, stream);
+    const quiet = progress(true, stream);
     quiet.counting(0, 2); quiet.update(2, 2, { skipped: 0, failed: 0, updated: 0, new: 2 }); quiet.log('hidden'); quiet.finish();
     assert.equal(writes.length, 0);
-    const normal = context.createProgress(false, stream);
+    const normal = progress(false, stream);
     normal.update(2, 2, { skipped: 0, failed: 0, updated: 0, new: 2 }); normal.finish();
     assert.match(writes.join(''), /100% \(2 out of 2\)/);
     assert(!writes.join('').includes('\x1b'));
   });
-  await run('Meerdere items per bestand en lokale fouten tellen exact mee; standaard geen losse itemregels', async () => {
+  await run('Several items per file and local errors count exactly; no separate item lines by default', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sitemind-progress-'));
     let requests = 0;
     const server = http.createServer(async (req, res) => {

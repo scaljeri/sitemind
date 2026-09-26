@@ -1,16 +1,15 @@
 /**
- * De enige plek die weet wélke modelserver wat doet. De rest van de app roept
- * `embed()` en `chatStream()` aan en merkt niet of daar Ollama of een
- * OpenAI-compatibele server (vLLM) achter zit.
+ * The only place that knows *which* model server does what. The rest of the app
+ * calls `embed()` and `chatStream()` and does not notice whether Ollama or an
+ * OpenAI-compatible server (vLLM) sits behind it.
  *
- * Twee endpoints, want het zijn twee soorten werk: `chat` schrijft antwoorden en
- * mag ergens op een GPU-machine staan, `embed` maakt de vectoren en staat
- * meestal lokaal. Ze mogen op verschillende hosts met verschillende protocollen
- * draaien.
+ * Two endpoints, because they are two kinds of work: `chat` writes answers and
+ * may live somewhere on a GPU machine, `embed` makes the vectors and usually
+ * sits locally. They may run on different hosts with different protocols.
  */
 import type { AppConfig, ChatEndpoint, EmbedEndpoint } from './config.js';
 import type { ChatMessage, Protocol, StreamSlot } from './model.js';
-import { ModelError, nietBereikbaarHint, waarschuwOverContext } from './model.js';
+import { ModelError, unreachableHint, warnAboutContext } from './model.js';
 import * as ollama from './ollama.js';
 import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
@@ -20,156 +19,166 @@ export type { ChatMessage } from './model.js';
 export { ModelError } from './model.js';
 
 /**
- * Ontdekt protocollen en modelnamen blijven een proces lang geldig — een
- * draaiende server wisselt niet van API en vLLM niet van model. Opnieuw
- * ontdekken bij elke vraag zou twee extra verzoeken per antwoord kosten.
+ * Discovered protocols and model names stay valid for the lifetime of a
+ * process — a running server does not switch APIs and vLLM does not switch
+ * models. Discovering again on every question would cost two extra requests per
+ * answer.
  */
 const protocolCache = new Map<string, Protocol>();
 
 /**
- * Ollama serveert *ook* een OpenAI-compatibele laag op `/v1`. Daarom eerst op
- * `/api/version` toetsen: raden we daar verkeerd, dan verliezen we `keep_alive`
- * en de capabilities waarmee `think: false` wordt bepaald — zonder dat er ooit
- * iets stukgaat, dus zonder dat iemand het merkt.
+ * Ollama serves an OpenAI-compatible layer on `/v1` *as well*. That is why we
+ * test `/api/version` first: if we guess wrong there, we lose `keep_alive` and
+ * the capabilities that determine `think: false` — without anything ever
+ * breaking, so without anybody noticing.
  */
 export async function detectProtocol(host: string): Promise<Protocol> {
-  const gecached = protocolCache.get(host);
-  if (gecached) return gecached;
+  const cached = protocolCache.get(host);
+  if (cached) return cached;
 
-  const redenen: string[] = [];
+  const reasons: string[] = [];
   try {
     await ollama.version(host);
     protocolCache.set(host, 'ollama');
     return 'ollama';
   } catch (err) {
-    redenen.push(`/api/version: ${(err as Error).message}`);
+    reasons.push(`/api/version: ${(err as Error).message}`);
   }
   try {
     await openai.listModels(host);
     protocolCache.set(host, 'openai');
     return 'openai';
   } catch (err) {
-    redenen.push(`/v1/models: ${(err as Error).message}`);
+    reasons.push(`/v1/models: ${(err as Error).message}`);
   }
-  // Allebei de pogingen noemen: "kan niet verbinden" zonder te zeggen wat er
-  // geprobeerd is, laat je raden of het adres, de poort of het protocol fout is.
+  // Name both attempts: "cannot connect" without saying what was tried leaves
+  // you guessing whether the address, the port or the protocol is wrong.
   throw new ModelError(
-    `Op ${host} luistert geen herkenbare modelserver. Geprobeerd — ${redenen.join(' | ')}`,
-    nietBereikbaarHint(null),
+    `No recognizable model server is listening at ${host}. Tried — ${reasons.join(' | ')}`,
+    unreachableHint(null),
   );
 }
 
-/** De modellen die deze server aanbiedt, in de vorm die het protocol geeft. */
-async function beschikbareModellen(host: string, protocol: Protocol): Promise<string[]> {
+/** The models this server offers, in the shape the protocol gives them. */
+async function availableModels(host: string, protocol: Protocol): Promise<string[]> {
   return protocol === 'ollama'
     ? (await ollama.listModels(host)).map((m) => m.name)
     : openai.listModels(host);
 }
 
 /**
- * Lege modelnaam = zelf uitzoeken. Bij vLLM is dat eenduidig (één server, één
- * model); bij Ollama staan er meestal meerdere en is "de eerste" een gok. Die
- * gok maken we wél — zo vroeg de gebruiker het — maar nooit stilzwijgend: de
- * gekozen naam én de lijst waaruit gekozen is gaan de terminal in. Een
- * verkeerd geraden embed-model levert namelijk bruikbaar ogende vectoren op
- * die nergens op slaan, en dat kost een volledige herindexering.
+ * An empty model name = figure it out yourself. With vLLM that is unambiguous
+ * (one server, one model); with Ollama there are usually several and "the
+ * first" is a guess. We *do* make that guess — that is what the user asked for
+ * — but never silently: the chosen name and the list it was chosen from go into
+ * the terminal. A wrongly guessed embed model produces usable-looking vectors
+ * that mean nothing, after all, and that costs a full reindex.
  */
-async function kiesModel(
+async function pickModel(
   host: string,
   protocol: Protocol,
-  doel: 'chat' | 'embed',
+  purpose: 'chat' | 'embed',
   log: (line: string) => void,
 ): Promise<string> {
-  const modellen = await beschikbareModellen(host, protocol);
-  if (!modellen.length) {
+  const models = await availableModels(host, protocol);
+  if (!models.length) {
     throw new ModelError(
-      `${host} serveert geen enkel model, dus er valt niets te kiezen voor "${doel}".`,
+      `${host} serves no model at all, so there is nothing to choose for "${purpose}".`,
       protocol === 'ollama'
-        ? 'Haal er een op met `ollama pull <model>`.'
-        : 'Start de server met een --model, of controleer of dit de goede host is.',
+        ? 'Fetch one with `ollama pull <model>`.'
+        : 'Start the server with a --model, or check whether this is the right host.',
     );
   }
-  const gekozen = modellen[0]!;
-  if (modellen.length > 1) {
-    log(`${doel}: "${gekozen}" gekozen uit ${modellen.length} modellen (${modellen.join(', ')}).`);
-    log(`   Bedoel je een ander model, zet het dan expliciet in "${doel}.model".`);
+  const chosen = models[0]!;
+  if (models.length > 1) {
+    log(`${purpose}: chose "${chosen}" out of ${models.length} models (${models.join(', ')}).`);
+    log(`   If you mean a different model, set it explicitly in "${purpose}.model".`);
   } else {
-    log(`${doel}: "${gekozen}" ontdekt op ${host}.`);
+    log(`${purpose}: discovered "${chosen}" at ${host}.`);
   }
-  return gekozen;
+  return chosen;
 }
 
-/** Bestaat het gevraagde model op deze server? Scheelt een 404 bij de eerste vraag. */
-async function controleerModel(
+/**
+ * Is this Ollama model in the list?
+ *
+ * Without a tag any variant is allowed; *with* a tag that tag really has to be
+ * there — otherwise `qwen2.5:32b` approves the requested `qwen2.5:7b` and the
+ * error only surfaces as a 404 on the first question. A name without a tag in
+ * the list is called `latest`, because that is how Ollama serves it.
+ */
+export function modelAvailable(available: readonly string[], wanted: string): boolean {
+  const [wantName, wantTag] = wanted.split(':');
+  return available.some((name) => {
+    const [haveName, haveTag = 'latest'] = name.split(':');
+    if (haveName !== wantName) return false;
+    return wantTag === undefined || wantTag === haveTag;
+  });
+}
+
+/** Does the requested model exist on this server? Saves a 404 on the first question. */
+async function checkModel(
   host: string,
   protocol: Protocol,
   model: string,
-  doel: 'chat' | 'embed',
+  purpose: 'chat' | 'embed',
 ): Promise<void> {
-  const beschikbaar = await beschikbareModellen(host, protocol);
+  const available = await availableModels(host, protocol);
   if (protocol === 'openai') {
-    // vLLM serveert onder de naam waarmee hij gestart is (`--served-model-name`),
-    // en dat is vaak een heel pad. Exacte match dus, maar met de lijst erbij.
-    if (!beschikbaar.includes(model)) {
+    // vLLM serves under the name it was started with (`--served-model-name`),
+    // and that is often a whole path. So an exact match, but with the list
+    // included.
+    if (!available.includes(model)) {
       throw new ModelError(
-        `${host} serveert "${model}" niet (${doel}). Beschikbaar: ${beschikbaar.join(', ') || 'niets'}.`,
-        `Laat "${doel}.model" leeg om het te laten ontdekken.`,
+        `${host} does not serve "${model}" (${purpose}). Available: ${available.join(', ') || 'nothing'}.`,
+        `Leave "${purpose}.model" empty to have it discovered.`,
       );
     }
     return;
   }
-  // Zonder tag mag elke variant; mét tag moet die tag er ook echt zijn — anders
-  // keurt `qwen2.5:32b` de gevraagde `qwen2.5:7b` goed en komt de fout pas als
-  // 404 bij de eerste vraag boven water.
-  const [wantName, wantTag] = model.split(':');
-  const gevonden = beschikbaar.some((naam) => {
-    const [haveName, haveTag = 'latest'] = naam.split(':');
-    if (haveName !== wantName) return false;
-    return wantTag === undefined || wantTag === haveTag;
-  });
-  if (!gevonden) {
+  if (!modelAvailable(available, model)) {
     throw new ModelError(
-      `Ontbrekend Ollama-model voor ${doel}: ${model}`,
-      `Haal het op met: ollama pull ${model}`,
+      `Missing Ollama model for ${purpose}: ${model}`,
+      `Fetch it with: ollama pull ${model}`,
     );
   }
 }
 
 /**
- * Wacht tot de server antwoordt. Handig als de app en de modelserver tegelijk
- * starten (npm-script, launchd, docker-compose): de eerste seconden faalt de
- * verbinding dan nog.
+ * Waits until the server answers. Handy when the app and the model server start
+ * at the same time (npm script, launchd, docker-compose): the connection still
+ * fails for the first few seconds.
  */
-/** Wat de config zegt, genormaliseerd naar iets wat `nietBereikbaarHint` kent. */
-function protocolKeuze(protocol: string): Protocol | 'auto' {
+/** What the config says, normalized to something `unreachableHint` knows. */
+function protocolChoice(protocol: string): Protocol | 'auto' {
   return protocol === 'ollama' || protocol === 'openai' ? protocol : 'auto';
 }
 
-/** Dezelfde wachtregels voor chat en embed; alleen het woord verschilt. */
-function wachtLogger(log: (line: string) => void, wat: string, host: string) {
+/** The same waiting lines for chat and embed; only the word differs. */
+function waitLogger(log: (line: string) => void, what: string, host: string) {
   return (attempt: number, waited: number) => {
-    if (attempt === 1) log(`Wachten op de ${wat} op ${host}…`);
-    else if (waited % 5000 < 1100) log(`  …nog steeds wachten (${Math.round(waited / 1000)}s)`);
+    if (attempt === 1) log(`Waiting for the ${what} at ${host}…`);
+    else if (waited % 5000 < 1100) log(`  …still waiting (${Math.round(waited / 1000)}s)`);
   };
 }
 
-/** De hint bij "niets luisterde", met het protocol uit de config erbij. */
-function onbereikbaarHint(cfg: AppConfig, doel: 'chat' | 'embed'): string | undefined {
-  const keuze = protocolKeuze(doel === 'chat' ? cfg.chat.protocol : (cfg.embed?.protocol ?? 'auto'));
-  return nietBereikbaarHint(keuze === 'auto' ? null : keuze);
+/** The hint for "nothing was listening", with the protocol from the config added. */
+function unreachableHintFor(cfg: AppConfig, purpose: 'chat' | 'embed'): string | undefined {
+  const choice = protocolChoice(purpose === 'chat' ? cfg.chat.protocol : (cfg.embed?.protocol ?? 'auto'));
+  return unreachableHint(choice === 'auto' ? null : choice);
 }
 
-async function wachtOpServer(
+async function waitForServer(
   host: string,
   timeoutMs: number,
   /**
-   * Wat er in de config staat. Bij `auto` weten we het echt niet en blijft de
-   * hint algemeen; staat er `openai`, dan is "start `ollama serve`" onzin en
-   * stuurt hij de beheerder naar een programma dat hij niet draait en een
-   * document dat niet over zijn opstelling gaat. Die hint gaat bovendien
-   * onvertaald door naar élke bezoeker.
+   * What the config says. With `auto` we genuinely do not know and the hint
+   * stays general; if it says `openai`, then "start `ollama serve`" is nonsense
+   * and it sends the administrator to a program he is not running and a
+   * document that is not about his setup. That hint also goes through
+   * untranslated to *every* visitor.
    */
-  gekozen: Protocol | 'auto',
+  chosen: Protocol | 'auto',
   onRetry?: (attempt: number, waitedMs: number) => void,
 ): Promise<Protocol> {
   const deadline = Date.now() + timeoutMs;
@@ -188,91 +197,93 @@ async function wachtOpServer(
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
-  throw last ?? new ModelError(`${host} reageerde niet binnen ${timeoutMs} ms.`,
-    nietBereikbaarHint(gekozen === 'auto' ? null : gekozen));
+  throw last ?? new ModelError(`${host} did not respond within ${timeoutMs} ms.`,
+    unreachableHint(chosen === 'auto' ? null : chosen));
 }
 
 /**
- * Zoekt het protocol en (zo nodig) de modelnaam op, en schrijft ze terug in de
- * config. Daarna is `cfg.chat.model` overal synchroon te lezen — de indexer
- * hangt die naam onder `pages.embed_model`, en dat moet één vaste waarde zijn.
+ * Looks up the protocol and (if needed) the model name, and writes them back
+ * into the config. After that `cfg.chat.model` can be read in sync everywhere —
+ * the indexer hangs that name under `pages.embed_model`, and that has to be one
+ * fixed value.
  */
-const beslecht = new WeakSet<object>();
-const beslechting = new WeakMap<object, Promise<Protocol>>();
+const resolved = new WeakSet<object>();
+const resolving = new WeakMap<object, Promise<Protocol>>();
 
-async function beslechten(
+async function resolveEndpoint(
   endpoint: ChatEndpoint | EmbedEndpoint,
-  doel: 'chat' | 'embed',
+  purpose: 'chat' | 'embed',
   log: (line: string) => void,
 ): Promise<Protocol> {
-  if (beslecht.has(endpoint)) return endpoint.protocol as Protocol;
+  if (resolved.has(endpoint)) return endpoint.protocol as Protocol;
 
   if (endpoint.protocol === 'auto') {
     endpoint.protocol = await detectProtocol(endpoint.host);
-    log(`${doel}: ${endpoint.protocol === 'ollama' ? 'Ollama' : 'OpenAI-compatibel'} op ${endpoint.host}.`);
+    log(`${purpose}: ${endpoint.protocol === 'ollama' ? 'Ollama' : 'OpenAI-compatible'} at ${endpoint.host}.`);
   }
   const protocol = endpoint.protocol as Protocol;
   if (!endpoint.model.trim()) {
-    endpoint.model = await kiesModel(endpoint.host, protocol, doel, log);
+    endpoint.model = await pickModel(endpoint.host, protocol, purpose, log);
   } else {
-    await controleerModel(endpoint.host, protocol, endpoint.model, doel);
+    await checkModel(endpoint.host, protocol, endpoint.model, purpose);
   }
-  // De capability meteen vaststellen, uit dezelfde bron. `chatStream` deed dat
-  // met een eigen `/api/tags`-verzoek dat óók zijn mislukking onthield; die
-  // informatie ligt hier al klaar en is gegarandeerd vóór de eerste vraag
-  // opgehaald. Lukt `beslechten()` niet, dan komt `chatStream` er sowieso niet
-  // doorheen — de stille terugval op `false` bestaat daarmee niet meer.
-  if (doel === 'chat' && protocol === 'ollama') {
+  // Establish the capability right away, from the same source. `chatStream` did
+  // that with its own `/api/tags` request that *also* remembered its failure;
+  // that information is already available here and is guaranteed to have been
+  // fetched before the first question. If `resolveEndpoint()` fails, then
+  // `chatStream` will not get through anyway — which means the silent fallback
+  // to `false` no longer exists.
+  if (purpose === 'chat' && protocol === 'ollama') {
     try {
-      const modellen = await ollama.listModels(endpoint.host);
-      const gevonden = modellen.find(
+      const models = await ollama.listModels(endpoint.host);
+      const found = models.find(
         (m) => m.name === endpoint.model || m.name.split(':')[0] === endpoint.model.split(':')[0],
       );
-      denktPerEndpoint.set(endpoint as ChatEndpoint, gevonden?.capabilities.includes('thinking') ?? false);
+      thinkingPerEndpoint.set(endpoint as ChatEndpoint, found?.capabilities.includes('thinking') ?? false);
     } catch {
-      // Liever niets meesturen dan een HTTP 400 riskeren.
-      denktPerEndpoint.set(endpoint as ChatEndpoint, false);
+      // Better to send nothing along than to risk an HTTP 400.
+      thinkingPerEndpoint.set(endpoint as ChatEndpoint, false);
     }
   }
-  // Eén keer per endpoint. Zonder dit kost elke vraag en elke embed-batch twee
-  // extra verzoeken aan de modelserver om iets vast te stellen wat niet
-  // verandert zolang het proces draait.
-  beslecht.add(endpoint);
+  // Once per endpoint. Without this, every question and every embed batch costs
+  // two extra requests to the model server to establish something that does not
+  // change for as long as the process runs.
+  resolved.add(endpoint);
   return protocol;
 }
 
 /**
- * `connect()` doet dit bij het opstarten mét nette terminalregels. Maar de
- * indexer en het zoeken mogen ook zónder werken — de tests draaien de indexer
- * rechtstreeks — dus valt het hier terug op ontdekken ter plekke. Stil gebeurt
- * dat niet: een geraden model is precies het soort keuze dat je wilt zien.
+ * `connect()` does this at startup with proper terminal lines. But the indexer
+ * and search must work *without* it too — the tests run the indexer directly —
+ * so here it falls back to discovering on the spot. It does not happen
+ * silently: a guessed model is exactly the kind of choice you want to see.
  */
-async function zorgVoorEndpoint(
+async function ensureEndpoint(
   endpoint: ChatEndpoint | EmbedEndpoint,
-  doel: 'chat' | 'embed',
+  purpose: 'chat' | 'embed',
 ): Promise<Protocol> {
-  const pending = beslechting.get(endpoint);
+  const pending = resolving.get(endpoint);
   if (pending) return pending;
-  const work = beslechten(endpoint, doel, (line) => {
-    // Geen `beslecht.has()`-wacht: die wordt pas ná álle logregels gezet, dus
-    // hij onderdrukte nooit iets. De memoïsatie hierboven zorgt er al voor dat
-    // dit per endpoint één keer draait.
+  const work = resolveEndpoint(endpoint, purpose, (line) => {
+    // No `resolved.has()` guard: that is only set *after* all the log lines, so
+    // it never suppressed anything. The memoization above already makes sure
+    // this runs once per endpoint.
     console.warn(`  ℹ️  ${line}`);
-  }).finally(() => beslechting.delete(endpoint));
-  beslechting.set(endpoint, work);
+  }).finally(() => resolving.delete(endpoint));
+  resolving.set(endpoint, work);
   return work;
 }
 
 /* ---------------- embeddings ---------------- */
 
-/** Draait deze installatie met vectoren, of alleen op trefwoorden? */
+/** Does this installation run with vectors, or on keywords only? */
 export function hasEmbedProvider(cfg: AppConfig): boolean {
   return cfg.embed !== null;
 }
 
 /**
- * De modelnaam waaronder vectoren worden weggeschreven. `null` als er geen
- * embed-endpoint is; de indexer en het zoeken hangen hierop.
+ * The model name under which vectors are written away. `null` if there is no
+ * embed endpoint; the indexer and search hang on this.
  */
 export function embedModelName(cfg: AppConfig): string | null {
   return cfg.embed ? cfg.embed.model : null;
@@ -280,7 +291,7 @@ export function embedModelName(cfg: AppConfig): string | null {
 
 export async function resolveEmbedModel(cfg: AppConfig): Promise<string> {
   if (!cfg.embed) return '';
-  await zorgVoorEndpoint(cfg.embed, 'embed');
+  await ensureEndpoint(cfg.embed, 'embed');
   return cfg.embed.model;
 }
 
@@ -292,11 +303,11 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
   const ep = cfg.embed;
   if (!ep) {
     throw new ModelError(
-      'Er is geen embed-endpoint geconfigureerd, dus er kunnen geen vectoren gemaakt worden.',
-      'Zet een "embed"-sectie in de config, of accepteer dat er alleen op trefwoord gezocht wordt.',
+      'There is no embed endpoint configured, so no vectors can be made.',
+      'Put an "embed" section in the config, or accept that search runs on keywords only.',
     );
   }
-  const protocol = await zorgVoorEndpoint(ep, 'embed');
+  const protocol = await ensureEndpoint(ep, 'embed');
   let queue = embedQueues.get(cfg);
   if (!queue) {
     queue = new WorkQueue(cfg.server.embedConcurrency, cfg.server.maxQueuedRequests);
@@ -307,31 +318,32 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
     : openai.embed(ep.host, ep.model, input, signal), signal, priority);
 }
 
-/* ---------------- chatten ---------------- */
+/* ---------------- chatting ---------------- */
 
 /**
- * Of het chatmodel kan denken. `think: false` blind meesturen kan niet: een
- * model zónder die capability antwoordt met HTTP 400.
+ * Whether the chat model can think. Sending `think: false` blindly is not
+ * possible: a model *without* that capability answers with HTTP 400.
  *
- * Wordt bepaald in `beslechten()`, uit dezelfde `/api/tags`-respons die daar
- * tóch al opgehaald wordt. Het stond hier als een eigen, gememoïseerd verzoek,
- * en dat memoïseerde ook de míslukking: één trage `/api/tags` (Ollama leest
- * daarvoor de manifests van elk geïnstalleerd model, en `get()` geeft na 5 s
- * op) zette dit permanent op `false` voor de rest van de procesduur. Een
- * denkmodel leverde dan bij élke vraag alleen redenering en geen `content`.
+ * It is determined in `resolveEndpoint()`, from the same `/api/tags` response
+ * that is fetched there anyway. It used to sit here as its own memoized
+ * request, and that memoized the *failure* too: one slow `/api/tags` (Ollama
+ * reads the manifests of every installed model for it, and `get()` gives up
+ * after 5 s) set this to `false` permanently for the rest of the process. A
+ * thinking model then delivered only reasoning and no `content` on *every*
+ * question.
  */
-const denktPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
+const thinkingPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
 /**
- * Gemma-achtige chat-templates kennen geen system-role en weigeren het hele
- * verzoek met HTTP 400 vanuit de Jinja-template. Dat is van buiten niet te
- * herkennen aan iets anders dan die 400, dus: één keer proberen, en bij een 400
- * de systeemtekst in de eerste user-beurt vouwen en het opnieuw doen. De 400
- * valt vóór het eerste token, dus er is op dat moment nog niets gestreamd.
+ * Gemma-like chat templates do not know a system role and refuse the whole
+ * request with HTTP 400 from the Jinja template. From the outside that is not
+ * recognizable by anything other than that 400, so: try once, and on a 400 fold
+ * the system text into the first user turn and do it again. The 400 falls
+ * before the first token, so at that moment nothing has been streamed yet.
  */
-let vouwSysteem = false;
+let foldSystem = false;
 
-function lijktOpSystemRoleFout(err: unknown): boolean {
+export function looksLikeSystemRoleError(err: unknown): boolean {
   if (!(err instanceof ModelError) || err.status !== 400) return false;
   return /system/i.test(err.message);
 }
@@ -342,8 +354,8 @@ export async function* chatStream(
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
   const ep = cfg.chat;
-  const protocol = await zorgVoorEndpoint(ep, 'chat');
-  const slot: StreamSlot = { promptTokens: null, reden: null };
+  const protocol = await ensureEndpoint(ep, 'chat');
+  const slot: StreamSlot = { promptTokens: null, reason: null };
 
   try {
     if (protocol === 'ollama') {
@@ -355,64 +367,64 @@ export async function* chatStream(
           numCtx: ep.numCtx,
           maxTokens: ep.maxTokens,
           keepAlive: ep.keepAlive,
-          denkt: denktPerEndpoint.get(ep) ?? false,
+          thinking: thinkingPerEndpoint.get(ep) ?? false,
         },
         messages,
         slot,
         signal,
       );
     } else {
-      const opties = {
+      const options = {
         host: ep.host,
         model: ep.model,
         temperature: ep.temperature,
         maxTokens: ep.maxTokens,
-        vouwSysteem: ep.foldSystemPrompt || vouwSysteem,
+        foldSystem: ep.foldSystemPrompt || foldSystem,
       };
       try {
-        yield* openai.chatStream(opties, messages, slot, signal);
+        yield* openai.chatStream(options, messages, slot, signal);
       } catch (err) {
-        if (!opties.vouwSysteem && lijktOpSystemRoleFout(err)) {
-          vouwSysteem = true;
+        if (!options.foldSystem && looksLikeSystemRoleError(err)) {
+          foldSystem = true;
           console.warn(
-            `  ⚠️  ${ep.model} weigert een aparte system-role; de systeemtekst gaat voortaan in de ` +
-              'eerste user-beurt mee. Zet "chat.foldSystemPrompt": true om deze poging over te slaan.',
+            `  ⚠️  ${ep.model} refuses a separate system role; from now on the system text goes along in the ` +
+              'first user turn. Set "chat.foldSystemPrompt": true to skip this attempt.',
           );
-          yield* openai.chatStream({ ...opties, vouwSysteem: true }, messages, slot, signal);
+          yield* openai.chatStream({ ...options, foldSystem: true }, messages, slot, signal);
         } else {
           throw err;
         }
       }
     }
   } finally {
-    waarschuwOverContext(slot, ep.numCtx, protocol);
+    warnAboutContext(slot, ep.numCtx, protocol);
   }
-  if (slot.reden !== 'stop') throw new IncompleteAnswerError(slot.reden ?? 'missing completion');
+  if (slot.reason !== 'stop') throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
 }
 
-/* ---------------- opstarten ---------------- */
+/* ---------------- startup ---------------- */
 
 export interface ProviderStatus {
   ok: boolean;
-  /** De chat-host; dit veld heet zo omdat de frontend erop staat. */
+  /** The chat host; this field is named this way because the frontend insists on it. */
   host: string;
   version: string | null;
   chatModel: string;
   chatProtocol: string;
   embedModel: string | null;
   embedProtocol: string | null;
-  /** `hybride` = vectoren + trefwoorden, `trefwoord` = alleen BM25. */
-  /** Engels, want dit gaat over de API-grens; de UI vertaalt het. */
+  /** `hybrid` = vectors + keywords, `keyword` = BM25 only. */
+  /** English, because this crosses the API boundary; the UI translates it. */
   searchMode: 'hybrid' | 'keyword';
   message: string;
   hint: string | null;
 }
 
 /**
- * De modelinfo die drie routes tonen. Stond vier keer uitgeschreven — in
- * `status()` hieronder, in `/api/config`, in `/api/stats` en in het beginobject
- * van `app.ts` — en een nieuw veld moest dan op vier plekken bij, met een
- * typecheck die dat alleen ziet als het veld verplicht is.
+ * The model info that three routes show. It used to be written out four times —
+ * in `status()` below, in `/api/config`, in `/api/stats` and in the initial
+ * object of `app.ts` — and a new field then had to be added in four places,
+ * with a typecheck that only sees that if the field is mandatory.
  */
 export function modelInfo(cfg: AppConfig) {
   return {
@@ -423,7 +435,7 @@ export function modelInfo(cfg: AppConfig) {
   };
 }
 
-/** De beginstand vóór de eerste koppelingspoging; `app.ts` gebruikt dezelfde vorm. */
+/** The initial state before the first connection attempt; `app.ts` uses the same shape. */
 export function initialStatus(cfg: AppConfig, message: string): ProviderStatus {
   return status(cfg, { message });
 }
@@ -442,9 +454,9 @@ function status(cfg: AppConfig, extra: Partial<ProviderStatus>): ProviderStatus 
 }
 
 /**
- * De koppeling die bij het opstarten wordt gelegd: wachten op de server(s),
- * protocol en model vaststellen, en warmdraaien. Gooit niet — de app blijft
- * bruikbaar en toont de reden in de UI.
+ * The connection that is made at startup: waiting for the server(s),
+ * establishing protocol and model, and warming up. Does not throw — the app
+ * stays usable and shows the reason in the UI.
  */
 export async function connect(
   cfg: AppConfig,
@@ -453,69 +465,72 @@ export async function connect(
 ): Promise<ProviderStatus> {
   if (opts.skipChat) return connectEmbedOnly(cfg, log);
   try {
-    const protocol = await wachtOpServer(cfg.chat.host, cfg.chat.startupTimeoutMs, protocolKeuze(cfg.chat.protocol), (attempt, waited) => {
-      wachtLogger(log, 'modelserver', cfg.chat.host)(attempt, waited);
+    const protocol = await waitForServer(cfg.chat.host, cfg.chat.startupTimeoutMs, protocolChoice(cfg.chat.protocol), (attempt, waited) => {
+      waitLogger(log, 'model server', cfg.chat.host)(attempt, waited);
     });
-    const versie = protocol === 'ollama' ? await ollama.version(cfg.chat.host) : null;
+    const version = protocol === 'ollama' ? await ollama.version(cfg.chat.host) : null;
     log(
       protocol === 'ollama'
-        ? `Verbonden met Ollama ${versie} op ${cfg.chat.host}`
-        : `Verbonden met een OpenAI-compatibele server op ${cfg.chat.host}`,
+        ? `Connected to Ollama ${version} at ${cfg.chat.host}`
+        : `Connected to an OpenAI-compatible server at ${cfg.chat.host}`,
     );
 
-    await beslechten(cfg.chat, 'chat', log);
+    await resolveEndpoint(cfg.chat, 'chat', log);
     if (cfg.embed) {
-      await beslechten(cfg.embed, 'embed', log);
+      await resolveEndpoint(cfg.embed, 'embed', log);
     } else {
-      // Stil weglaten zou het verschil tussen "hybride" en "alleen trefwoord"
-      // onzichtbaar maken, en dat is precies het verschil dat de app verkoopt.
-      log('Geen embed-endpoint: er wordt alléén op trefwoord gezocht, niet op betekenis.');
+      // Silently leaving this out would make the difference between "hybrid"
+      // and "keyword only" invisible, and that is exactly the difference the
+      // app sells.
+      log('No embed endpoint: search runs on keywords *only*, not on meaning.');
     }
 
     if (cfg.chat.warmup) {
-      log(`Model laden: ${cfg.chat.model} (antwoorden)…`);
-      await probeer(cfg.chat, cfg.chat.model);
+      log(`Loading model: ${cfg.chat.model} (answering)…`);
+      await probe(cfg.chat, cfg.chat.model);
       if (cfg.embed) {
-        log(`Model laden: ${cfg.embed.model} (indexeren)…`);
+        log(`Loading model: ${cfg.embed.model} (indexing)…`);
         await embed(cfg, ['warmup']);
       }
-      log('Modellen staan warm.');
+      log('The models are warm.');
     } else {
-      // Zonder deze probe controleert `connect()` alleen of de server léeft. Een
-      // chatmodel dat bij élke vraag 500 geeft (een gevallen runner) haalde die
-      // controle glansrijk, waarna de app elke 15 seconden tussen "verbonden" en
-      // "offline" flapte en iedere bezoeker in het goede venster de kale 500 zag.
-      await probeer(cfg.chat, cfg.chat.model);
+      // Without this probe, `connect()` only checks whether the server is
+      // alive. A chat model that gives a 500 on *every* question (a crashed
+      // runner) passed that check with flying colors, after which the app
+      // flapped between "connected" and "offline" every 15 seconds and every
+      // visitor in the right window saw the bare 500.
+      await probe(cfg.chat, cfg.chat.model);
     }
 
     return status(cfg, {
       ok: true,
-      version: versie,
+      version,
       message:
         protocol === 'ollama'
-          ? `Verbonden met Ollama ${versie}`
-          : `Verbonden met ${cfg.chat.model} op ${cfg.chat.host}`,
+          ? `Connected to Ollama ${version}`
+          : `Connected to ${cfg.chat.model} at ${cfg.chat.host}`,
     });
   } catch (err) {
-    // Alleen verbindings- en modelproblemen zijn "de modelserver is er niet".
-    // Een bug in onze eigen code hoort niet als "start `ollama serve`"
-    // gepresenteerd te worden, dus die laten we gewoon doorslaan.
+    // Only connection and model problems are "the model server is not there".
+    // A bug in our own code should not be presented as "start `ollama serve`",
+    // so we simply let that one through.
     if (!(err instanceof ModelError)) throw err;
     return status(cfg, {
       ok: false,
       message: err.message,
-      // De "start hem dan"-hint alleen als er écht niets luisterde. Antwoordde de
-      // server met een status, dan draait hij en is die hint misleidend.
-      hint: err.hint ?? (err.status === null ? onbereikbaarHint(cfg, 'chat') : undefined) ?? null,
+      // The "then start it" hint only if *nothing* was really listening. If the
+      // server answered with a status, then it is running and that hint is
+      // misleading.
+      hint: err.hint ?? (err.status === null ? unreachableHintFor(cfg, 'chat') : undefined) ?? null,
     });
   }
 }
 
 /**
- * Indexeren chat niet. Vroeg het indexeerpad tóch een chatverbinding, dan kon
- * er geen index gebouwd worden zonder dat de antwoordserver draaide — en dat is
- * precies de situatie bij het bouwen van een image, waar het chatmodel later op
- * een heel andere machine komt te staan.
+ * Indexing does not chat. If the indexing path asked for a chat connection
+ * anyway, no index could be built without the answering server running — and
+ * that is exactly the situation when building an image, where the chat model
+ * ends up on a completely different machine later.
  */
 async function connectEmbedOnly(
   cfg: AppConfig,
@@ -524,29 +539,29 @@ async function connectEmbedOnly(
   if (!cfg.embed) {
     return status(cfg, {
       ok: false,
-      message: 'Indexeren kan niet zonder embed-endpoint: elk fragment moet een vector krijgen.',
-      hint: 'Zet een "embed"-sectie in de config.',
+      message: 'Indexing is not possible without an embed endpoint: every chunk has to get a vector.',
+      hint: 'Put an "embed" section in the config.',
     });
   }
   try {
-    await wachtOpServer(cfg.embed.host, cfg.chat.startupTimeoutMs, protocolKeuze(cfg.embed.protocol), (attempt, waited) => {
-      wachtLogger(log, 'embed-server', cfg.embed!.host)(attempt, waited);
+    await waitForServer(cfg.embed.host, cfg.chat.startupTimeoutMs, protocolChoice(cfg.embed.protocol), (attempt, waited) => {
+      waitLogger(log, 'embed server', cfg.embed!.host)(attempt, waited);
     });
-    await beslechten(cfg.embed, 'embed', log);
-    log(`Embedden met ${cfg.embed.model} op ${cfg.embed.host}.`);
+    await resolveEndpoint(cfg.embed, 'embed', log);
+    log(`Embedding with ${cfg.embed.model} at ${cfg.embed.host}.`);
     await embed(cfg, ['warmup']);
-    return status(cfg, { ok: true, message: `Klaar om te embedden met ${cfg.embed.model}` });
+    return status(cfg, { ok: true, message: `Ready to embed with ${cfg.embed.model}` });
   } catch (err) {
     if (!(err instanceof ModelError)) throw err;
     return status(cfg, {
       ok: false,
       message: err.message,
-      hint: err.hint ?? (err.status === null ? onbereikbaarHint(cfg, 'embed') : undefined) ?? null,
+      hint: err.hint ?? (err.status === null ? unreachableHintFor(cfg, 'embed') : undefined) ?? null,
     });
   }
 }
 
-async function probeer(ep: ChatEndpoint, model: string): Promise<void> {
+async function probe(ep: ChatEndpoint, model: string): Promise<void> {
   if (ep.protocol === 'ollama') await ollama.chatProbe(ep.host, model, ep.keepAlive);
   else await openai.chatProbe(ep.host, model);
 }

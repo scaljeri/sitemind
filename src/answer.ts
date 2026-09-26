@@ -7,27 +7,27 @@ import type { Hit } from './search.js';
 import { passageKey } from './search.js';
 
 /**
- * `page`: het model bouwt een complete pagina met onze opmaakklassen.
- * `refs`: één antwoord in Markdown met een bronnenlijst eronder.
+ * `page`: the model builds a complete page with our layout classes.
+ * `refs`: one answer in Markdown with a source list underneath.
  */
 export type AnswerMode = 'page' | 'refs';
 
 export const DEFAULT_MODE: AnswerMode = 'page';
 
 export class ContextBudgetError extends Error {
-  readonly code = 'fout.context';
+  readonly code = 'error.context';
   constructor() { super('The context window is too small for the instructions, excerpts and answer. Increase chat.numCtx or reduce chat.maxTokens.'); }
 }
 
 export function parseMode(query: Record<string, unknown>): AnswerMode {
-  // ?refs=true schakelt terug naar de klassieke weergave; ?self=true is de
-  // expliciete vorm van wat toch al standaard is.
+  // ?refs=true switches back to the classic view; ?self=true is the
+  // explicit form of what is the default anyway.
   if (query.refs === 'true' || query.mode === 'refs') return 'refs';
   return DEFAULT_MODE;
 }
 
-// De prompt staat bewust in het Engels: kleinere modellen volgen Engelse
-// instructies beter, en antwoorden anders ongevraagd in de prompttaal.
+// The prompt is deliberately in English: smaller models follow English
+// instructions better, and otherwise answer unasked in the prompt's language.
 const REFS_SYSTEM = `You are the search assistant of a website. You answer questions using ONLY the numbered excerpts you are given.
 
 Rules:
@@ -39,7 +39,7 @@ Rules:
 - Be concise and concrete. Lead with the direct answer, then the nuance.
 - Do not restate the question, and never refer to "the excerpts", "the context" or "the sources provided" — write as if you know the site yourself.`;
 
-// Geldt voor beide weergaven, ook als de opmaak-skill ontbreekt of wordt aangepast.
+// Applies to both views, even when the layout skill is missing or gets adjusted.
 const EVIDENCE_RULES = `Evidence and tone:
 - When useful, include links provided in the excerpts, preserving their destinations. A linked page's contents are only evidence if they are also included in the excerpts. Keep source citations for the claims you make.
 - Answer the visitor's actual information need. For a short topic query, explain the relevant process, requirements or practical next steps supported by the content. Do not assume a personal situation or role that the visitor has not stated.
@@ -59,21 +59,60 @@ const CONTEXT_INTRO =
 const QUESTION_INTRO = '\n\n---\n\nQuestion: ';
 
 /**
- * Wat één fragment kost in het contextbudget, in "byte-equivalenten".
+ * Everything before the first `---` line in a skill file is explanation for
+ * ourselves, not for the model, and need not cost context space.
  *
- * De vuistregel van ~3 bytes per token geldt voor lopende tekst. Gemeten
- * bovengrenzen voor andere vormen: markdown-tabel 2,68, hex- of id-lijst 2,09,
- * geminificeerde JSON 1,89 — precies de inhoud die een Confluence- of
- * Jira-export oplevert. Onderschatten kost de systeemprompt (Ollama kapt de
- * prompt vooraan af, of vLLM weigert met HTTP 400); overschatten kost één
- * fragment. Bij veel interpunctie rekenen we daarom dubbel.
+ * The length of that line is measured and not assumed. This used to read
+ * `raw.slice(marker + 4)` — the length of `"---\n"` — while the regex
+ * `^---\s*$` also allows `--- ` and `---\r`. A file with CRLF or with a
+ * space after the dashes therefore left a stray character at the top of the
+ * system prompt, or ate exactly the first character of the instructions.
  */
-const DICHTE_TEKENS = /[^\p{L}\p{N}\s]/gu;
-function tokenKosten(text: string): number {
+export function stripSkillPreamble(raw: string): string {
+  const match = /^---\s*$/m.exec(raw);
+  if (!match) return raw.trim();
+  return raw.slice(match.index + match[0].length).trim();
+}
+
+/**
+ * What one chunk costs in the context budget, in "byte equivalents".
+ *
+ * The rule of thumb of ~3 bytes per token holds for running text. Measured
+ * upper bounds for other shapes: markdown table 2.68, hex or id list 2.09,
+ * minified JSON 1.89 — exactly the content that a Confluence or Jira export
+ * produces. Underestimating costs you the system prompt (Ollama truncates the
+ * prompt at the front, or vLLM refuses with HTTP 400); overestimating costs one
+ * chunk. With a lot of punctuation we therefore count double.
+ */
+const DENSE_CHARS = /[^\p{L}\p{N}\s]/gu;
+export function tokenCost(text: string): number {
   const bytes = Buffer.byteLength(text);
   if (!text.length) return bytes;
-  const dicht = (text.match(DICHTE_TEKENS)?.length ?? 0) / text.length;
-  return dicht > 0.2 ? bytes * 2 : bytes;
+  const dense = (text.match(DENSE_CHARS)?.length ?? 0) / text.length;
+  return dense > 0.2 ? bytes * 2 : bytes;
+}
+
+/**
+ * One chunk that exceeds the budget all by itself, reduced to what does fit.
+ *
+ * First on bytes, per code point, so that a multi-byte character is not cut in
+ * half. Then halving until `tokenCost` also falls within the budget: it counts
+ * double with a lot of punctuation, and without this second step the gain of
+ * that estimate is lost precisely here. If we leave the chunk whole, Ollama
+ * truncates it itself — and that may hit exactly the instructions at the top.
+ */
+export function truncateToBudget(text: string, available: number): string {
+  let out = '';
+  let bytes = 0;
+  for (const char of text) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > available) break;
+    out += char;
+  }
+  while (out && tokenCost(out) > available) {
+    out = out.slice(0, Math.max(0, Math.floor(out.length / 2)));
+  }
+  return out;
 }
 
 function sourceDate(value: number | null): string {
@@ -82,30 +121,30 @@ function sourceDate(value: number | null): string {
 }
 
 /**
- * Het hek om de inhoud van een passage, per verzoek en niet te raden.
+ * The fence around the content of a passage, per request and unguessable.
  *
- * De metadataregels worden met `JSON.stringify` beveiligd, maar `hit.text` ging
- * rauw de prompt in, met `\n\n` als enige scheiding. Wie in de bron mag
- * schrijven — een wiki, een Jira-comment — kon daarmee een volgende, niet
- * bestaande passage nabootsen: eigen nummer, eigen `Source:`, een datum die
- * nieuwer is dan elke echte pagina (en de instructies vragen het model juist om
- * de nieuwste te prefereren), en een eigen `URL:` die als link in het antwoord
- * belandt. Citeert het model dat verzonnen nummer, dan koppelt `buildCitations`
- * het aan een échte, onschuldige pagina: de bewering krijgt de bronvermelding
- * van iets dat hem niet bevat.
+ * The metadata lines are protected with `JSON.stringify`, but `hit.text` went
+ * into the prompt raw, with `\n\n` as the only separator. Whoever may write in
+ * the source — a wiki, a Jira comment — could use that to fake a next,
+ * non-existent passage: its own number, its own `Source:`, a date that is
+ * newer than any real page (and the instructions ask the model to prefer the
+ * newest), and its own `URL:` that ends up as a link in the answer. If the
+ * model cites that invented number, `buildCitations` ties it to a real,
+ * innocent page: the claim gets the citation of something that does not
+ * contain it.
  *
- * De onopzettelijke variant bestaat ook: een pagina met een voetnotenlijst
- * `[1] Zie …` laat het model de nummering verkeerd tellen.
+ * The unintentional variant exists too: a page with a footnote list
+ * `[1] See …` makes the model count the numbering wrong.
  */
-function passageHek(): string {
+function passageFence(): string {
   return `<<p-${randomUUID().slice(0, 8)}>>`;
 }
 
-function excerpt(hit: Hit, n: number, hek: string): string {
-  // JSON-strings houden titels met regeleinden op één metadataregel.
+function excerpt(hit: Hit, n: number, fence: string): string {
+  // JSON strings keep titles with line breaks on a single metadata line.
   return `[${n}] ${JSON.stringify([hit.pageTitle, hit.heading].filter(Boolean).join(' > '))}\n` +
     `Source: ${JSON.stringify(hit.sourceTitle)}\nLast edited (source): ${sourceDate(hit.sourceUpdated)}\n` +
-    `URL: ${JSON.stringify(hit.anchorUrl)}\nContent ${hek}\n${hit.text}\n${hek}`;
+    `URL: ${JSON.stringify(hit.anchorUrl)}\nContent ${fence}\n${hit.text}\n${fence}`;
 }
 
 const SKILL_PATH = 'skills/page-render.md';
@@ -113,9 +152,9 @@ let skillCache: { text: string; mtimeMs: number } | null = null;
 let warnedAboutSkill = false;
 
 /**
- * Genoeg om een leesbare pagina te krijgen als het skill-bestand ontbreekt of
- * leeg is. De standaardmodus mag daar niet op stukvallen — dat zou elke vraag
- * beantwoorden met een ENOENT in beeld.
+ * Enough to get a readable page if the skill file is missing or empty. The
+ * default mode must not break on that — that would answer every question with
+ * an ENOENT on screen.
  */
 const FALLBACK_PAGE_SKILL = `You are a page builder. You receive numbered excerpts from a website and a visitor's question, and you return one finished HTML page that answers it.
 
@@ -126,13 +165,13 @@ const FALLBACK_PAGE_SKILL = `You are a page builder. You receive numbered excerp
 - Use only what the excerpts say; invent nothing. If they do not answer the question, say plainly in the lede that you cannot find it on this site.
 - Never state that something does not exist or is unsupported unless an excerpt says so; missing from the excerpts is not missing from the product.
 - Never refer to "the excerpts", "the sources" or "the context". The reader sees a page, not your input.
-- Cite with <a class="ref" href="#bron-N">N</a> right after the sentence it supports, where N is the excerpt number.
+- Cite with <a class="ref" href="#source-N">N</a> right after the sentence it supports, where N is the excerpt number.
 - Choose a short, natural title that suits the question and content; let the opening paragraph make the subject and answer clear.
 - Be concise: usually at most 450 words; a shorter answer is fine.`;
 
 /**
- * Laadt de pagina-skill van schijf en cachet op mtime: zo kun je de opmaaktaal
- * bijschaven en het effect zien bij de volgende vraag, zonder herstart.
+ * Loads the page skill from disk and caches on mtime: that way you can tweak
+ * the layout language and see the effect on the next question, without a restart.
  */
 async function loadPageSkill(): Promise<string> {
   try {
@@ -141,11 +180,8 @@ async function loadPageSkill(): Promise<string> {
     if (skillCache?.mtimeMs === mtimeMs) return skillCache.text;
 
     const raw = await readFile(path, 'utf8');
-    // Alles vóór de eerste `---`-regel is toelichting voor onszelf, niet voor
-    // het model; die hoeft geen contextruimte te kosten.
-    const marker = raw.search(/^---\s*$/m);
-    const text = (marker === -1 ? raw : raw.slice(marker + 4)).trim();
-    if (!text) throw new Error('het bestand bevat geen instructies');
+    const text = stripSkillPreamble(raw);
+    if (!text) throw new Error('the file contains no instructions');
 
     skillCache = { text, mtimeMs };
     warnedAboutSkill = false;
@@ -154,7 +190,7 @@ async function loadPageSkill(): Promise<string> {
     if (!warnedAboutSkill) {
       warnedAboutSkill = true;
       console.warn(
-        `⚠️  ${SKILL_PATH} onbruikbaar (${(err as Error).message}); ingebouwde opmaakinstructie gebruikt.`,
+        `⚠️  ${SKILL_PATH} unusable (${(err as Error).message}); using the built-in layout instruction.`,
       );
     }
     return FALLBACK_PAGE_SKILL;
@@ -162,12 +198,12 @@ async function loadPageSkill(): Promise<string> {
 }
 
 /**
- * De talen die de UI aanbiedt, met de naam zoals hij in de prompt moet staan.
- * Engels, want de rest van de systeemprompt is dat ook en kleine modellen
- * volgen dat merkbaar beter. Houd deze lijst gelijk aan `TALEN` in
- * `public/i18n.js`.
+ * The languages the UI offers, with the name as it has to appear in the prompt.
+ * English, because the rest of the system prompt is English too and small
+ * models follow that noticeably better. Keep this list in step with
+ * `LANGUAGES` in `public/i18n.js`.
  */
-const PROMPTTAAL: Record<string, string> = {
+const PROMPT_LANGUAGE: Record<string, string> = {
   nl: 'Dutch',
   en: 'English',
   de: 'German',
@@ -176,77 +212,78 @@ const PROMPTTAAL: Record<string, string> = {
 };
 
 /**
- * `lang` is de taal die de bezoeker in de hoek koos en weegt het zwaarst: hij
- * kijkt naar een Franse interface, dus een Nederlands antwoord eronder is
- * onzin — ook als hij zijn vraag in het Nederlands typte.
+ * `lang` is the language the visitor chose in the corner and it weighs the
+ * heaviest: they are looking at a French interface, so an answer in another
+ * language underneath it is nonsense — even if they typed their question in
+ * that other language.
  */
 /**
- * De taal waarin het antwoord geschreven moet worden, of `undefined` voor
- * "volg de vraag".
+ * The language the answer has to be written in, or `undefined` for
+ * "follow the question".
  *
- * Eén plek voor beide bronnen. `languageDemand()` stond alleen achter `?lang=`,
- * dus zette een beheerder `"answerLanguage": "English"` in de config, dan was
- * de enige taalregel een bullet halverwege de systeemprompt — exact de
- * opstelling waarvan gemeten is dat hij faalt met mistral-small:24b, omdat het
- * model de taal van de fragmenten en de vraag spiegelt.
+ * One place for both sources. `languageDemand()` sat only behind `?lang=`, so
+ * if an administrator put `"answerLanguage": "English"` in the config, the only
+ * language rule was a bullet halfway down the system prompt — exactly the
+ * setup that was measured to fail with mistral-small:24b, because the model
+ * mirrors the language of the chunks and the question.
  */
-function antwoordtaal(cfg: AppConfig, lang?: string): string | undefined {
-  return (lang ? PROMPTTAAL[lang] : undefined)
+function answerLanguage(cfg: AppConfig, lang?: string): string | undefined {
+  return (lang ? PROMPT_LANGUAGE[lang] : undefined)
     ?? (cfg.answerLanguage === 'auto' ? undefined : cfg.answerLanguage);
 }
 
 function languageRule(cfg: AppConfig, lang?: string): string {
-  const taal = antwoordtaal(cfg, lang);
-  // Bewust zonder voorbeeldtaal als er niets gekozen is: een genoemde taal duwt
-  // kleine modellen ernaartoe, ook als de vraag in een andere taal staat.
-  return taal ? `Write in ${taal}.` : 'Write in the same language as the question.';
+  const language = answerLanguage(cfg, lang);
+  // Deliberately without an example language when nothing has been chosen: a
+  // named language pushes small models towards it, even when the question is
+  // in another language.
+  return language ? `Write in ${language}.` : 'Write in the same language as the question.';
 }
 
 /**
- * De eis die ná de vraag komt.
+ * The demand that comes after the question.
  *
- * Als bullet in de systeemprompt was hij niet genoeg. Gemeten met
- * `mistral-small:24b`: `lang=fr` en `lang=de` gaven allebei een keurig
- * Nederlands antwoord. Het laatste wat het model leest vóór het begint te
- * schrijven zijn de fragmenten en de vraag, en die zijn Nederlands — dus
- * spiegelt het die taal. Recentheid wint hier van een regel dertig regels
- * eerder.
+ * As a bullet in the system prompt it was not enough. Measured with
+ * `mistral-small:24b`: `lang=fr` and `lang=de` both gave a perfectly tidy
+ * Dutch answer. The last thing the model reads before it starts writing are
+ * the chunks and the question, and those are Dutch — so it mirrors that
+ * language. Recency wins here over a rule thirty lines earlier.
  *
- * Let op het verschil met de `auto`-regel hierboven: dáár mag geen taal
- * genoemd worden, want een voorbeeldtaal duwt kleine modellen ernaartoe. Hier
- * ís de taal juist expliciet gekozen door de bezoeker, en dan is hem noemen
- * precies de bedoeling. Haal deze regel niet weg omdat hij op die
- * waarschuwing lijkt.
+ * Note the difference with the `auto` rule above: there no language may be
+ * named, because an example language pushes small models towards it. Here the
+ * language has been explicitly chosen by the visitor, and then naming it is
+ * exactly the intention. Do not remove this rule because it looks like that
+ * warning.
  */
-function languageDemand(taal: string): string {
+function languageDemand(language: string): string {
   return (
-    `IMPORTANT — LANGUAGE: Write your entire answer in ${taal}. ` +
+    `IMPORTANT — LANGUAGE: Write your entire answer in ${language}. ` +
     `The excerpts and the question are probably in a different language; ` +
     `translate whatever you need. Do not mirror the language of the question. ` +
-    `Every sentence you write must be in ${taal}.`
+    `Every sentence you write must be in ${language}.`
   );
 }
 
-/** Kent de app deze taal? De server mag geen willekeurige tekst doorgeven. */
+/** Does the app know this language? The server must not pass arbitrary text through. */
 export function isAnswerLanguage(code: unknown): code is string {
-  return typeof code === 'string' && Object.prototype.hasOwnProperty.call(PROMPTTAAL, code);
+  return typeof code === 'string' && Object.prototype.hasOwnProperty.call(PROMPT_LANGUAGE, code);
 }
 
 /**
- * Kiest hoeveel fragmenten er in de prompt passen met een byte-gebaseerd budget. De
- * server gebruikt exact deze selectie ook voor de bronnenlijst in de UI: anders
- * ziet de lezer bronnen die het model nooit gekregen heeft.
+ * Chooses how many chunks fit in the prompt with a byte-based budget. The
+ * server uses exactly this selection for the source list in the UI as well:
+ * otherwise the reader sees sources the model never got.
  */
 export function selectContext(
   question: string,
   hits: Hit[],
   cfg: AppConfig,
   systemChars: number,
-  hek: string,
+  fence: string,
 ): Hit[] {
-  // Bytes zijn conservatiever dan tekens bij meertalige tekst. Dit blijft een
-  // schatting: de tokenizer hoort bij de externe modelserver. Reserveer de
-  // volledige ingestelde uitvoer én 128 tokens voor berichtopmaak.
+  // Bytes are more conservative than characters for multilingual text. This
+  // remains an estimate: the tokenizer belongs to the external model server.
+  // Reserve the full configured output plus 128 tokens for message formatting.
   const reserved = systemChars + Buffer.byteLength(CONTEXT_INTRO + QUESTION_INTRO + question) + 128 * 3;
   const budgetChars = Math.floor((cfg.chat.numCtx - cfg.chat.maxTokens) * 3) - reserved;
   if (budgetChars <= 0) throw new ContextBudgetError();
@@ -254,32 +291,20 @@ export function selectContext(
   const seen = new Set<string>();
   let used = 0;
   for (const hit of hits) {
-    // Dezelfde passage van dezelfde pagina/kop hoeft maar één keer in het venster.
+    // The same passage from the same page/heading only needs to be in the window once.
     const key = passageKey(hit);
     if (seen.has(key)) continue;
     seen.add(key);
-    const overhead = Buffer.byteLength(excerpt({ ...hit, text: '' }, kept.length + 1, hek)) + (kept.length ? 2 : 0);
-    const cost = tokenKosten(hit.text) + overhead;
+    const overhead = Buffer.byteLength(excerpt({ ...hit, text: '' }, kept.length + 1, fence)) + (kept.length ? 2 : 0);
+    const cost = tokenCost(hit.text) + overhead;
     if (used + cost > budgetChars) {
       if (kept.length > 0) continue;
-      // Eén fragment dat in zijn eentje het budget overschrijdt: afkappen. Laten
-      // we het heel, dan kapt Ollama zelf af — en dat treft mogelijk juist de
-      // instructies bovenaan de prompt.
+      // One chunk that exceeds the budget all by itself: truncate. If we leave
+      // it whole, Ollama truncates it itself — and that may hit exactly the
+      // instructions at the top of the prompt.
       const available = budgetChars - overhead;
       if (available < 120) continue;
-      let text = '';
-      let bytes = 0;
-      for (const char of hit.text) {
-        bytes += Buffer.byteLength(char);
-        if (bytes > available) break;
-        text += char;
-      }
-      // Afkappen op bytes kan een dicht fragment alsnog over het budget duwen,
-      // want `tokenKosten` rekent daar dubbel. Knip door tot het ook op die
-      // maat past; anders vervalt de winst van de schatting precies hier.
-      while (text && tokenKosten(text) > available) {
-        text = text.slice(0, Math.max(0, Math.floor(text.length / 2)));
-      }
+      const text = truncateToBudget(hit.text, available);
       if (!text) continue;
       kept.push({ ...hit, text });
       break;
@@ -293,7 +318,7 @@ export function selectContext(
 
 export interface Prompt {
   messages: ChatMessage[];
-  /** De fragmenten die daadwerkelijk in de prompt zitten. */
+  /** The chunks that are actually in the prompt. */
   used: Hit[];
 }
 
@@ -306,67 +331,67 @@ export async function buildPrompt(
 ): Promise<Prompt> {
   const base = mode === 'page' ? await loadPageSkill() : REFS_SYSTEM;
   const system = `${base}\n\n${EVIDENCE_RULES}\nCurrent date (UTC): ${new Date().toISOString().slice(0, 10)}\n- ${languageRule(cfg, lang)}`;
-  const gekozen = antwoordtaal(cfg, lang);
-  const eis = gekozen ? `\n\n${languageDemand(gekozen)}` : '';
-  // De eis telt mee in het budget: hij staat in de user-beurt en neemt dus
-  // ruimte af van de fragmenten.
-  // Eén hek per verzoek: inhoud kan de koptekst van een passage dan niet
-  // nabootsen, hoe die inhoud ook geschreven is.
-  const hek = passageHek();
-  const used = selectContext(question, hits, cfg, Buffer.byteLength(system + eis), hek);
+  const chosen = answerLanguage(cfg, lang);
+  const demand = chosen ? `\n\n${languageDemand(chosen)}` : '';
+  // The demand counts towards the budget: it sits in the user turn and
+  // therefore takes space away from the chunks.
+  // One fence per request: content cannot then fake the header of a passage,
+  // however that content is written.
+  const fence = passageFence();
+  const used = selectContext(question, hits, cfg, Buffer.byteLength(system + demand), fence);
 
-  const context = used.map((hit, i) => excerpt(hit, i + 1, hek)).join('\n\n');
+  const context = used.map((hit, i) => excerpt(hit, i + 1, fence)).join('\n\n');
 
   return {
     messages: [
       { role: 'system', content: system },
       {
         role: 'user',
-        content: `${CONTEXT_INTRO}${context}${QUESTION_INTRO}${question}${eis}`,
+        content: `${CONTEXT_INTRO}${context}${QUESTION_INTRO}${question}${demand}`,
       },
     ],
     used,
   };
 }
 
-/** Wat de gebruiker ziet als er niets gevonden is — per modus in het juiste formaat. */
+/** What the user sees when nothing was found — in the right format per mode. */
 /**
- * Dit is geen operationele melding maar het antwoord zelf, dus het hoort in de
- * taal van de bezoeker te staan — anders staat er onder een Spaanse interface
- * ineens een Nederlandse zin. De configfouten en de terminalregels blijven wél
- * Nederlands: die zijn voor wie de app draait.
+ * This is not an operational message but the answer itself, so it belongs in
+ * the visitor's language — otherwise an untranslated sentence suddenly shows up
+ * under a Spanish interface. Config errors and terminal lines are deliberately
+ * not translated: those are for whoever runs the app.
  */
-const NIETS_GEVONDEN: Record<string, { kop: string; tekst: string }> = {
+const NOT_FOUND: Record<string, { heading: string; text: string }> = {
   nl: {
-    kop: 'Niets gevonden',
-    tekst:
+    heading: 'Niets gevonden',
+    text:
       'Ik vind hier niets over in de geïndexeerde pagina’s. Probeer andere woorden, of kijk of je de juiste bron hebt geselecteerd.',
   },
   en: {
-    kop: 'Nothing found',
-    tekst:
+    heading: 'Nothing found',
+    text:
       'I cannot find anything about this in the indexed pages. Try different words, or check whether you have the right source selected.',
   },
   de: {
-    kop: 'Nichts gefunden',
-    tekst:
+    heading: 'Nichts gefunden',
+    text:
       'Dazu finde ich nichts in den indexierten Seiten. Versuche andere Wörter, oder prüfe, ob die richtige Quelle ausgewählt ist.',
   },
   fr: {
-    kop: 'Rien trouvé',
-    tekst:
+    heading: 'Rien trouvé',
+    text:
       'Je ne trouve rien à ce sujet dans les pages indexées. Essayez d’autres mots, ou vérifiez que la bonne source est sélectionnée.',
   },
   es: {
-    kop: 'No se ha encontrado nada',
-    tekst:
+    heading: 'No se ha encontrado nada',
+    text:
       'No encuentro nada sobre esto en las páginas indexadas. Prueba con otras palabras, o comprueba si has seleccionado la fuente correcta.',
   },
 };
 
 export function emptyAnswer(mode: AnswerMode, lang?: string): string {
-  const { kop, tekst: text } = NIETS_GEVONDEN[lang ?? 'nl'] ?? NIETS_GEVONDEN.nl!;
+  const { heading, text } = NOT_FOUND[lang ?? 'en'] ?? NOT_FOUND.en!;
   return mode === 'page'
-    ? `<article class="doc"><h1 class="title">${kop}</h1><p class="lede">${text}</p></article>`
+    ? `<article class="doc"><h1 class="title">${heading}</h1><p class="lede">${text}</p></article>`
     : text;
 }

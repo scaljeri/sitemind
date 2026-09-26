@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { ingestItem } from '../src/ingest.js';
-import { leesItems } from '../src/upload.js';
+import { readItems } from '../src/upload.js';
+import { countItems, newSeen, parseJsonItems, readOneFile } from '../scripts/upload.js';
 import { extractPage, ExtractionError } from '../src/extract.js';
 import { search } from '../src/search.js';
 import { embedDocuments } from '../src/embed-batcher.js';
@@ -33,7 +34,7 @@ async function fidelity() {
       ['quote', 'html', `<blockquote>${pre}</blockquote>`],
       ['list', 'html', `<ul><li><p>Example:</p>${pre}</li></ul>`],
     ]) {
-      const item = leesItems({ id, url: `https://example.test/${id}`, title: 'Code', format, body }).items[0]!;
+      const item = readItems({ id, url: `https://example.test/${id}`, title: 'Code', format, body }).items[0]!;
       assert.equal((await ingestItem(item, 'a', cfg, store)).status, 'new');
       const chunks = [...store.getChunks(store.keywordSearch('Code', 1000).map(h => h.id)).values()]
         .filter(c => c.url === item.url).sort((a, b) => a.id - b.id);
@@ -47,7 +48,7 @@ async function fidelity() {
       ['<tbody><tr><td rowspan="0">Admin</td><td>Read</td></tr><tr><td>Write</td></tr></tbody><tbody><tr><td>User</td><td>Read</td></tr></tbody>', '| User | Read |'],
     ];
     for (const [html, expected] of tables) {
-      const item = leesItems({ id: 'table', url: 'https://example.test/table', title: 'Matrix', format: 'html', body: `<table>${html}</table>` }).items[0]!;
+      const item = readItems({ id: 'table', url: 'https://example.test/table', title: 'Matrix', format: 'html', body: `<table>${html}</table>` }).items[0]!;
       await ingestItem(item, 'a', { ...cfg, chunk: { ...cfg.chunk, targetChars: 1400 } }, store);
       const text = [...store.getChunks(store.keywordSearch('Matrix', 100).map(h => h.id)).values()].map(c => c.text).join('\n');
       assert(text.includes(expected!), text);
@@ -79,7 +80,7 @@ async function retrieval() {
         assert.deepEqual(limits, [60, 120]);
         assert.equal((await search('onboarding', { ...cfg, embed }, store, new Set(['missing']))).length, 0);
       }
-      // Het budget blijft begrensd, ook als alle kandidaten redundant zijn.
+      // The budget stays bounded, even when every candidate is redundant.
       const repeated = original('onboarding', null, 1, '', null);
       limits.length = 0;
       store.searchCandidates = (...args) => {
@@ -161,7 +162,7 @@ async function vectorCache() {
           assert(reader.vectorCacheStats().bytes <= 8192);
         }
       }
-      // Externe schrijver: alleen die pagina moet vernieuwd worden; nooit oude vectoren tonen.
+      // An outside writer: only that page may be refreshed; never show old vectors.
       store.removePage({ source: 'a', externalId: '0' });
       assert(reader.vectorSearch(query, 100, 'test', new Set(['a'])).every(h => h.id > 16));
     } finally { reader.close(); }
@@ -184,11 +185,10 @@ async function vectorCache() {
 async function streamingInput() {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-stream-input-'));
   try {
-    // Zelfde standalone script, alleen de CLI-entrypoint vervangen door exports.
-    const source = readFileSync(new URL('../scripts/upload.js', import.meta.url), 'utf8');
-    const module = join(dir, 'reader.mjs');
-    writeFileSync(module, source.slice(0, source.lastIndexOf('\nmain()')) + '\nexport {parseJsonItems,countItems,readOneFile,newSeen};\n');
-    const { parseJsonItems, countItems, readOneFile, newSeen } = await import(pathToFileURL(module).href);
+    // Imported directly. This used to hold a copy of the script with the last
+    // lines cut off and exports bolted on, because `main()` would otherwise run
+    // on import. That copy drifted away from the original with every change to
+    // the end of the file.
     const values = [{ id: '1', body: 'Nested ] },{ \\" 😀', array: [null, { x: '\n\t' }] }, null, true, false, 1e-5, 'é😀', [], {}];
     for (const value of [values, values[0], false, 1, 'x', []]) {
       const json = JSON.stringify(value);
@@ -204,15 +204,15 @@ async function streamingInput() {
     }
     const oversized = [];
     for await (const frame of parseJsonItems(['[' + JSON.stringify('x'.repeat(1000)) + ',{}]'], 64)) oversized.push(frame);
-    assert.match(oversized[0].error, /exceeds/);
-    assert.deepEqual(oversized[1].value, {});
+    assert.match(oversized[0]!.error!, /exceeds/);
+    assert.deepEqual(oversized[1]!.value, {});
     let reads = 0, closed = false;
     async function* chunks() {
       try { reads++; yield '[{"id":1},'; reads++; yield '{"id":2}]'; } finally { closed = true; }
     }
     const iterator = parseJsonItems(chunks());
-    assert.deepEqual((await iterator.next()).value.value, { id: 1 });
-    assert.equal(reads, 1); // de tweede invoerbuffer is nog niet opgevraagd
+    assert.deepEqual((await iterator.next()).value!.value, { id: 1 });
+    assert.equal(reads, 1); // the second input buffer has not been asked for yet
     await iterator.return(); assert(closed);
 
     const file = join(dir, 'items.json'), bad = join(dir, 'bad.json');
@@ -230,16 +230,16 @@ async function streamingInput() {
     assert.equal(count, 10000);
     const rejected = [];
     for await (const entry of readOneFile(bad, dir, newSeen(), errors.get(bad))) rejected.push(entry);
-    assert.equal(rejected.length, 1); assert(rejected[0].reason); assert(!rejected[0].item);
+    assert.equal(rejected.length, 1); assert(rejected[0]!.reason); assert(!rejected[0]!.item);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 const cases: [string, () => Promise<void>][] = [
-  ['1: code blijft intact tot in opslag; tabelspans behouden kolomrelaties en grenzen', fidelity],
-  ['2: unieke kandidaten worden aangevuld, recente content wint en het budget blijft begrensd', retrieval],
-  ['3: na een gesplitste batch stopt de laatste annulering het model en kan volgend werk starten', splitCancellation],
-  ['4: begrensde broncache en exacte zoekresultaten, inclusief invalidatie en vroeg annuleren', vectorCache],
-  ['5: JSON-invoer streamt met exacte telling, backpressure, Unicode en foutisolatie', streamingInput],
+  ['1: code stays intact all the way into storage; table spans keep column relations and limits', fidelity],
+  ['2: unique candidates are topped up, recent content wins and the budget stays bounded', retrieval],
+  ['3: after a split batch the last cancellation stops the model and the next work can start', splitCancellation],
+  ['4: a bounded vector cache and exact search results, including invalidation and early cancellation', vectorCache],
+  ['5: JSON input streams with an exact count, backpressure, Unicode and error isolation', streamingInput],
 ];
 export async function testDeepFixes(check: Check, only?: number) {
   for (const [i, [name, work]] of cases.entries()) {

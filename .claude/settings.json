@@ -13,5 +13,10 @@
       "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --force-device-scale-factor=2 --window-size=900,1100 --screenshot=/private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/na2.png --allow-file-access-from-files /private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/fixture.html)",
       "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --virtual-time-budget=2000 --dump-dom --allow-file-access-from-files /private/tmp/claude-501/-Users-luca-dev-ai-site/14deece7-02c9-41d2-b827-150bb9f14904/scratchpad/klik.html)"
     ]
+  },
+  "enabledPlugins": {
+    "feature-dev@claude-plugins-official": true,
+    "github@claude-plugins-official": true,
+    "playwright@claude-plugins-official": true
   }
 }

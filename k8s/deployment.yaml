@@ -1,38 +1,38 @@
-# SiteMind in Kubernetes — voorbeeld, geen sjabloon.
+# SiteMind in Kubernetes — an example, not a template.
 #
-# Pas vóór `kubectl apply` minstens aan: het image, de twee modelhosts, het
-# token in het Secret, de PVC-grootte en de storageClassName.
+# Before `kubectl apply`, adapt at least: the image, the two model hosts, the
+# token in the Secret, the PVC size and the storageClassName.
 #
 #   kubectl apply -f k8s/deployment.yaml
 #   node scripts/upload.js --source <id> ./export --url http://<host>:4173 --token …
 #
-# Vier dingen die niet toevallig zo staan:
+# Four things that are not the way they are by accident:
 #
-# 1. `replicas: 1` en `strategy: Recreate`. De index is SQLite met WAL op één
-#    ReadWriteOnce-volume; dat verdraagt precies één schrijver. Een tweede pod
-#    op hetzelfde volume is geen schaalvergroting maar corruptie, en een
-#    RollingUpdate blijft hangen omdat de nieuwe pod het volume niet krijgt
-#    zolang de oude het vasthoudt.
+# 1. `replicas: 1` and `strategy: Recreate`. The index is SQLite with WAL on one
+#    ReadWriteOnce volume; that tolerates exactly one writer. A second pod on the
+#    same volume is not scaling up but corruption, and a RollingUpdate hangs
+#    because the new pod does not get the volume as long as the old one holds it.
 #
-# 2. `fsGroup: 10001`. Het image draait als uid 10001 (`sitemind`) met gid 999;
-#    de PVC wordt door de kubelet aan de fsGroup gegeven en de container krijgt
-#    die groep erbij. Zonder fsGroup is /data van root en start de app met
+# 2. `fsGroup: 10001`. The image runs as uid 10001 (`sitemind`) with gid 999; the
+#    PVC is handed to the fsGroup by the kubelet and the container gets that group
+#    added. Without fsGroup, /data is owned by root and the app starts with
 #    `SQLITE_CANTOPEN`.
 #
-# 3. `/data` en niets anders. Het image zet `SITEMIND_DB_PATH=/data/index.db`,
-#    dus de config hoeft niet mee de container in: één volumeMount volstaat.
-#    De drie bestanden (index.db, -wal, -shm) leven daar samen; kopieer nooit
-#    alleen de eerste terwijl de pod draait.
+# 3. `/data` and nothing else. The image sets `SITEMIND_DB_PATH=/data/index.db`,
+#    so the config does not have to come into the container: one volumeMount is
+#    enough. The three files (index.db, -wal, -shm) live there together; never
+#    copy only the first one while the pod is running.
 #
-# 4. `terminationGracePeriodSeconds: 30`. Bij SIGTERM sluit de app de store en
-#    checkt de WAL in (gemeten: exit 0 binnen een seconde). Zet dit niet op
-#    nul: dan blijft de WAL staan en wordt hij bij de volgende start pas
-#    verwerkt — dat werkt, maar een half gekopieerde backup niet.
+# 4. `terminationGracePeriodSeconds: 30`. On SIGTERM the app closes the store and
+#    checkpoints the WAL (measured: exit 0 within a second). Do not set this to
+#    zero: the WAL then stays behind and is only processed at the next startup —
+#    that works, but a half-copied backup does not.
 #
-# Let op: de app kent alleen toegangscontrole op het schríjven (het token).
-# Lezen is open voor wie de poort bereikt, en een antwoord citeert alles wat
-# geïndexeerd is. Houd de Service dus ClusterIP en zet er een Ingress met
-# authenticatie voor, of een NetworkPolicy — niet een LoadBalancer.
+# Note: the app only has access control on *writing* (the token). Reading is open
+# to whoever reaches the port, and an answer cites everything that is indexed. So
+# keep the Service ClusterIP and put an Ingress with authentication in front of
+# it, or a NetworkPolicy — not a LoadBalancer. The same goes for the MCP token:
+# whoever has it searches the whole index.
 ---
 apiVersion: v1
 kind: Secret
@@ -40,8 +40,11 @@ metadata:
   name: sitemind
 type: Opaque
 stringData:
-  # Zonder dit token bestáán de upload-routes niet; zie de Dockerfile.
-  SITEMIND_ACCESS_TOKEN: vervang-mij-door-een-lang-willekeurig-token
+  # Without this token the upload routes do not exist; see the Dockerfile.
+  SITEMIND_ACCESS_TOKEN: replace-me-with-a-long-random-token
+  # And without this token /mcp does not exist. Deliberately a *different* token:
+  # MCP only reads, and whoever only reads should not hold a key that also writes.
+  SITEMIND_MCP_TOKEN: replace-me-too-with-a-different-long-token
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -52,8 +55,8 @@ spec:
   # storageClassName: standard
   resources:
     requests:
-      # Grofweg: 1024 dimensies × 4 bytes ≈ 4 KB vector per fragment, plus de
-      # tekst en FTS5. Gemeten: 800.000 fragmenten ≈ 3,7 GB.
+      # Roughly: 1024 dimensions × 4 bytes ≈ 4 KB of vector per chunk, plus the
+      # text and FTS5. Measured: 800,000 chunks ≈ 3.7 GB.
       storage: 10Gi
 ---
 apiVersion: apps/v1
@@ -78,14 +81,16 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: sitemind
-          image: sitemind:latest   # vervang door je registry-pad en een vaste tag
+          image: sitemind:latest   # replace with your registry path and a fixed tag
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 4173
+            # - name: machine
+            #   containerPort: 8000
           env:
-            # De modelservers. Het image zet zelf al SITEMIND_HOST=0.0.0.0 en
-            # SITEMIND_DB_PATH=/data/index.db.
+            # The model servers. The image already sets SITEMIND_HOST=0.0.0.0 and
+            # SITEMIND_DB_PATH=/data/index.db itself.
             - name: SITEMIND_CHAT_HOST
               value: http://vllm.models.svc:8000
             - name: SITEMIND_EMBED_HOST
@@ -93,31 +98,40 @@ spec:
             - name: SITEMIND_ACCESS_TOKEN
               valueFrom:
                 secretKeyRef: { name: sitemind, key: SITEMIND_ACCESS_TOKEN }
+            - name: SITEMIND_MCP_TOKEN
+              valueFrom:
+                secretKeyRef: { name: sitemind, key: SITEMIND_MCP_TOKEN }
+            # Set this variable to move /mcp and /api/upload/* to a port of their
+            # own, so a NetworkPolicy can shield them without touching the site.
+            # If you do, also uncomment the two `machine` ports below and in the
+            # Service.
+            # - name: SITEMIND_MCP_PORT
+            #   value: "8000"
           volumeMounts:
             - name: data
               mountPath: /data
-          # /api/status geeft altijd 200 en zet de modelstatus in de body. Dat is
-          # hier de bedoeling: een modelserver die even weg is mag de pod niet in
-          # een herstartlus brengen — de app probeert zelf elke 15 s opnieuw.
+          # /api/status always returns 200 and puts the model status in the body.
+          # That is intentional here: a model server that is briefly away must not
+          # push the pod into a restart loop — the app retries every 15 s itself.
           readinessProbe:
             httpGet: { path: /api/status, port: http }
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet: { path: /api/status, port: http }
-            # Ruim, maar niet omdat de app traag antwoordt: `listen()` gaat
-            # vóór het verbinden met de modelserver, dus /api/status reageert
-            # meteen. De marge is er voor een trage eerste start van de
-            # zoekworker op een grote index.
+            # Generous, but not because the app answers slowly: `listen()` comes
+            # before connecting to the model server, so /api/status responds
+            # immediately. The margin is there for a slow first start of the
+            # search worker on a large index.
             initialDelaySeconds: 60
             periodSeconds: 30
             timeoutSeconds: 5
           resources:
             requests:
               cpu: 500m
-              # De zoekworker houdt de vectoren in het geheugen tot
-              # search.vectorCacheMiB (standaard 512) — tel dat op bij de
-              # basis van Node en de SQLite-cache.
+              # The search worker keeps the vectors in memory up to
+              # search.vectorCacheMiB (512 by default) — add that to Node's
+              # baseline and the SQLite cache.
               memory: 1Gi
             limits:
               memory: 2Gi
@@ -137,3 +151,6 @@ spec:
     - name: http
       port: 4173
       targetPort: http
+    # - name: machine
+    #   port: 8000
+    #   targetPort: machine

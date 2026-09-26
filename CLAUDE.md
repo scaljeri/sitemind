@@ -1,852 +1,1045 @@
-# SiteMind — werkafspraken en valkuilen
+# SiteMind — working agreements and pitfalls
 
-Lees dit voordat je iets wijzigt. Het staat vol met dingen die niet uit de code
-blijken en die tijdens de bouw echt zijn misgegaan.
+Read this before you change anything. It is full of things that are not visible
+in the code and that really did go wrong while this was being built.
 
-## Wat de app is
+## What the app is
 
-**De app haalt geen inhoud op — hij ontvángt.** Een script pusht pagina's naar
-`POST /api/upload/<bron>`; de app extraheert, hakt, embedt, slaat op en
-beantwoordt vragen met bronvermelding. De modellen draaien lokaal (Ollama) of op
-een OpenAI-compatibele server; geen externe API's.
+**The app does not fetch content — it receives it.** A script pushes pages to
+`POST /api/upload/<source>`; the app extracts, chunks, embeds, stores, and
+answers questions with source citations. The models run locally (Ollama) or on
+an OpenAI-compatible server; no external APIs.
 
 ```
-script → POST /api/upload/<bron> → extract → chunk → embed → SQLite
-                                                               ↓
-vraag → embed → BM25 + cosine → RRF → leeftijd → topK → LLM → pagina of antwoord
+script → POST /api/upload/<source> → extract → chunk → embed → SQLite
+                                                                 ↓
+question → embed → BM25 + cosine → RRF → recency → topK → LLM → page or answer
 ```
 
-De bronnen staan in `sitemind.config.json` als `sources[]`, en meer dan
-`{ "id", "title" }` is dat niet: waar de inhoud vandaan komt, weet alleen het
-script dat pusht.
+The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
+more than `{ "id", "title" }`: where the content comes from is known only to the
+script that pushes it.
 
-Zie `README.md` voor de configuratie en `OLLAMA.md` voor de modellen.
+See `README.md` for the configuration and `OLLAMA.md` for the models.
 
-## Draaien en testen
+## Running and testing
 
 ```bash
-npm start          # alleen de server; er wordt niets geïndexeerd bij het opstarten
-npm test           # regressie- en HTTP-integratietests met lokale modelstubs
+npm start          # the server only; nothing is indexed at startup
+npm test           # regression and HTTP integration tests with local model stubs
 npm run typecheck
 
-node scripts/upload.js --source jira ./export   # uploadt klaargezette items
+node scripts/upload.js --source jira ./export   # uploads prepared items
 ```
 
-**Altijd `npm test` én `npm run typecheck` vóór je klaar zegt.** Elke test dekt
-een bug af die er echt in heeft gezeten; ze zijn niet decoratief.
-
-**De typecheck ziet geen dode code, en die kost hier het meest.** In `indexer.ts`
-stonden twee variabelen die wel werden gelezen maar nooit toegekend; `tsc` keurt
-dat goed, en het gevolg — elke bron toonde zijn kale sleutel als label — was
-alleen aan de draaiende app te zien. Dezelfde klasse fout kwam terug bij het
-hernoemen naar `sources`: `state` in `app.js` had twee keer een sleutel
-`sources` (de verwijzingen van het antwoord én het bronfilter), en de laatste
-won — `ask()` wiste je filter vier regels nadat hij hem gezet had. Voeg je een
-variabele toe die een beslissing verderop voedt, schrijf dan meteen de test die
-die beslissing vastlegt.
-
-**Node 24 of nieuwer is een harde eis, geen aanbeveling.** `node:sqlite` zat tot
-22.13 achter `--experimental-sqlite` (daarvóór: `ERR_UNKNOWN_BUILTIN_MODULE` bij
-het importeren, dus de app start niet), en de `timeout`-optie van
-`DatabaseSync` kwam pas in 24.0 en wordt daarvóór stílzwijgend genegeerd —
-vandaar dat `store.ts` óók `PRAGMA busy_timeout` zet. Verlaag `engines` niet.
-
-`tsx` is verplicht om te draaien: de code gebruikt TypeScript parameter
-properties (`constructor(private readonly cfg: AppConfig)`), en Nodes eigen
-type-stripping ondersteunt die niet. `node src/server.ts` faalt dus met
-`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`. Testscripts met TS-syntaxis hebben de
-extensie `.mts` nodig, anders klaagt esbuild.
-
-## Invarianten die je niet mag breken
-
-**Extractie — sitemeubilair binnen `<main>` is de duurste bug geweest.** Als
-`<main>` de root is, zit álles erin, en de oude filter (`parents('article,main')
-.length === 0`) verwijderde dan niets. Een linkermenu ín `main` werd zo op élke
-pagina een fragment vol menulabels: zestig pagina's, zestig fragmenten die
-"plugins" bevatten en er niets over zeggen, die met `topK: 8` het ene echte
-fragment verdringen. Vandaar de splitsing: `CHROME_ALTIJD` (nav, footer,
-sidebar, toc, breadcrumbs) gaat overal weg, `CHROME_BUITEN_INHOUD` (header,
-aside, banner) alleen buiten de inhoud — een `<aside>` is op documentatiesites
-een tip en hoort mee. Voeg niets aan de verkeerde lijst toe.
-
-**Extractie — `.text()` van cheerio plakt blokkinderen aaneen.** `<li><div>
-Plugins</div><div>Beheer de plugins</div></li>` werd "PluginsBeheer de plugins",
-en dan bestaat het BM25-token `plugins` niet meer. `extractPage` zet daarom vóór
-het wandelen regeleinden bij `<br>` en rond elk blokelement. `squash` ruimt ze
-weer op en `tableToMarkdown` maakt er in cellen spaties van — haal je één van
-die twee weg, dan breken de tabellen.
-
-**Chunking — een kop is het bewijs dat een sectie echt is.** De ruisgrens van 40
-tekens gooide `<h2>Plugins</h2><p>Niet ondersteund sinds 3.0.</p>` (34 tekens)
-volledig weg, terwijl de kop precies de gestelde vraag is. De grens geldt nu
-alleen nog voor fragmenten zónder kop; meubilair heeft er geen.
-
-**Het bronfilter zit ín de zoekquery, niet erachter.** `store.keywordSearch` en
-`store.vectorSearch` nemen een `Set<string>` van bron-id's. Filteren ná het
-scoren zou `LIMIT` op de ongefilterde lijst laten slaan: vraag je om acht
-fragmenten uit bron A en staan er vijftig van bron B bovenaan, dan houd je er
-nul over. `null` betekent alles en is bewust iets anders dan een lege set —
-niets selecteren bedoelt niemand als "zoek in niets", en dat zou een antwoord
-opleveren dat zegt dat de bronnen er niets over vermelden. In de UI en de
-API geldt dezelfde regel: alles geselecteerd = géén `sources`-parameter, zodat een
-gedeelde link niet de bronnenlijst van vandaag bevriest en een nieuwe bron vanzelf
-meetelt.
-
-**Een bron is een declaratie, geen opdracht.** `sources[]` bevat niet meer dan
-`{ "id", "title" }`. Er staat niet bij wáár de inhoud vandaan komt, want de app
-haalt niets op — dat doet het script dat naar `POST /api/upload/<id>` pusht.
-Zet `url`, `path`, `scope`, `maxPages`, `include` of `exclude` er niet terug:
-`loadConfig` weigert ze bij naam, juist omdat "onbekende sleutel" je naar een
-tikfout laat zoeken die er niet is.
-
-**De `id` is permanent en wordt niet afgeleid.** Hij staat in `pages.source` van
-elke pagina. Verander je hem, dan is de inhoud eronder wees en ruimt de volgende
-start hem op. Er is bewust géén hernoemhulp: het oude `renameSite()` bestond om
-een *afgeleide* sleutel over te zetten, en die bestaat niet meer. Een index van
-vóór deze omzetting draagt nog een kolom `site` met zo'n afgeleide sleutel; de
-store weigert die te openen met een fout die zegt wat je moet doen, want raden
-zou inhoud onder de verkeerde bron laten landen.
-
-**Verwijderen is expliciet.** Een bron uit `sources[]` halen ruimt die bron
-bij de volgende start op. `DELETE /api/upload/:source/:id` verwijdert één item,
-met hetzelfde Bearer-token als uploaden. Een ontbrekend item in een upload is
-nooit bewijs dat het uit de bron verdwenen is. Verwijderen en uploaden delen een
-lock op `(source, id)` zodat gelijktijdige wijzigingen niet door elkaar lopen.
-
-**Het itemformaat leeft in `src/upload.ts`, en dat bestand kent geen enkel
-product.** `{ url, body, format?, title?, lastUpdated?, id? }`. Vier dingen die
-je niet mag laten glippen:
-
-- `url` moet **absoluut** zijn, maar niet per se http of https. Een tweede
-  brein adresseert zijn notities met een eigen schema
-  (`obsidian://open?vault=…`) en dat is een prima link; een http-allowlist zou
-  zo'n bron buitensluiten voordat je hem aansluit. Wat er wél uit moet is
-  `javascript:`, `data:`, `vbscript:` en `blob:` — die `url` wordt een `href`
-  in de verwijzingenlijst, en die tekst komt van buiten. Denylist dus, en hij
-  staat op drie plekken: `src/upload.ts` (de echte grens), `scripts/upload.js`
-  (om het lokaal al af te vangen) en `app.js` (tweede lijn bij het renderen).
-  Vergeet je er één, dan lijkt het te werken tot je precies dat pad raakt —
-  het script had zijn eigen kopie en keurde `obsidian://` af terwijl de server
-  hem allang accepteerde.
-- `id` is **verplicht**, net als `url` en `body`. Hij is de identiteit binnen
-  de bron; zonder hem zou de URL die rol spelen, en dan levert een hernoemde
-  pagina een tweede rij op met dezelfde inhoud. De URL-terugval staat nog wél in
-  `store.vindPagina()`, voor rijen van vóór deze eis.
-
-- **`format` mag ontbreken; dan raadt `detecteerFormat()` hem.** Dat raden is
-  bewust asymmetrisch. Iets ten onrechte als `html` lezen kost je stílzwijgend
-  inhoud — de tags worden gestript en er blijft een leesbare zin over, dus je
-  merkt het niet. Andersom is het zichtbaar: dan staat `<p>` letterlijk in het
-  antwoord. Bij twijfel dus `text`. Vandaar dat `HTML_TAG` een lijst met echte
-  tagnamen eist en niet op een kale `<` afgaat: "vervang <jouwnaam> door…" is
-  tekst, geen HTML. En wat er geraden is gaat mee terug in het antwoord
-  (`detectedFormat`), zodat de uploader het meldt — een gok die niemand ziet is
-  precies wat dit project nergens wil.
-
-- `format` kent drie waarden. `text` (de standaard) wordt ge-escaped en per
-  lege regel in een `<p>` gezet; zonder die blokgrenzen plakt `Key: PROJ-123`
-  aan `Summary:` en bestaat het BM25-token `PROJ-123` niet meer — dezelfde bug
-  als bij cheerio's `.text()`. `html` is voor wat al HTML ís (een gescrapte
-  pagina, Confluence DC's `renderedFields`). `markdown` is de vorm voor een
-  export die je zelf opbouwt: `## Kop` wordt een echte kop, zonder tags te
-  ontsnappen in JSON.
-
-  **Waarom dat uitmaakt heeft niets met de vector te maken.** Er komt geen enkele
-  tag in de embedding: die krijgt `titel › kopje
-
-tekst` als platte tekst. Wat
-  een kop wél doet is twee dingen die platte tekst niet kán uitdrukken — waar
-  een sectie begint, en hoe hij heet. Zonder koppen knipt de chunker op lengte
-  (midden in een comment) en blijft `heading` leeg, zowel in de embedding als
-  in de bronvermelding. Gemeten op één issue: plat gaf 1 fragment van 1134
-  tekens zonder kopje, met koppen 6 fragmenten van 95-219 tekens.
-
-  `markdown` hergebruikt `public/markdown.js` — dezelfde renderer als de UI
-  voor modeluitvoer — in plaats van een tweede implementatie die eraf gaat
-  wijken. De `[2]`-bronchips zitten daar achter `sourceCount`, en die staat hier
-  op 0; een comment die "stap [2]" zegt wordt dus geen link. Markdown kent geen
-  id op een kop, en juist dat maakt van een verwijzing "ergens in dit ticket"
-  een link naar déze comment. Vandaar `## Comment — X {#comment-88530}`, de
-  kramdown-notatie. Let op de regex `KOP_ANKER`: die moet `[^<]` gebruiken en
-  niet `[\s\S]`, anders loopt hij over de volgende kop heen en landt het anker
-  op het verkeerde fragment.
-- `lastUpdated` dat niet te parsen is, is een **fout** en wordt niet stil nul:
-  nul is 1 januari 1970 en duwt het item zo ver mogelijk naar beneden.
-- Eén kapot item is één `failed` in de uitkomst, geen afgebroken verzoek. De
-  aanbieder stuurt duizenden items en moet weten wélke afvielen.
-
-Een onbekend veld is géén fout: de aanbieder mag meer weten dan de app. Het oude
-veld `html` wordt wél bij naam geweigerd — "veld body ontbreekt" zou je naar een
-tikfout laten zoeken in een bestand dat gewoon van vóór deze wijziging is.
-
-**De identiteit van een pagina is `id` binnen de bron, niet de URL.**
-`pages.external_id` is uniek per bron (partiële index; `NULL` mag zo vaak als het
-wil, want niet elke bron stuurt een id). Zonder id valt het terug op de URL,
-zoals vroeger.
-
-Dat verschil bestaat om één reden: een Confluence-pagina hernoemen verandert
-zijn URL — de titel zit erin. Op de URL vergelijken gaf dan een tweede pagina
-met dezelfde inhoud terwijl de oude bleef staan, allebei citeerbaar, en aan het
-antwoord niet te zien welke de echte was. Gemeten: dezelfde id met een nieuwe
-URL geeft nu één rij, met de nieuwe URL, en de oude bestaat niet meer.
-
-De URL is niet uniek: verschillende sources of item-ID's mogen hetzelfde
-adres dragen. URL-terugval is alleen toegestaan naar een legacy-rij zonder ID
-binnen dezelfde source. De migratie van `UNIQUE(url)` bewaart de primaire
-pagina-ID, fragmenten, vectoren en metadata. Een URL-conflict mag nooit een
-ander item verwijderen. Bronverwijzingen groeperen daarom op pagina-ID.
-
-**Hervatten en vervangen zijn hetzelfde mechanisme, en dat is een hash.**
-`pages.content_hash` is SHA-256 over `itemAlsDocument(item)` — dus over de
-inhoud, de `format` én de `title`, want alle drie bepalen de fragmenten.
-`ingestItem()` in `src/ingest.ts` beslist ermee:
-
-- Zelfde hash → URL en datum bijwerken zonder opnieuw embedden; alleen als
-  ook de metadata gelijk is, overslaan. Dít is hervatten: een afgebroken upload opnieuw
-  draaien slaat over wat al binnen is. Geen `--resume`-vlag, geen staat in een
-  bestand naast het script — die zou uit de pas lopen met de database zodra je
-  `data/` herbouwt.
-- Andere hash → opnieuw verwerken. Dít is vervangen, en het werkt óók als de
-  bron zijn `lastUpdated` niet bijwerkt. Gemeten: één van twaalf items
-  gewijzigd met een ongemoeide datum gaf `1 opgeslagen, 11 overgeslagen`.
-- Ander embedmodel → altijd opnieuw. De oude vectoren vallen dan buiten
-  `loadVectors` en de pagina zou onvindbaar worden terwijl hij er nog staat.
-- `?force=1` negeert alles.
-
-**Waarom de hash vóór `lastUpdated` gaat:** een hash is een feit, `lastUpdated`
-is een bewering van de bron. Zonder inhoudshash wordt een item eenmalig opnieuw
-verwerkt; ook de fingerprintcheck moet zo'n record opnieuw opvragen. Een gelijke
-datum bewijst geen gelijke inhoud. Sla nooit een nieuwe transportfingerprint op
-bij oude inhoud die nog niet met de upload vergeleken is.
-
-Zonder dit alles kost een nachtelijke run 4000 keer embedden voor twintig
-wijzigingen.
-
-**`lastUpdated` houdt daarmee één taak over: de leeftijdsweging.** Verander je
-alleen de datum, dan blijft de hash gelijk en wordt er niets opnieuw geëmbed —
-dat is goed, want het document is identiek. Er staat een test op.
-
-**Zonder `SITEMIND_ACCESS_TOKEN` bestaan de upload-routes niet.** Uit, niet
-open. Elk ander endpoint van deze app leest; dit is het enige dat schrijft, en
-het schrijft in de index die alle bezoekers lezen. Wie mag pushen bepaalt wat het
-model straks mét bronvermelding citeert. Zet er geen lege standaardwaarde
-neer — dan is "vergeten te zetten" niet te onderscheiden van "bewust uit".
-
-**De bronnenlijst komt uit de config, niet uit `pages`.** `stats().sources` liep
-eerst over `SELECT DISTINCT source FROM pages`, en dan ontbreekt precies de bron
-waar nog niets in staat — dat is de bron waar je als eerste naartoe pusht, en je
-kon hem dus nergens kiezen. Dat geldt voor `/api/config` (de bron-keuze in de
-UI) én voor `GET /api/upload` (de lijst die `scripts/push.js` toont).
-
-**`GET /api/upload` bestaat om het token te valideren én de bronnen te leveren,
-in één aanroep.** Daarom een eigen endpoint en niet `/api/config`: zo merkt de
-aanbieder een fout token voordat hij alles heeft ingevuld, in plaats van bij het
-eerste item.
-
-**Downloaden en uploaden zijn twee verschillende dingen, en maar één ervan
-woont hier.** Een site of een systeem leegtrekken — Jira, Confluence, een
-website — doet een eigen script, buiten dit project. Wat híer staat is het
-uploaden: bestanden lezen en naar `POST /api/upload/<bron>` sturen. Er heeft
-een tijdje een `npm run crawl` in gestaan die allebei deed; dat was een
-categoriefout en hij is eruit. `crawler.ts`, `cli-crawl.ts` en `log.ts` staan
-in de git-historie als je de crawlregels ooit terug wilt — die dekken echte
-bugs af (linkdekking, padscope, een timeout die de body niet dekte) en zijn
-niet gratis opnieuw te schrijven.
-
-**`scripts/upload.js` is platte JavaScript en importeert niets uit `src/`.** Dat
-is de hele reden dat het geen TypeScript is: zo kopieer je één bestand naar elke
-machine met Node en draait het — geen `npm ci`, geen `tsx`, geen repo. Er staat
-een test op die eigenschap, want hij is met één importregel weg. De prijs is dat
-er geen typecheck op zit; klein houden is de enige rem.
-
-**`server.maxUploadBytes` staat in de config, niet in de code.** Fastify staat
-standaard 1 MB toe en dat is te weinig voor een lange Confluence-pagina; de
-juiste grens hangt van je inhoud af en niet van de app. De grens geldt voor
-het hele verzoek, ook als dat een array met items bevat.
-
-**De uploader ontdubbelt op `id`, en alléén op `id`.** Hij deed het ooit op
-`url`, en sinds `id` de identiteit is was dat de verkeerde sleutel: twee items
-met dezelfde `id` vielen samen tot één pagina, de eerste verdween, en de run
-meldde `1 new, 1 updated, 0 failed` — succes dus. Twee ids op één url zijn
-juist toegestaan (de url is metadata), maar het is wél de enige weg waarlangs
-dezelfde inhoud twee keer in de index komt. Daarom weigert het script het niet
-maar telt hij het: `N item(s) share a URL with another id` in de slotregel, per
-item onder `--verbose`. Gemeten: `ITEM-999` met de url van `ITEM-000` gaf twee
-pagina's, allebei citeerbaar. De id-toekenning hoort dus stabiel te zijn in het
-script dat de export maakt.
-
-**Een timeout is geen mislukking, en het script doet daar nu iets mee.**
-Gemeten met de standaardvlaggen (50 per batch, 4 tegelijk, 120 s) op 200
-pagina's van Confluence-formaat tegen één embed-slot: alle vier de verzoeken
-liepen tegen de deadline, de app had er intussen zestig opgeslagen, en het
-script meldde `0 new, 200 failed` met exitcode 1. De app werkt door nadat de
-client opgeeft en commit per item, dus een getimeoute batch staat er
-gedeeltelijk. Twee gevolgen in `scripts/upload.js`:
-
-- Na een timeout gaat die batch langs `POST /api/upload/:source/check`
-  (read-only, vingerafdruk). Wat er staat telt als `skipped` met de reden
-  `stored by the app before the client timed out`, en de slotregel noemt het
-  aantal. De exitcode klopt daarmee weer.
-- `GET /api/upload` meldt `embedConcurrency`, en zonder eigen `--concurrency`
-  neemt het script dat als plafond. Meer gelijktijdige verzoeken dan
-  embed-slots leveren geen doorvoer op (gemeten: 4× parallel 5,4 items/s,
-  2× parallel 7,8 items/s), alleen wachttijd binnen de deadline. Een
-  expliciete vlag wint; de keuze is dan van de gebruiker.
-
-**Ctrl+C in de uploader drukt een samenvatting af.** Zonder handler eindigde
-het proces op een voortgangsbalk, zonder één cijfer over wat er geland was.
-Nu breekt één `AbortController` de lopende verzoeken af (samen met de
-timeout via `AbortSignal.any`), gaat er niets nieuws meer de deur uit, en
-staat er `Interrupted in Ns: … · N item(s) handled, M not sent`, exitcode
-130. Bewust geen lokale staat: de database is de staat en een herhaalde run
-slaat over wat er staat.
-
-**Elk verzoek heeft een deadline.** `AbortSignal.timeout`, standaard 120s,
-instelbaar met `--timeout` of `SITEMIND_TIMEOUT_MS`. Zonder deadline bleef de
-uploader tegen een app waarvan het modelendpoint hangt oneindig staan — gemeten:
-na 20 seconden nog steeds bezig. Een timeout wordt **niet** herkanst: drie
-pogingen van twee minuten is zes minuten op één item dat waarschijnlijk niet
-terugkomt, en dat hoeft ook niet: de volgende run vergelijkt opnieuw wat er staat. Een
-timeout van een batch kan betekenen dat sommige items al zijn opgeslagen.
-
-**`bodyLimit` staat op 8 MB en dat is een keuze, geen erfenis.** Fastify staat
-standaard 1 MB toe; een lange Confluence-pagina haalt dat en kreeg dan een kale
-`Payload Too Large` terug. De uploader vertaalt een 413 nu naar een melding die
-zegt wat je eraan kunt doen.
-
-**`--format` is een standaard, geen override.** Een upload is meestal in één
-vorm, dus die hoort één keer op de opdrachtregel te kunnen — maar een item dat
-zelf een `format` draagt weet het beter dan de aanroep, en een gemengde batch
-moet blijven werken. `id` kan er bewust níet zo bij: die hoort bij het item en
-niet bij de run.
-
-**Het script wordt als los proces getest, niet geïmporteerd.** Hij roept
-`main()` aan bij het laden, dus `testUploadScript()` draait hem met `execFile`
-tegen een nagemaakte app die noteert wat er binnenkwam. Gebruik daar géén
-`execFileSync`: die blokkeert de event loop, waardoor de stubserver in hetzelfde
-proces het verzoek van het kindproces nooit kan beantwoorden — een deadlock die
-eruitziet als een traag script. Vóór deze test raakte niets in de suite het
-bestand dat je gebruikers als eerste in handen krijgen.
-
-**De uitkomst per item is `new`, `updated`, `skipped` of `failed`.** Die vier
-staan los omdat het antwoord op "wat is er met mijn upload gebeurd?" anders
-halveert: bij een herhaalde run wil je zien wát er veranderde, niet alleen dát
-er iets veranderde. De server weet het verschil doordat `beoordeel()` toch al
-`store.pageState()` raadpleegt — bestond de pagina niet, dan is het `new`.
-
-Bij `--force` blijft de oorspronkelijke beoordeling het eerlijke antwoord: een
-item dat al bestond wordt `updated` gemeld, niet `new`.
-
-Het script drukt standaard alléén `updated` en `failed` per regel af. Elke skip
-opsommen zou de twee wijzigingen die je zoekt begraven onder vierduizend regels
-"unchanged"; `--verbose` geeft ze alsnog allemaal, `--quiet` alleen de slotregel.
-
-**`title` is gewoon de titel — er is geen laag meer onder.** De hele
-voorrangsregeling (config-override, dan de gecrawlde titel, dan de kale sleutel)
-bestond omdat de app crawlde en dus een paginatitel "zag". Dat is weg, en
-daarmee `meta`-sleutel `siteTitle:`, `getSiteTitle`, `setSiteTitle`,
-`setTitleOverrides` en `siteLabel()`. Nu geeft `server.ts` bij het opstarten
-`store.setSources(cfg.sources)` door en leest `store.sourceTitle(id)` daaruit.
-Gevolg: een titel bijstellen in de config werkt meteen bij de eerstvolgende
-start. `title` is daarom ook verplicht — zonder zou de bron-keuze de kale id
-tonen.
-
-**De specifieke omgevingsvariabele wint van de algemene.** `SITEMIND_CHAT_HOST`
-en `SITEMIND_EMBED_HOST` wijzen één endpoint aan; `OLLAMA_HOST` is de knop van
-de Ollama-CLI en vult alleen in wat niemand apart zette. De embed-tak miste die
-wacht, dus wie een remote embedder aanwees én een lokale Ollama in `OLLAMA_HOST`
-had staan, embedde stilzwijgend tegen de verkeerde server — met vectoren die
-nergens op slaan als gevolg, en zonder één melding. Zet je er een variabele bij,
-geef hem dan dezelfde voorrang.
-
-**`data/` is WAL en dus drie bestanden.** `index.db`, `index.db-wal` en
-`index.db-shm`. In het image staan ze in `/data` (via
-`SITEMIND_DB_PATH=/data/index.db`, búiten `/app`), zodat Kubernetes één
-volumeMount doet en de config niet mee de container in hoeft. Alleen de eerste kopiëren terwijl de app draait verliest alles
-wat nog niet ingecheckt is — gemeten: 80 van 300 pagina's. Netjes afsluiten
-ruimt de WAL op, daarna is `index.db` op zichzelf compleet. Zet je hier ooit een
-backupcommando neer, doe het dan met `VACUUM INTO` of met de app gestopt.
-
-Daarom staan de `SIGINT`/`SIGTERM`-handlers in `server.ts` **vóór**
-`await connectOllama()` en niet erna. Die await duurt tot `chat.startupTimeoutMs`
-(30s) plus de warmup, en een groot model warmdraaien kost minuten. Stonden ze
-erachter, dan kreeg Ctrl+C in dat hele venster Nodes standaardgedrag: `store.close()`
-draait dan niet en de WAL wordt niet ingecheckt. Zet niets tussen `app.listen()`
-en die lus in wat kan wachten.
-
-Om dezelfde reden start de `Dockerfile` met `tsx` als PID 1 en **niet** met
-`npm start`. Gemeten met `docker stop` (SIGTERM): via npm bleef de WAL staan
-(`index.db` 4 KB, `index.db-wal` 119 KB, exit 1) omdat npm op het signaal
-eindigt vóórdat het kindproces klaar is met afsluiten, en de container daarna
-de rest doodt. `docker run --init` verandert daar niets aan (exit 143, zelfde
-WAL). Met `node_modules/.bin/tsx src/server.ts` draait de handler wél af: één
-`index.db`, geen `-wal`/`-shm`, exit 0. Zet er geen `npm` meer tussen.
-
-**De leeftijdsweging heeft haar middelpunt op 1, en dat is de hele truc.**
-`recencyFactor()` in `search.ts` draait `1 + boost * (2w - 1)` met
-`w = exp(-ln2 * leeftijd / halfwaardetijd)`: `1 + boost` voor iets van nu, `1`
-op de halfwaardetijd, `1 - boost` voor iets veel ouders. Een pagina **zonder**
-datum krijgt precies `1`. Met een factor die alleen omhoog kan, zou elk gedateerd
-item elke ongedateerde pagina verslaan puur omdat het een datum draagt.
-
-Het is een herweging van wat al gevonden is, geen derde RRF-lijst: een
-gloednieuw maar irrelevant item kan de top-K niet binnenkomen, alleen erbinnen
-stijgen. Daarom is de volgorde in `search()` nu "chunks ophalen, herwegen,
-sorteren, dán afkappen" en niet meer "afkappen tijdens de lus" — de leeftijd zit
-in de fragmentrij. `search.minScore` geldt op de **gefuseerde** score, vóór de
-weging; anders betekent dezelfde `minScore` per fragment iets anders.
-
-`recencyBoost: 0.15` en `recencyHalfLifeDays: 180` zijn beredeneerd, niet
-gemeten. `recencyBoost: 0` zet de weging uit en moet exact de oude volgorde
-teruggeven; daar staat een test op. Het zijn twee losse velden en geen genest
-object, omdat `mergeSection` ondiep is en `controleerTypen` naar primitieven
-kijkt — een genest object zou ongecontroleerd binnenkomen.
-
-**Store — FTS5 is optioneel.** Niet elke Node-build heeft het. Ontbreekt het,
-dan draait zoeken vector-only in plaats van te crashen. Alles wat `chunks_fts`
-aanraakt moet achter `this.hasFts`. Bij het openen herstelt de store de
-trefwoordindex als die uit de pas loopt met `chunks`.
-
-**De interface staat in vijf talen, de meldingen van de server niet.**
-`public/i18n.js` draagt alle UI-tekst (nl, en, de, fr, es) plus de vlaggenlijst,
-en staat los van `app.js` om dezelfde reden als `sources.js`: pure data plus één
-functie, dus testbaar. In de HTML wijst `data-i18n="sleutel"` naar de inhoud en
-`data-i18n-attr="placeholder:sleutel,aria-label:sleutel"` naar attributen — die
-laatste omdat een onvertaalde placeholder juist níét opvalt. Drie regels:
-
-- **Een gat valt terug op het Nederlands, niet op de kale sleutel.** Een
-  Nederlandse zin in een Spaanse interface is vervelend; `index.klaar` in beeld
-  is kapot. De regressietest weigert wél elk gat, want de terugval maakt een
-  vergeten vertaling onzichtbaar.
-- **Een vergeten markering valt in het Nederlands nóóit op**, want dan draagt de
-  HTML de goede tekst al. Zo bleef het hero-zoekveld onvertaald: `data-i18n-attr`
-  stond op het veld in de kop en niet op dat in het midden, omdat de twee één
-  regel verschillend ingesprongen staan. Drie tests dekken dit nu af, en ze
-  kijken alle drie de ándere kant op dan je zou denken: elke `placeholder` en
-  `aria-label` in de HTML móét gemarkeerd zijn, elke sleutel in de tabel móét in
-  de testlijst staan, en in `app.js` mag geen letterlijke zin meer naar
-  `textContent`. Uitgezonderd is alles wat data is (sitetitel, modelnaam, de
-  vraag) en alles wat van de server komt.
-- **Menu's die één keer worden opgebouwd, wisselen niet vanzelf mee.**
-  `pasTaalToe()` roept daarom `renderSitePick()` aan en niet `syncSitePick()`:
-  die laatste raakt de vinkjes en de knop, maar niet de regel "Alle sites" ín
-  het menu — die werd bij het laden van de config gezet en bleef daarna staan.
-  Hetzelfde geldt voor een knop die zijn tekst tijdelijk vervangt: onthoud de
-  sleutel, niet de tekst, anders keert na het herstellen de oude taal terug.
-- **De gekozen taal weegt zwaarder dan de taal van de vraag.** `languageRule()`
-  in `answer.ts` zet `Write in French.` zodra de bezoeker Frans koos, ook als
-  hij Nederlands typte — hij kijkt naar een Franse pagina. Zonder keuze blijft
-  het oude "volg de vraag". De code gaat door `isAnswerLanguage()` voordat hij
-  de prompt raakt: dat is invoer van buiten en zou anders letterlijk in de
-  systeemprompt belanden.
-- **Die regel in de systeemprompt is niet genoeg — de eis moet ná de vraag.**
-  Gemeten met `mistral-small:24b`: als bullet aan het eind van de systeemprompt
-  gaven `lang=fr` en `lang=de` allebei een keurig Nederlands antwoord. Het
-  laatste wat het model leest vóór het schrijft zijn de Nederlandse fragmenten
-  en de Nederlandse vraag, en die taal spiegelt het. `languageDemand()` staat
-  daarom als slotregel in de user-beurt, ná de vraag; daarmee kwam er wél Frans,
-  Duits en Spaans uit. Twee regressietests bewaken dat hij er staat én dat hij
-  ná de vraag staat. Let op het verschil met de waarschuwing hierboven over de
-  `auto`-regel: dáár mag geen taal genoemd worden, hier juist wel — de bezoeker
-  heeft hem expliciet gekozen.
-- **De wachter in `route()` moet de taal meenemen.** Hij sloeg een herhaalde
-  vraag over op vraag, modus, sites en weergave — maar niet op taal. Een
-  taalwissel veranderde dus wél de knoppen en niet het antwoord, en dat ziet
-  eruit als een half kapotte vertaling. `state.antwoordTaal` onthoudt in welke
-  taal het antwoord dat in beeld staat geschreven is; die is apart van
-  `state.taal`, want die laatste is al bijgewerkt als `route()` moet beslissen.
-- **`?lang=` staat altíjd in de URL van een vraag**, in tegenstelling tot
-  `sites`. Het antwoord ís in die taal geschreven, dus een gedeelde link zonder
-  taal levert iets anders op dan hij belooft.
-
-Wat níét vertaald is en dat ook niet hoort te worden: configfouten en de
-terminalregels. Die zijn voor wie de app draait, niet voor
-wie hem bezoekt. `emptyAnswer()` is de uitzondering — dat is het antwoord zelf.
-
-**De opmaaktaal staat op drie plekken en moet synchroon blijven:**
-`public/page.css` (de stijl), `skills/page-render.md` (wat het model weet), en
-de allowlist in `public/sanitize.js` (wat overleeft). Voeg je een klasse toe op
-één plek, dan doet hij zichtbaar niets — of erger, hij wordt stilletjes
-weggefilterd.
-
-**Modeluitvoer gaat nooit rechtstreeks de DOM in.** Het is tekst van een
-taalmodel over inhoud van een vreemde website. `sanitizeHtml()` is niet
-optioneel.
-
-**De voorbeelden in `docs/` worden uitgevoerd, niet alleen gelezen.**
-`testDocsVoorbeelden()` haalt elk ```json-blok uit `docs/*.md`, laat het door
-`leesItems` gaan en chunkt het. Documentatie die niemand uitvoert veroudert
-stil: een veld hernoemen en de voorbeelden waarmee iemand begint kloppen niet
-meer. Voeg je een voorbeeld toe, dan valt het er automatisch onder. Dat betaalde
-zich meteen terug — het JIRA-voorbeeld leverde vijf fragmenten op waar de tekst
-vier beweerde, omdat de metadataregel boven de eerste kop op zichzelf overleeft.
-
-**De statistiekpagina hangt aan `/api/stats`, niet aan `/api/status`.** Die
-laatste wordt elke 15 seconden door elke open tab opgevraagd; de telling per
-bron loopt over de fragmenten en kost op 800.000 fragmenten 137 ms tegen 6 ms
-voor `stats()`. Prima als iemand er expliciet om vraagt, niet als
-achtergrondgeruis. Zet er dus niets bij in `stats()`.
-
-De pagina toont ook een bron die **niet meer in `sources[]` staat** maar nog
-wel rijen heeft (`inConfig: false`). Dat is geen fout maar wel iets om te zien:
-bij de volgende start wordt hij opgeruimd, en dat is de enige plek die een hele
-bron wist.
-
-`#stats` in de URL opent hem meteen — bookmarkbaar, en de enige manier om er
-met headless Chrome een schermafdruk van te maken. De hash gaat via
-`replaceState` en niet via `location.hash = …`: dat laatste vuurt `popstate`,
-en `route()` zou de hele vraag dan opnieuw aan het model stellen.
-
-## Conventies
-
-- **UI-teksten, foutmeldingen en codecommentaar in het Nederlands** — met één
-  scherpe uitzondering, zie hieronder.
-
-**De taalgrens ligt bij het HTTP-protocol.** Álles wat over `/api/` gaat is
-Engels: de veldnamen, de `status`- en `reason`-waarden, en de foutmeldingen.
-`scripts/upload.js` is om dezelfde reden volledig Engels — commentaar, uitvoer,
-gebruikstekst — want die tool wordt los gedistribueerd als open-source project.
-Een Engelstalige tool die `reason: "ongewijzigd (zelfde inhoud)"` afdrukt is
-geen tool die je durft te publiceren.
-
-**Maar de site is meertalig, en dat botst.** Een Spaanse bezoeker die een
-Engelse foutregel krijgt, is precies de halve vertaling waar de rest van dit
-project tegen beschermt. Daarom draagt elke bezoekersfout naast zijn Engelse
-`message` een `code` (`fout.geenvraag`, `fout.telang`, `fout.leeg`,
-`fout.intern`); `showError()` in `app.js` zoekt die op in `i18n.js` en valt
-terug op de Engelse tekst als hij hem niet kent. Die terugval is met opzet géén
-kale sleutel in beeld: een nieuwe code van een nieuwere server hoort een
-leesbare zin te geven, niet "fout.telang".
-
-Twee meldingen dragen bewust **geen** code en blijven dus Engels: een
-`ModelError` en de offline-melding. Die noemen een host en soms een commando
-("start `ollama serve`"); dat is de vervolgstap voor wie de app draait, en
-vertalen zou hem onherkenbaar maken. `explainEmptyIndex()` gaat om dezelfde
-reden naar de log en niet naar de browser — een bezoeker heeft niets aan
-"node scripts/upload.js".
-
-Alles aan de andere kant van die grens blijft Nederlands: de terminalregels van
-de server, `emptyAnswer()`, de configfouten, de UI. Zet dus geen Engelse tekst
-in `server.ts` behalve in de antwoorden van de upload-route, en geen
-Nederlandse tekst in `scripts/upload.js`.
-- **Prompts naar het model in het Engels** — kleine modellen volgen Engelse
-  instructies merkbaar beter. Noem in de taalregel géén voorbeeldtaal: "answer
-  in Dutch if the question is Dutch" duwde `llama3.1:8b` naar Nederlands bij
-  Engelse vragen.
-- Commentaar legt uit *waarom*, niet *wat*. Zie de bestaande stijl.
-- Foutmeldingen benoemen de vervolgstap. "De index is leeg" is een doodlopend
-  spoor; `explainEmptyIndex()` laat zien hoe het wel moet.
-
-**Een pagina die zijn tekst verliest moet opgeruimd worden.** `indexPage()`
-roept `store.removePage` aan zodra er geen fragmenten overblijven. Zonder dat
-werd hij niet ge-upsert (geen fragmenten) én niet opgeruimd, en bleef zijn oude
-inhoud eeuwig staan — het model citeerde dan tekst die niet meer op de bron
-staat, mét een bronlink die hem niet bevat.
-
-De oude beveiliging "opruimen mag alleen na een gezonde crawl" is met de crawl
-mee verdwenen: de app kent geen run meer met een begin en een eind, dus er is
-ook geen oogst om mee te vergelijken. Losse verwijderingen lopen via het expliciete DELETE-endpoint — zie de bronnen-sectie hierboven.
-
-**Vectoren dragen hun herkomst.** `pages.embed_model` zegt met welk model ze
-gemaakt zijn, en `loadVectors(model)` filtert daarop. De oude
-meerderheidsheuristiek op dimensie zag twee modellen mét dezelfde dimensie
-(bge-m3 → mxbai, allebei 1024) niet eens en vergeleek ze gewoon met elkaar. Laat
-dat filter staan, ook al lijkt het overbodig.
-
-**Modelfouten dragen hun statuscode.** `ModelError.status` is `null` bij een
-verbindingsfout en anders de HTTP-status. Daar hangt van af of de indexer een
-herkansing doet (5xx wel, 4xx niet) en of de hint "start `ollama serve`" mag
-zijn — antwoordde de server met een status, dan drááit hij en is die hint
-misleidend. Bij protocol `openai` is die hint sowieso fout: daar start je niets
-met `ollama serve`. En `chatStream` stuurt `think: false` alleen naar
-Ollama-modellen die de capability `thinking` hebben; blind meesturen geeft
-HTTP 400.
-
-**Twee protocollen, één seam.** `src/provider.ts` is de enige plek die weet
-wélke server wat doet; `src/ollama.ts` en `src/openai.ts` zijn kaal protocol en
-`src/model.ts` is het gedeelde HTTP-werk. De rest van de app roept `embed()` en
-`chatStream()` aan en merkt het verschil niet. Vier dingen die je niet mag
-omdraaien:
-
-- **Detectie toetst `/api/version` vóór `/v1/models`.** Ollama serveert óók een
-  OpenAI-laag. Raadt de detectie daar "openai", dan gaat er *niets* stuk —
-  alleen `keep_alive` en de `thinking`-capability verdwijnen, en dat merkt
-  niemand tot een denkmodel de pagina minutenlang leeg laat.
-- **De OpenAI-stroom is SSE, niet NDJSON.** `data: {…}` per regel, `[DONE]` als
-  slot, token in `choices[0].delta.content`. En `stream_options.include_usage`
-  moet mee, anders komt er geen `usage` en verdwijnt de afkapwaarschuwing die
-  bij Ollama wél bestaat — stilzwijgend.
-- **`num_ctx` bestaat niet bij OpenAI.** Daar ligt het venster vast bij het
-  starten (`--max-model-len`); `chat.numCtx` is dan een *aanname over die
-  server* die alleen het promptbudget in `answer.ts` begrenst. Loopt hij uit de
-  pas, dan over- of onderschat je dat budget.
-- **Ontdekken gebeurt één keer per endpoint** (`beslecht`, een WeakSet). Zonder
-  die memoisatie kost elke vraag en elke embed-batch twee extra verzoeken om
-  iets vast te stellen dat een proces lang niet verandert.
-
-**Embedden gebeurt óók bij elke vraag.** Dit is het makkelijkst te vergeten
-punt van de hele architectuur: `search.ts` embedt de vraag voordat er gezocht
-kan worden, want die moet in dezelfde vectorruimte belanden als de fragmenten.
-Een kant-en-klare index haalt het embed-model dus wel uit het *indexeer*pad,
-maar niet uit het *vraag*pad. `"embed": null` is daarom een echte keuze en geen
-optimalisatie: het schakelt vectorzoeken volledig uit en laat alleen FTS5 over.
-De indexer schrijft dan pagina’s en FTS-fragmenten zonder embeddings, en zowel
-de terminal als de UI zegt dat alleen op trefwoorden wordt gezocht. Valt FTS5 óók weg, dan is er niets meer om mee te
-zoeken en waarschuwt de server apart — elk van de twee alleen is te overleven,
-samen is het een dood product.
-
-**De deadline per verzoek mag het antwoord niet doorknippen.** Een
-fetch-signaal blijft ná de headers aan de body-stream hangen. Gemeten: een
-gezonde stream die elke 100 ms een regel stuurt werd door een deadline van
-500 ms afgekapt na 4 van de 20 stukjes. Bij een chat-antwoord is dat fataal —
-1500 tokens op ~8 tok/s duurt ruim drie minuten tegen `REQUEST_TIMEOUT_MS` van
-120 s — en omdat die fout géén status draagt zette `noteOllamaFailure` de app
-daarna voor élke bezoeker op offline. `metDeadline()` geeft daarom een
-`losKoppelen()` terug, en `post(..., streaming = true)` roept die aan zodra de
-headers binnen zijn; vanaf dat punt bewaakt `IDLE_TIMEOUT_MS` de stilte. Zet
-`streaming` alleen bij de twee `chatStream`-aanroepen, nooit bij `embed` of een
-probe: daar moet de klok de body juist wél dekken.
-
-**De vectorcache mag niet evicteren en niet herordenen.** `loadVectors` scant
-élke zoekactie in `ORDER BY id`, en dat is het pessimale geval voor LRU.
-Gemeten met een cache die de helft van de pagina's kon houden: 5% hitrate in
-plaats van 50%, omdat elke miss precies de pagina wegwierp die een paar stappen
-later weer aan de beurt was. Behouden-wat-er-staat houdt de kop van de scan
-permanent resident. Ruimte komt vrij via de revisie-invalidatie; dát is het
-enige dat inhoudelijk hoort te evicteren.
-
-**`bumpRevision()` naast `recordChange()`, en dat verschil is geen detail.** De
-zoekworker reset de héle cache als `PRAGMA data_version` opschuift terwijl
-`vectorRevision` gelijk blijft — het vangnet voor schrijvers buiten de app. Een
-schrijfactie van onszelf die alleen metadata raakt zag er precies zo uit: de
-tak in `updatePageMetadata` die enkel `input_hash` bijwerkte markeerde niets,
-waarna elke vraag tijdens een hervat-run de complete cache opnieuw van schijf
-las. Raak je vectoren aan, gebruik `recordChange`; raak je alleen metadata aan,
-gebruik `bumpRevision`.
-
-**Een onafgevangen verwerping beëindigt het proces.** `connect()` gooit bewust
-alles door wat géén `ModelError` is, en `scheduleReconnect()` roept
-`connectOllama()` met `void` aan. Bereikbaar met de standaardinstellingen: de
-warmup-embed loopt door dezelfde WorkQueue als de uploads, dus tijdens een
-bulk-upload geeft hij `QueueFullError` — geen `ModelError`. `runConnect` vangt
-daarom álles af en plant een herkansing, `scheduleReconnect` heeft een tweede
-`.catch`, en `server.ts` doet `connectModels()` zonder `await` mét een
-`.catch`. Haal geen van die drie weg: het proces stopt dan zonder dat de
-`onClose`-hook draait, en dus met een niet-ingecheckte WAL.
-
-**Een gestorven zoekworker start opnieuw, en `/api/status` zegt het.** `stopped`
-werd gezet en nooit gewist, dus elke vraag faalde de rest van de procesduur
-terwijl de statusbalk groen bleef — die leest de store op de hoofdthread. De
-worker draagt de vectormatrices, dus OOM is hier het waarschijnlijkste einde en
-juist dát is herstelbaar. `SearchWorker.health()` hangt onder `search` in
-`/api/status`; in Kubernetes hoort de livenessProbe daarnaar te kijken.
-
-**De inhoud van een passage staat tussen een hek.** `hit.text` ging rauw de
-prompt in met `\n\n` als enige scheiding, dus wie in de bron mag schrijven kon
-een volgende, niet-bestaande passage nabootsen: eigen nummer, eigen `Source:`,
-een datum nieuwer dan elke echte pagina, en een eigen `URL:`. Citeerde het
-model dat verzonnen nummer, dan koppelde `buildCitations` het aan een échte
-pagina. `passageHek()` maakt per verzoek een onraadbare markering; `excerpt()`
-zet hem om de inhoud en `CONTEXT_INTRO` legt uit wat hij betekent. De
-budgetboekhouding blijft kloppen omdat `selectContext` dezelfde `excerpt()`
-gebruikt voor de overhead — geef het hek dus mee aan allebei.
-
-**De tokenschatting rekent dubbel bij veel interpunctie.** ~3 bytes per token
-geldt voor lopende tekst; gemeten bovengrenzen zijn 2,68 voor een
-markdown-tabel, 2,09 voor een id-lijst en 1,89 voor geminificeerde JSON — exact
-wat een Confluence- of Jira-export oplevert. Onderschatten kost de systeemprompt
-(Ollama kapt vooraan af, vLLM weigert met HTTP 400); overschatten kost één
-fragment. Zie `tokenKosten()`; de afkaptak gebruikt dezelfde maat.
-
-**`detecteerFormat` scheidt blok- van inline-tags, en kijkt langs code heen.**
-Blok-tags schrijf je niet per ongeluk in markdown en beslissen meteen. `<br>`,
-`<a>`, `<b>` en `<code>` komen juist wél in markdown voor: een `<br>` in een
-tabelcel is de gangbare truc voor een regeleinde. Eén gezamenlijke lijst liet
-een Jira-export als `html` lezen, waarna de koppen verdwenen, `heading` leeg
-bleef en de chunker op lengte knipte in plaats van op sectie. Code wordt eerst
-gestript, want op een documentatiesite is schrijven *over* `<div>` gewoon.
-
-**`KOP_ANKER` mag inline-opmaak bevatten.** Met `[^<]` stopte de match bij de
-eerste inline tag: `## Comment — **De Vries** {#comment-1}` kreeg geen `id`
-(dus de verwijzing landde op de paginatop) én `{#comment-1}` bleef letterlijk
-in de koptekst staan, en kwam zo in `chunks.heading`, in FTS én in de
-embedding. De waarschuwing blijft gelden: niet `[\s\S]`, maar een negatieve
-vooruitblik op een kopgrens.
-
-**De ontdubbeling in `chunkPage` kijkt naar kop én anchor, niet alleen naar
-tekst.** Koppen zijn geen blok, dus twee secties met dezelfde zin stonden pal
-naast elkaar in `page.blocks`. Gemeten: "Windows → Niet ondersteund" gevolgd
-door "Linux → Niet ondersteund" liet de hele Linux-sectie verdwijnen, waarna
-een vraag over Linux het Windows-fragment mét bronvermelding opleverde.
-
-**Onbekende sleutels zijn óók op topniveau een fout.** `mergeSection` weigert ze
-binnen een sectie; `loadConfig` las het topniveau met de hand uit en
-controleerde niets. `"serach": { "topK": 20 }` laadde zonder één woord, en
-`"dbpath"` met een kleine p zette de index stil terug op het standaardpad in
-plaats van op het volume.
-
-**De dimensie van het embedmodel ligt vast in `meta`.** `pages.embed_model` is
-een náám, en die verandert niet als het model eronder wél verandert. Komt er een
-build met 768 dimensies onder dezelfde naam, dan krijgen de gewijzigde pagina's
-768 en houden alle andere 1024; `vectorSearch` slaat afwijkende dimensies over,
-dus vectorzoeken levert vanaf dat moment alleen die handvol op. Geen fout, geen
-waarschuwing, en BM25 blijft werken — dus het ziet er gezond uit. `indexPage`
-schrijft daarom `embedDim:<model>` en weigert een afwijking mét vervolgstap.
-
-**`chunkPage` flusht vóór het toevoegen, niet erna.** Erna liep elk fragment met
-de volle lengte van het laatste blok over `targetChars` heen — gemeten 2851 bij
-een grens van 1400 — en maakte het knipwerk van `splitOversized` ongedaan. Een
-tabel die niet in één fragment past krijgt bovendien zijn kopregel plus
-scheidingsregel vóór élk stuk; zonder dat is alles ná het eerste stuk geen tabel
-meer en kan het model niet zien wat kolom 3 betekent.
-
-**`th` en `td` horen in `BLOKELEMENTEN`, en de descend-tak kijkt naar
-`pre,table,h1..h6`.** Een tabel binnen een `li` of `blockquote` ging anders via
-`$el.text()`: celtekst plakte aaneen tot "NaamStatus" en de kolomrelatie
-verdween. Een kop binnen zo'n container bereikte `headingPath` nooit —
-Confluence-panels renderen regelmatig als `blockquote` — dus miste dat fragment
-zijn kopcontext én zijn deeplink, en gold de kop-uitzondering op de ruisgrens
-niet.
-
-**`find()` mét context is kwadratisch in het aantal directe broers.** Cheerio
-sorteert dat resultaat met `compareDocumentPosition`, en dat zoekt per knoop
-zijn index op in de kinderlijst van de ouder. Gemeten: 542 ms voor een vlakke
-pagina met 8000 alinea's, tegen 192 ms met de `zoek()`-helper die documentbreed
-zoekt en filtert. Ook een selector met nul treffers kostte 67 ms, want het zit
-in het sorteren en niet in het matchen.
-
-**`/api/stats` draait op de hoofdthread-store, niet via de zoekworker.** Die
-worker handelt berichten strikt serieel af, en `detailedStats()` is een LEFT
-JOIN met GROUP BY over alle fragmenten. Zolang die liep stond élke vraag stil.
-De reden om het in de worker te doen (één connectie per database) gold niet:
-`app.ts` heeft zijn eigen store. Er zit vijf seconden cache op.
-
-**De koppelingsgeneratie bepaalt of een fout nog telt.** `noteOllamaFailure`
-keek alleen naar `ollama.ok` op het moment van de fout. Een vraag die na 120 s
-op zijn deadline liep terwijl de reconnect op t=15 s al geslaagd was, zette de
-app alsnog voor iedereen op offline — op grond van een fout die 105 seconden
-oud was. Elke route legt `koppelingGeneratie` vast vóór het werk en geeft hem
-mee.
-
-**Een SSE-afnemer die niet leest krijgt 30 seconden.** Wachten op `drain` met
-alleen het close-signaal betekende wachten tot het OS de TCP-verbinding opgaf:
-één slapende mobiele tab hield zo een van de twee antwoordslots uren bezet, en
-de hartslag merkte het niet omdat die de write overslaat zodra
-`writableNeedDrain` staat. Na de deadline volgt `destroy()`, want pas daarna
-vuurt `close` en stopt `clientAbort` het werk erachter.
-
-**Uploadbytes worden vóór het lezen begrensd.** De wachtrij begrenst het wérk;
-de 429 viel pas ná het bufferen en parsen van de body. Met vier gelijktijdige
-uploads plus zestien wachtenden konden er twintig verzoeken van
-`maxUploadBytes` tegelijk in de app zitten. De `onRequest`-hook telt de
-aangekondigde bytes; `bodyLimit` blijft de harde grens per verzoek.
-
-**De system-role is niet universeel.** Gemma-achtige chat-templates weigeren
-hem met HTTP 400 vanuit de Jinja-template. `provider.ts` probeert het één keer,
-en vouwt daarna de systeemtekst in de eerste user-beurt (`vouwSysteemIn`). Die
-retry is veilig omdat de 400 vóór het eerste token valt; verplaats hem niet naar
-een plek waar er al gestreamd kan zijn.
-
-**Historische meting vóór de zoekworker.** Gemeten op een synthetische
-index van 800.000 fragmenten (ruwweg 200.000 Confluence-pagina's), 1024
-dimensies, 3,7 GB database. Drie dingen bleken duur, en alle drie om een reden
-die op kleine schaal onzichtbaar is:
-
-- **`keywordSearch` deed twee joins die niets deden.** `JOIN chunks` en
-  `JOIN pages` staan er alleen om op bron te kunnen filteren. Zonder filter
-  kostten ze per treffer twee indexopzoekingen: **6308 ms → 35 ms** voor één
-  zeldzaam woord. Bouw de query dus in twee vormen en laat de joins weg als
-  `sources` `null` is.
-- **`vectorSearch` maakte een object per fragment en sorteerde ze allemaal.**
-  800.000 allocaties plus een sortering van 800.000 elementen om er 60 over te
-  houden — meer werk dan de cosine zelf. Nu een top-K in twee vlakke arrays:
-  **844 ms → 515 ms**, en de resterende tijd ís de cosine (los gemeten: 513 ms).
-- **`stats()` groepeerde zonder index op `pages.source`**, en wordt elke 15
-  seconden door elke open tab opgevraagd: **110 ms → 25 ms**.
-
-De koude vectorzoekopdracht ging van 24427 ms naar 4459 ms, maar dat is een
-bijvangst van minder allocatie. Sinds de review van 2026-09-10 draait retrieval
-in een worker en worden vectormatrices per pagina bijgewerkt. De koude eerste
-zoekactie blijft lineair, maar één upload veroorzaakt geen volledige herbouw
-meer. `npm run benchmark` meet deze paden op tijdelijke data.
-
-## Valkuilen die tijd hebben gekost
-
-- **In `page.css` verliest elke `> * + *`-afstandsregel van de componentresets.**
-  `.doc > * + *` is (0,1,0); `.doc p { margin: 0 }` en `.doc h1, .doc h2,
-  .doc h3 { margin: 0 }` zijn (0,1,1) en wonnen dus altijd. Alleen elementen
-  zónder eigen margeregel (`.grid`, `.callout`) kregen hun 30px — de lede
-  plakte aan de titel en elke kop aan het blok erboven. Dat werd gemaskeerd
-  met `margin-bottom: -12px` op de koppen, wat op documentniveau precies goed
-  uitkwam (30 − 12 = 18) maar in elke container met een kleinere eigen afstand
-  lekte: in een `.card` werd het 8 − 12 = −4 en schoof de kop óver zijn eigen
-  alinea. Alle afstand staat nu in één blok onderaan `page.css`, elke regel
-  mét typeselector zodat hij even zwaar weegt als de reset, van ruim naar krap
-  gesorteerd. Verplaats dat blok niet naar boven, en zet er nooit een
-  negatieve marge in. Containers hebben om dezelfde reden `.doc` ervoor
-  (`.doc .card > * + *`), net als `.doc .tags`.
-- **De bronmarkering kan niet op `:target` leunen.** Er stáát een
-  `.source:target`-regel, maar die vuurt nooit: de klik gebruikt bewust
-  `history.replaceState` in plaats van `location.hash`, anders levert de
-  terug-knop een popstate op en gaat de hele vraag opnieuw naar het model. En
-  `#bron-3` wijst naar een leeg `span.source-anchor` ín de regel, niet naar de
-  regel zelf — vandaar `closest('.source')` in `markeerBron()`. Die ankertjes
-  hangen **binnen `.source-title`** en niet los in `.source`: als direct kind
-  zijn het flex-items, en dan telt de `gap: 8px` van de rij er wél tussen ook al
-  zijn ze nul breed. Elke extra verwijzing duwde de sitenaam zo 8px naar links —
-  gemeten met vier nummers: 37px marge rechts in plaats van 13px, waardoor de
-  rechterrand per regel leek te verspringen. De gedwongen
-  herberekening (`void rij.offsetWidth`) staat er omdat weghalen-en-terugzetten
-  binnen één frame anders als "niets veranderd" telt en twee keer op hetzelfde
-  nummer klikken zichtbaar niets doet.
-- **`[hidden]` verliest van een eigen `display`.** `.offline { display: flex }`
-  maakte het `hidden`-attribuut betekenisloos, en `<section class="results"
-  hidden>` werd nooit zichtbaar gemaakt. Er staat nu
-  `[hidden] { display: none !important; }` in `style.css`; laat dat staan.
-- **Een bronregel noemt zijn site zodra er meer dan één is.** Twee sites kunnen
-  allebei een pagina "Aan de slag" hebben, en dan staan er twee identieke
-  regels waarvan je niet kunt zien welke welke is. `StoredChunk` draagt daarom
-  `site` én `siteTitle`; dat label komt uit `meta` en is dus niet mee te joinen,
-  vandaar dat `getChunks` het één keer per site opzoekt en niet per fragment.
-  Bij één bron blijft het weg — dan staat op elke regel hetzelfde en is het ruis
-  in plaats van antwoord. In de opmaak krimpt de sitenaam *niet* mee: de titel
-  wrapt toch al over meerdere regels, en een tot "Handleiding Han…" afgekapt
-  label beantwoordt de enige vraag die die kolom stelt juist niet.
-- **De bronnenlijst groepeert per pagina, niet per fragment.** Het zoeken levert
-  fragmenten: vier passages uit dezelfde handleiding zijn vier treffers, en
-  ongegroepeerd stond die pagina vier keer in de lijst — met kopje, citaat én
-  URL per regel. Daarmee stond er alles behalve het antwoord op de enige vraag
-  die de lijst stelt: waar komt dit vandaan? `groupByPage()` staat in
-  `public/citations.js` en niet in `app.js`, omdat `app.js` bij het importeren
-  meteen de DOM aanspreekt en dus niet te testen is. Let op de `bron-N`-ids: het
-  model citeert per fragment, dus één regel draagt meerdere nummers — het eerste
-  als `id` op de link, de rest als leeg `span`-ankertje erbinnen. Haal die weg
-  en een klik op `[2]` springt nergens meer heen.
-- **`describeFetchError` woont in `src/netfout.ts`, niet in de crawler.** Zolang
-  hij alleen daar stond, gaven een dichte Ollama-poort en een onbestaande host
-  allebei hetzelfde nietszeggende "fetch failed".
-- **De sanitizer zet `target`/`rel` ná de attributenlus.** De lus loopt over een
-  momentopname, dus een `target` dát ín de tag ná de `href` stond wiste zijn
-  eigen zojuist gezette waarde weer. En alleen `#bron-N` is een toegestaan
-  anker: elk ander fragment gaat nergens heen (id's worden gestript) maar vuurt
-  wél `popstate`, en dan werd de hele vraag opnieuw aan het model gesteld.
-- **Onder het antwoord mag tijdens het streamen niets staan.** De bronnen komen
-  vóór het eerste token binnen (gemeten: `sources`, dán 123 token-events), maar
-  ze staan ónder het antwoord. Ze meteen neerzetten betekende dat ze de hele
-  stream lang naar beneden geduwd werden. `renderSources` wordt daarom pas in
-  `finish()` aangeroepen; het `sources`-event onthoudt alleen. Het aantal is wél
-  meteen nodig, want de renderer maakt `[3]` alleen klikbaar als bron 3 bestaat.
-- **`route()` draait vóór de netwerkaanroepen bij het opstarten.** Stond hij
-  erna, dan zag je bij een gedeelde link met `?q=…` eerst het homescherm terwijl
-  de config en de status onderweg waren, en ging de vraag pas daarná op weg.
-  `ask()` heeft de config niet nodig — die vult alleen de modelnaam in.
-- **De frontend heeft geen build en dus geen typecheck.** Hernoem je een veld in
-  `state`, dan merkt niets het. Zo kopieerde de kopieerknop maandenlang
-  `undefined` (`state.markdown` bestond niet meer, dat werd `state.raw`).
-- **Opmaak kún je hier wél zien, en dat loont.** Er is geen testopstelling voor
-  de UI nodig om een cascadefout te vinden — een los HTML-bestandje dat
-  `style.css` en `page.css` inlaadt met wat representatieve opmaak erin, en
-  dan:
+**Always run `npm test` and `npm run typecheck` before you say you are done.**
+Every test covers a bug that really was in there; they are not decorative.
+
+**Logic you cannot call on its own is logic nobody tests.** For a long time the
+suite consisted of integration tests: start an app, open a store, run a search
+worker, and then use `app.inject` to see what comes out. That covers the chain,
+but never a single decision — and that is exactly where the bugs are. That is
+how the error translation towards the browser, the 429 limit on concurrent
+uploads, the RRF rank counting and the whole of `sanitizeHtml` ended up being
+pinned down nowhere at all.
+
+The rule is therefore: **when a decision is added, put it in a function with an
+input and an outcome, and write the test next to it.** If it belongs to a route,
+a DOM element or a class, then the decision moves out and the wiring stays
+behind. The five `tests/unit-*.mts` files are the place for it:
+
+- `unit-script.mts` — `scripts/upload.js`
+- `unit-request.mts` — `src/request.ts`
+- `unit-core.mts` — the rest of `src/`
+- `unit-frontend.mts` — `public/route-state.js` and `public/view-state.js`
+- `unit-sanitize.mts` — `public/sanitize.js`, in headless Chrome
+
+**`src/request.ts` is the request logic without Fastify.** What a `?q=`, a
+`?sources=`, an `Authorization` header and an error mean lives there, pure and
+exported; that is what turned `app.ts` into wiring. Do not put a `req` or a
+`reply` in there and do not read a store from it: then it is untestable again.
+Two things that now sit in one place because of this and can therefore no longer
+drift apart: the Bearer guard (which used to be written out separately for
+`/api/upload` and for `/mcp`) and the meaning of "everything selected".
+
+**`public/view-state.js` and `public/route-state.js` are the same thing for the
+frontend.** `app.js` touches the DOM on import and can therefore not be
+imported; everything that does not need a DOM belongs in those two. The rule
+"everything selected is the same as no filter" was written out in there three
+times independently, and there was nothing keeping those three in sync. The URL
+building now also lives in one place: `ask()` had a second builder of its own
+for the same four parameters, while `route()` compared against the outcome of
+the first one.
+
+**`scripts/upload.js` runs `main()` only when it is the entry point itself.**
+Before that, not a single function in it could be tested in isolation, and two
+tests made do with a copy of the file or with `vm.runInContext` on a fragment of
+the source — those drifted out of sync as soon as somebody moved a function. The
+entry-point guard compares paths (`realpathSync`) and not `import.meta.main`:
+the latter only exists from Node 24.2 onwards and `engines` is set to 24.
+
+**The Ollama protocol path now has a suite of its own.**
+`tests/ollama-protocol.mts` stands up a server that behaves like Ollama
+(`/api/version` exists, `/v1` does not). The reason: every other suite embeds
+against an OpenAI-shaped stub, so `ollama.embed` and `ollama.chatProbe` had been
+executed zero times — while a local Ollama is the default setup.
+
+**`topKFromBlocks` is compared against a full sort, not recomputed.** It used to
+carry a Cauchy-Schwarz upper bound per block, on the theory that a whole block
+could be skipped once the top-K was full. Measured, it skipped nothing: a block
+is a *page* of about five chunks and the centre was the first row, so the radius
+(avg 0.907 on unit vectors) never fell below the K-th score. It pruned 0 % and
+cost 16 % on the real function at 100,000 vectors, plus a second full pass over
+every vector at load time to compute the radii. A centroid centre only starts
+paying when a page's chunks are near-duplicates of each other. The bound is
+gone; what stays is the test in `tests/audit-store.mts` that runs random data
+past a full sort and demands exactly the same top-K. Leave that comparison in
+place — a wrong bound makes correct hits disappear silently, with no error and
+only a worse answer to show for it.
+
+A warning for whoever re-measures this: a weak PRNG will lie to you. A linear
+congruential generator repeated the same vector every 26,165 rows, which made
+the eighth-best cosine 0.999 and the bound look as if it pruned more than half.
+That is deduplication being measured, not search.
+
+**Chrome has become a test dependency, but an optional one.** `sanitizeHtml`
+needs a DOM and no jsdom is going into the dependencies; `unit-sanitize.mts`
+therefore runs the cases in headless Chrome and skips itself if Chrome is not
+there (`CHROME_PATH` can point at it if need be). When you add a case, watch out
+for `</script>` in the test data: that closes the fixture's inline `<script>`
+prematurely, and that exact string is what you want to test.
+
+**The typecheck does not see dead code, and that is what costs the most here.**
+In `indexer.ts` there were two variables that were read but never assigned;
+`tsc` approves of that, and the consequence — every source showed its bare key
+as its label — was only visible in the running app. The same class of mistake
+came back during the rename to `sources`: `state` in `app.js` had a key
+`sources` twice (the citations of the answer and the source filter), and the
+last one won — `ask()` wiped your filter four lines after it had set it. If you
+add a variable that feeds a decision further down, write the test that pins that
+decision down straight away.
+
+**Node 24 or newer is a hard requirement, not a recommendation.** `node:sqlite`
+sat behind `--experimental-sqlite` up to 22.13 (before that:
+`ERR_UNKNOWN_BUILTIN_MODULE` on import, so the app does not start), and the
+`timeout` option of `DatabaseSync` only arrived in 24.0 and is silently ignored
+before that — which is why `store.ts` also sets `PRAGMA busy_timeout`. Do not
+lower `engines`.
+
+`tsx` is required in order to run: the code uses TypeScript parameter properties
+(`constructor(private readonly cfg: AppConfig)`), and Node's own type stripping
+does not support those. `node src/server.ts` therefore fails with
+`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`. Test scripts with TS syntax need the `.mts`
+extension, otherwise esbuild complains.
+
+## Invariants you must not break
+
+**Extraction — site furniture inside `<main>` has been the most expensive bug.**
+If `<main>` is the root, then everything is inside it, and the old filter
+(`parents('article,main').length === 0`) removed nothing at all. A left-hand
+menu inside `main` thus became a chunk full of menu labels on every single page:
+sixty pages, sixty chunks that contain "plugins" and say nothing about it,
+which with `topK: 8` crowd out the one real chunk. Hence the split:
+`CHROME_ALWAYS` (nav, footer, sidebar, toc, breadcrumbs) is removed everywhere,
+`CHROME_OUTSIDE_CONTENT` (header, aside, banner) only outside the content — on
+documentation sites an `<aside>` is a tip and belongs with the content. Do not
+add anything to the wrong list.
+
+**Extraction — cheerio's `.text()` glues block children together.** `<li><div>
+Plugins</div><div>Manage the plugins</div></li>` became "PluginsManage the
+plugins", and then the BM25 token `plugins` no longer exists. That is why
+`extractPage` inserts line breaks at `<br>` and around every block element
+before it walks the tree. `squash` cleans them up again and `tableToMarkdown`
+turns them into spaces inside cells — remove either of those two and the tables
+break.
+
+**Chunking — a heading is the proof that a section is real.** The noise
+threshold of 40 characters threw away `<h2>Plugins</h2><p>Not supported since
+3.0.</p>` (31 characters) in its entirety, while the heading is exactly the
+question being asked. The threshold now only applies to chunks *without* a
+heading; furniture does not have one.
+
+**The source filter sits inside the search query, not behind it.**
+`store.keywordSearch` and `store.vectorSearch` take a `Set<string>` of source
+ids. Filtering after scoring would make `LIMIT` apply to the unfiltered list: if
+you ask for eight chunks from source A and fifty from source B are at the top,
+you are left with none. `null` means everything and is deliberately something
+other than an empty set — nobody means "search in nothing" by selecting nothing,
+and that would produce an answer saying the sources do not mention anything
+about it. In the UI and in the API the same rule applies: everything selected =
+no `sources` parameter at all, so that a shared link does not freeze today's
+list of sources and a new source is counted in automatically.
+
+**A source is a declaration, not an instruction.** `sources[]` contains nothing
+more than `{ "id", "title" }`. It does not say where the content comes from,
+because the app does not fetch anything — that is done by the script that pushes
+to `POST /api/upload/<id>`. Do not put `url`, `path`, `scope`, `maxPages`,
+`include` or `exclude` back in there: `loadConfig` rejects them by name,
+precisely because "unknown key" would send you looking for a typo that is not
+there.
+
+**The `id` is permanent and is not derived.** It is in `pages.source` of every
+page. If you change it, the content underneath it is orphaned and the next
+startup cleans it up. There is deliberately no rename helper: the old
+`renameSite()` existed in order to move a *derived* key across, and that key no
+longer exists. An index from before this conversion still carries a `site`
+column with such a derived key; the store refuses to open it with an error that
+says what you have to do, because guessing would land content under the wrong
+source.
+
+**Deleting is explicit.** Taking a source out of `sources[]` cleans that source
+up at the next startup. `DELETE /api/upload/:source/:id` removes a single item,
+with the same Bearer token as uploading. An item missing from an upload is never
+proof that it has disappeared from the source. Deleting and uploading share a
+lock on `(source, id)` so that concurrent changes do not run through each other.
+
+**The item format lives in `src/upload.ts`, and that file knows no product
+whatsoever.** `{ url, body, format?, title?, lastUpdated?, id? }`. Four things
+you must not let slip:
+
+- `url` must be **absolute**, but not necessarily http or https. A second brain
+  addresses its notes with a scheme of its own (`obsidian://open?vault=…`) and
+  that is a perfectly good link; an http allowlist would shut such a source out
+  before you had even connected it. What does have to go is `javascript:`,
+  `data:`, `vbscript:` and `blob:` — that `url` becomes an `href` in the
+  citation list, and that text comes from outside. So: a denylist, and it sits
+  in three places: `src/upload.ts` (the real boundary), `scripts/upload.js` (to
+  catch it locally already) and `app.js` (second line of defense when
+  rendering). Forget one of them and it looks like it works until you hit
+  exactly that path — the script had its own copy and rejected `obsidian://`
+  while the server had long since accepted it.
+- `id` is **required**, just like `url` and `body`. It is the identity within
+  the source; without it the URL would play that role, and then a renamed page
+  produces a second row with the same content. The URL fallback is still in
+  `store.findPage()`, for rows from before this requirement.
+
+- **`format` may be absent; then `detectFormat()` guesses it.** That guessing is
+  deliberately asymmetric. Reading something as `html` when it is not silently
+  costs you content — the tags are stripped and a readable sentence is left
+  over, so you do not notice. The other way round is visible: then `<p>` stands
+  literally in the answer. So when in doubt, `text`. That is why `HTML_TAG`
+  demands a list of real tag names and does not go by a bare `<`: "replace
+  <yourname> with…" is text, not HTML. And what was guessed goes back in the
+  response (`detectedFormat`), so that the uploader reports it — a guess nobody
+  sees is precisely what this project does not want anywhere.
+
+- `format` has three values. `text` (the default) is escaped and wrapped in a
+  `<p>` per blank line; without those block boundaries `Key: PROJ-123` sticks to
+  `Summary:` and the BM25 token `PROJ-123` no longer exists — the same bug as
+  with cheerio's `.text()`. `html` is for what already *is* HTML (a scraped
+  page, Confluence DC's `renderedFields`). `markdown` is the form for an export
+  you build yourself: `## Heading` becomes a real heading, without escaping tags
+  inside JSON.
+
+  **Why that matters has nothing to do with the vector.** Not a single tag ends
+  up in the embedding: that gets `title › heading
+
+text` as plain text. What a
+  heading does do is two things plain text *cannot* express — where a section
+  starts, and what it is called. Without headings the chunker cuts on length (in
+  the middle of a comment) and `heading` stays empty, both in the embedding and
+  in the citation. Measured on a single issue: flat gave 1 chunk of 1134
+  characters without a heading, with headings 6 chunks of 95-219 characters.
+
+  `markdown` reuses `public/markdown.js` — the same renderer the UI uses for
+  model output — instead of a second implementation that is going to drift away
+  from it. The `[2]` source chips there sit behind `sourceCount`, and that is 0
+  here; so a comment that says "step [2]" does not become a link. Markdown has
+  no id on a heading, and that is exactly what turns a citation of "somewhere in
+  this ticket" into a link to *this* comment. Hence `## Comment — X
+  {#comment-88530}`, the kramdown notation. Watch the `HEADING_ANCHOR` regex: it
+  has to use `[^<]` and not `[\s\S]`, otherwise it runs past the next heading
+  and the anchor lands on the wrong chunk.
+- A `lastUpdated` that cannot be parsed is an **error** and does not silently
+  become zero: zero is 1 January 1970 and pushes the item as far down as it can
+  go.
+- One broken item is one `failed` in the result, not an aborted request. The
+  provider sends thousands of items and has to know *which* ones dropped out.
+
+An unknown field is *not* an error: the provider may know more than the app. The
+old field `html` *is* rejected by name — "field body is missing" would send you
+looking for a typo in a file that is simply from before this change.
+
+**The identity of a page is `id` within the source, not the URL.**
+`pages.external_id` is unique per source (partial index; `NULL` is allowed as
+often as it likes, because not every source sends an id). Without an id it falls
+back to the URL, the way it used to.
+
+That difference exists for one reason: renaming a Confluence page changes its
+URL — the title is in it. Comparing on the URL then gave a second page with the
+same content while the old one stayed, both citable, and from the answer there
+was no way to see which was the real one. Measured: the same id with a new URL
+now gives one row, with the new URL, and the old one no longer exists.
+
+The URL is not unique: different sources or item IDs may carry the same address.
+URL fallback is only allowed to a legacy row without an ID within the same
+source. The migration away from `UNIQUE(url)` preserves the primary page ID, the
+chunks, the vectors and the metadata. A URL conflict must never delete another
+item. Source citations therefore group on page ID.
+
+**Resuming and replacing are the same mechanism, and that mechanism is a hash.**
+`pages.content_hash` is SHA-256 over `itemAsDocument(item)` — so over the
+content, the `format` *and* the `title`, because all three determine the chunks.
+`ingestItem()` in `src/ingest.ts` uses it to decide:
+
+- Same hash → update the URL and the date without re-embedding; only skip if the
+  metadata is identical too. *This* is resuming: running an aborted upload again
+  skips whatever is already in. No `--resume` flag, no state in a file next to
+  the script — that would drift out of sync with the database as soon as you
+  rebuild `data/`.
+- Different hash → process again. *This* is replacing, and it also works when
+  the source does not update its `lastUpdated`. Measured: one out of twelve
+  items changed with an untouched date gave `1 saved, 11 skipped`.
+- Different embedding model → always redo. The old vectors then fall outside
+  `loadVectors` and the page would become unfindable while it is still there.
+- `?force=1` ignores everything.
+
+**Why the hash comes before `lastUpdated`:** a hash is a fact, `lastUpdated` is
+a claim by the source. Without a content hash an item is reprocessed once; the
+fingerprint check has to request such a record again as well. An identical date
+does not prove identical content. Never store a new transport fingerprint
+alongside old content that has not yet been compared against the upload.
+
+Without all of this, a nightly run costs 4000 embeddings for twenty changes.
+
+**That leaves `lastUpdated` with one job: the recency weighting.** If you change
+only the date, the hash stays the same and nothing is re-embedded — which is
+right, because the document is identical. There is a test on this.
+
+**Without `SITEMIND_ACCESS_TOKEN` the upload routes do not exist.** Off, not
+open. Every other endpoint of this app reads; this is the only one that writes,
+and it writes into the index that all visitors read. Whoever is allowed to push
+determines what the model will later cite *with* a source reference. Do not put
+an empty default there — then "forgot to set it" cannot be told apart from
+"deliberately off".
+
+**`SITEMIND_MCP_TOKEN` works the same way, and is deliberately a *different*
+token.** Without it `/mcp` does not exist. MCP only reads; whoever only reads
+should not hold a key that also lets you write into the index. So: two
+variables, and no fallback from one to the other.
+
+**MCP delivers chunks, not an answer.** `src/mcp.ts` has three tools —
+`sitemind_search_passages`,
+`sitemind_get_page`, `sitemind_list_sources` — and deliberately no `ask`. The
+client already *is*
+a language model; putting our chat model in between boils some ten passages back
+down to a single paragraph and makes our model server a bottleneck inside
+somebody else's agent. Retrieval is the part an agent cannot rebuild itself, the
+answer is not. For the same reason no `resources` and no `prompts`: there is no
+fixed list of documents to address.
+
+`src/mcp.ts` knows no HTTP and no Fastify — it is handed the store and the
+search worker and returns an `McpServer`. That is what makes it testable without
+a running app, and what makes a move to a separate process later on a question
+of transport. The tool descriptions are in English: that is the same language
+boundary as with the API, because an MCP client reads that text and makes its
+decisions on it.
+
+**The `/mcp` guard matches the routed path, never `req.url`.** `req.url` carries
+the query string while Fastify still routes the request, so `POST /mcp?x=1`
+compared unequal to `/mcp`, walked straight past the token check, and handed the
+whole index — every source, every passage, full page text through
+`sitemind_get_page` — to anyone who could reach the port. In the default
+single-port deployment that is the public website port. `routePath()` in
+`src/request.ts` exists for this; the upload guard's `startsWith` was always
+right, and only the MCP copy was wrong. There is a regression test on the query
+string, the empty query string, a fragment, and a wrong token.
+
+**Authentication belongs in `onRequest`, ahead of the body.** Fastify's order is
+`onRequest` → body parsing → `preHandler`. With the token checked in
+`preHandler`, an anonymous client could make the server buffer and `JSON.parse`
+a whole `maxUploadBytes` body, and could charge the admission counter without
+ever presenting a token — four idle sockets with an announced `content-length`
+were enough to give every real upload a 429, indefinitely, because Fastify
+disables Node's request timeout. Hence `requestTimeout` and `connectionTimeout`
+on the instance as well. A missing `content-length` now costs the worst case
+rather than nothing: `transfer-encoding: chunked` announced zero and defeated
+the very counter it fed.
+
+**We are on MCP SDK v2, and the installed `mcp-builder` skill is not.** This
+repository uses `@modelcontextprotocol/server` and `@modelcontextprotocol/node`
+at 2.1.0. The Node guide in `.claude/skills/mcp-builder/reference/node_mcp_server.md`
+still describes `@modelcontextprotocol/sdk` ^1.6.1 with imports such as
+`sdk/server/mcp.js`; follow it and you write code that does not even load. Use
+that skill for its `evaluation.md` and `mcp_best_practices.md`, and read the
+actual SDK for the code.
+
+`search` shares the `questions` queue with `/api/search`. Without that, one
+agent can occupy all the answer slots and a visitor gets nothing anymore. And
+the source filter goes along inside the search query, just like everywhere else:
+filtering afterwards would make `LIMIT` apply to the unfiltered list. An unknown
+source id is an error that names the known ids, and not a silent empty result —
+that cannot be told apart from "there is nothing about this in the index".
+
+**`joinChunks` has to put the headings back in.** `get_page` rebuilds a page
+from the chunks, and those overlap deliberately; the overlap is removed, and
+where it existed the chunks join seamlessly, so no blank line is put between
+them. The heading is *not* in `chunk.text` but in a field of its own — forget it
+and a page comes back as one block of paragraphs with no way to see where a
+section begins. There is a test on both.
+
+**The machine side is a plugin, not a separate file.** `/api/upload/*` and
+`/mcp` sit in `machineRoutes` in `src/app.ts` and are registered either on the
+main app or on a second Fastify instance, depending on `SITEMIND_MCP_PORT`. The
+split is therefore a setting and not a structure: a NetworkPolicy or a firewall
+targets a port and not a path. Fastify encapsulates a plugin, so with that port
+set both routes are *away* from the website port and the website is *away* from
+the second one — there is a test on both directions. Register on `scope` inside
+that plugin and not on `app`, otherwise everything lands on the main port after
+all and the variable silently does nothing.
+
+At shutdown the machine port closes *first*: `app.close()` runs the onClose hook
+that closes the store, and an upload that comes in at that moment writes into a
+database that is already gone.
+
+**The list of sources comes from the config, not from `pages`.**
+`stats().sources` used to run over `SELECT DISTINCT source FROM pages`, and then
+exactly the source that contains nothing yet is missing — which is the source
+you push to first, so there was nowhere you could select it. That applies to
+`/api/config` (the source picker in the UI) *and* to `GET /api/upload` (the list
+that `scripts/upload.js` shows).
+
+**`GET /api/upload` exists in order to validate the token *and* deliver the
+sources, in one call.** Hence an endpoint of its own and not `/api/config`: that
+way the provider notices a wrong token before having filled everything in,
+instead of at the first item.
+
+**Downloading and uploading are two different things, and only one of them lives
+here.** Draining a site or a system — Jira, Confluence, a website — is done by a
+script of your own, outside this project. What lives *here* is the uploading:
+reading files and sending them to `POST /api/upload/<source>`. For a while there
+was an `npm run crawl` in here that did both; that was a category error and it
+is gone. `crawler.ts`, `cli-crawl.ts` and `log.ts` are in the git history if you
+ever want the crawl rules back — they cover real bugs (link coverage, path
+scope, a timeout that did not cover the body) and are not free to write again.
+
+**`scripts/upload.js` is plain JavaScript and imports nothing from `src/`.**
+That is the whole reason it is not TypeScript: this way you copy one file to any
+machine with Node and it runs — no `npm ci`, no `tsx`, no repo. There is a test
+on that property, because one import line is enough to lose it. The price is
+that there is no typecheck on it; keeping it small is the only brake.
+
+**`server.maxUploadBytes` is in the config, not in the code.** Fastify allows 1
+MB by default and that is too little for a long Confluence page; the right limit
+depends on your content and not on the app. The limit applies to the whole
+request, even when that request contains an array of items.
+
+**The uploader deduplicates on `id`, and *only* on `id`.** It once did so on
+`url`, and since `id` became the identity that was the wrong key: two items with
+the same `id` collapsed into one page, the first one disappeared, and the run
+reported `1 new, 1 updated, 0 failed` — success, then. Two ids on one url are in
+fact allowed (the url is metadata), but it *is* the only route by which the same
+content ends up in the index twice. That is why the script does not reject it
+but counts it: `N item(s) share a URL with another id` in the closing line, per
+item under `--verbose`. Measured: `ITEM-999` with the url of `ITEM-000` gave two
+pages, both citable. So the id assignment should be stable in the script that
+produces the export.
+
+**A timeout is not a failure, and the script now does something with that.**
+Measured with the default flags (50 per batch, 4 at a time, 120 s) on 200
+Confluence-sized pages against a single embedding slot: all four requests ran
+into the deadline, the app had stored sixty of them in the meantime, and the
+script reported `0 new, 200 failed` with exit code 1. The app keeps working
+after the client gives up and commits per item, so a timed-out batch is
+partially there. Two consequences in `scripts/upload.js`:
+
+- After a timeout that batch goes past `POST /api/upload/:source/check`
+  (read-only, fingerprint). Whatever is there counts as `skipped` with the
+  reason `stored by the app before the client timed out`, and the closing line
+  names the count. That makes the exit code correct again.
+- `GET /api/upload` reports `embedConcurrency`, and without a `--concurrency` of
+  its own the script takes that as its ceiling. More concurrent requests than
+  embedding slots yields no throughput (measured: 4× parallel 5.4 items/s, 2×
+  parallel 7.8 items/s), only waiting time inside the deadline. An explicit flag
+  wins; the choice is then the user's.
+
+**Ctrl+C in the uploader prints a summary.** Without a handler the process ended
+on a progress bar, without a single figure about what had landed. Now one
+`AbortController` aborts the in-flight requests (together with the timeout, via
+`AbortSignal.any`), nothing new goes out the door anymore, and it prints
+`Interrupted in Ns: … · N item(s) handled, M not sent`, exit code 130.
+Deliberately no local state: the database is the state and a repeated run skips
+whatever is there.
+
+**Every request has a deadline.** `AbortSignal.timeout`, 120s by default,
+adjustable with `--timeout` or `SITEMIND_TIMEOUT_MS`. Without a deadline the
+uploader sat there indefinitely against an app whose model endpoint hangs —
+measured: still busy after 20 seconds. A timeout is **not** retried: three
+attempts of two minutes is six minutes on one item that probably is not coming
+back, and there is no need either: the next run compares again against what is
+there. A timeout on a batch can mean that some items have already been stored.
+
+**`bodyLimit` is set to 8 MB and that is a choice, not an inheritance.** Fastify
+allows 1 MB by default; a long Confluence page reaches that and then got a bare
+`Payload Too Large` back. The uploader now translates a 413 into a message that
+says what you can do about it.
+
+**The address of the app has to be http or https.** `new URL('localhost:4173')`
+simply parses — the scheme then becomes `localhost:` — and that is exactly the
+typo you make here. Without the protocol check in `normalizeBase` it got
+through and only the first request failed, with an error that said nothing. For
+the `url` of an *item* this does **not** apply: there a scheme of its own
+(`obsidian://`) is precisely what is allowed.
+
+**`--format` is a default, not an override.** An upload is usually in one form,
+so that form should be expressible once on the command line — but an item that
+carries a `format` of its own knows better than the invocation does, and a mixed
+batch has to keep working. `id` deliberately cannot be passed the same way: it
+belongs to the item and not to the run.
+
+**The script is tested as a separate process, not imported.** It calls `main()`
+on load, so `testUploadScript()` runs it with `execFile` against a fake app that
+records what came in. Do not use `execFileSync` there: it blocks the event loop,
+which means the stub server in the same process can never answer the child
+process's request — a deadlock that looks like a slow script. Before this test,
+nothing in the suite touched the file that your users get their hands on first.
+
+**The outcome per item is `new`, `updated`, `skipped` or `failed`.** Those four
+stand apart because otherwise the answer to "what happened to my upload?" is cut
+in half: on a repeated run you want to see *what* changed, not just *that*
+something changed. The server knows the difference because `ingestItem()`
+consults `store.pageState()` anyway — if the page did not exist, it is `new`.
+
+With `--force` the original assessment remains the honest answer: an item that
+already existed is reported as `updated`, not `new`.
+
+By default the script prints only `updated` and `failed` per line. Listing every
+skip would bury the two changes you are looking for under four thousand lines of
+"unchanged"; `--verbose` gives you all of them after all, `--quiet` only the
+closing line.
+
+**`title` is simply the title — there is no layer under it anymore.** The whole
+precedence arrangement (config override, then the crawled title, then the bare
+key) existed because the app crawled and therefore "saw" a page title. That is
+gone, and with it the `meta` key `siteTitle:`, `getSiteTitle`, `setSiteTitle`,
+`setTitleOverrides` and `siteLabel()`. Now `server.ts` passes
+`store.setSources(cfg.sources)` at startup and reads `store.sourceTitle(id)`
+from it. Consequence: adjusting a title in the config takes effect immediately
+at the next startup. That is also why `title` is required — without it the
+source picker would show the bare id.
+
+**The specific environment variable beats the general one.**
+`SITEMIND_CHAT_HOST` and `SITEMIND_EMBED_HOST` point at one endpoint;
+`OLLAMA_HOST` is the knob of the Ollama CLI and only fills in what nobody set
+separately. The embedding branch was missing that guard, so anyone who pointed
+at a remote embedder *and* had a local Ollama in `OLLAMA_HOST` was silently
+embedding against the wrong server — with vectors that mean nothing as a result,
+and without a single message. If you add a variable here, give it the same
+precedence.
+
+**`data/` is WAL and therefore three files.** `index.db`, `index.db-wal` and
+`index.db-shm`. In the image they live in `/data` (via
+`SITEMIND_DB_PATH=/data/index.db`, *outside* `/app`), so that Kubernetes does
+one volumeMount and the config does not have to go into the container along with
+it. Copying only the first one while the app is running loses everything that
+has not been checkpointed yet — measured: 80 out of 300 pages. Shutting down
+cleanly cleans up the WAL, after which `index.db` is complete on its own. If you
+ever put a backup command here, do it with `VACUUM INTO` or with the app
+stopped.
+
+That is why the `SIGINT`/`SIGTERM` handlers in `server.ts` come **before**
+`await connectOllama()` and not after it. That await lasts until
+`chat.startupTimeoutMs` (30s) plus the warmup, and warming up a large model
+takes minutes. If they came after it, Ctrl+C during that whole window would get
+Node's default behavior: `store.close()` then does not run and the WAL is not
+checkpointed. Do not put anything between `app.listen()` and that loop that can
+wait.
+
+For the same reason the `Dockerfile` starts `tsx` as PID 1 and **not**
+`npm start`. Measured with `docker stop` (SIGTERM): via npm the WAL stayed
+behind (`index.db` 4 KB, `index.db-wal` 119 KB, exit 1) because npm terminates
+on the signal *before* the child process has finished shutting down, after which
+the container kills the rest. `docker run --init` changes nothing about that
+(exit 143, same WAL). With `node_modules/.bin/tsx src/server.ts` the handler
+does run to completion: one `index.db`, no `-wal`/`-shm`, exit 0. Do not put
+`npm` back in between.
+
+**The recency weighting has its midpoint at 1, and that is the whole trick.**
+`recencyFactor()` in `search.ts` runs `1 + boost * (2w - 1)` with
+`w = exp(-ln2 * age / halfLife)`: `1 + boost` for something from now, `1` at the
+half-life, `1 - boost` for something much older. A page **without** a date gets
+exactly `1`. With a factor that can only go up, every dated item would beat
+every undated page purely because it carries a date.
+
+It is a reweighting of what has already been found, not a third RRF list: a
+brand-new but irrelevant item cannot get into the top-K, it can only rise within
+it. That is why the order in `search()` is now "fetch chunks, reweight, sort,
+*then* truncate" and no longer "truncate during the loop" — the age is in the
+chunk row. `search.minScore` applies to the **fused** score, before the
+weighting; otherwise the same `minScore` means something different per chunk.
+
+`recencyBoost: 0.15` and `recencyHalfLifeDays: 180` are reasoned, not measured.
+`recencyBoost: 0` turns the weighting off and has to give back exactly the old
+ordering; there is a test on that. They are two separate fields and not a nested
+object, because `mergeSection` is shallow and `checkTypes` looks at primitives —
+a nested object would come in unchecked.
+
+**Store — FTS5 is optional.** Not every Node build has it. If it is missing,
+search runs vector-only instead of crashing. Everything that touches
+`chunks_fts` has to sit behind `this.hasFts`. When opening, the store repairs
+the keyword index if it has drifted out of sync with `chunks`.
+
+**The interface is available in five languages, the server's messages are not.**
+`public/i18n.js` carries all the UI text (nl, en, de, fr, es) plus the list of
+flags, and stands apart from `app.js` for the same reason as `citations.js`: pure
+data plus one function, and therefore testable. In the HTML,
+`data-i18n="key"` points at the content and
+`data-i18n-attr="placeholder:key,aria-label:key"` points at attributes — the
+latter because an untranslated placeholder is precisely what does *not* stand
+out. Three rules:
+
+- **A gap falls back to English, not to the bare key.** A stray English sentence
+  in a Spanish interface is annoying; `index.ready` on screen is broken. The
+  regression test *does* reject every gap, because the fallback is what makes a
+  forgotten translation invisible.
+- **A forgotten marker *never* stands out in English**, because then the HTML
+  already carries the right text. That is how the hero search field stayed
+  untranslated: `data-i18n-attr` was on the field in the header and not on the
+  one in the middle, because the two are indented one line differently. Three
+  tests now cover this, and all three of them look the *other* way than you
+  would expect: every `placeholder` and `aria-label` in the HTML *must* be
+  marked, every key in the table *must* appear in the test list, and in `app.js`
+  no literal sentence may go to `textContent` anymore. Excluded is everything
+  that is data (site title, model name, the question) and everything that comes
+  from the server.
+- **Menus that are built once do not switch along by themselves.**
+  `applyLanguage()` therefore calls `renderSourcePick()` and not
+  `syncSourcePick()`: the latter touches the checkmarks and the button, but not
+  the "All sources" line *inside* the menu — that one was set when the config
+  was loaded and stayed put afterwards. The same goes for a button that
+  temporarily replaces its text: remember the key, not the text, otherwise the
+  old language comes back after restoring it.
+- **The chosen language weighs more heavily than the language of the question.**
+  `languageRule()` in `answer.ts` sets `Write in French.` as soon as the visitor
+  has chosen French, even if they typed Dutch — they are looking at a French
+  page. Without a choice, the old "follow the question" remains. The code goes
+  through `isAnswerLanguage()` before it touches the prompt: that is input from
+  outside and would otherwise end up literally in the system prompt.
+- **That line in the system prompt is not enough — the demand has to come *after*
+  the question.** Measured with `mistral-small:24b`: as a bullet at the end of
+  the system prompt, `lang=fr` and `lang=de` both gave a perfectly tidy Dutch
+  answer. The last thing the model reads before it writes are the Dutch chunks
+  and the Dutch question, and it mirrors that language. `languageDemand()`
+  therefore sits as the closing line of the user turn, after the question; with
+  that, French, German and Spanish did come out. Two regression tests guard that
+  it is there *and* that it comes after the question. Note the difference with
+  the warning above about the `auto` rule: *there* no language may be named,
+  here it very much may — the visitor has chosen it explicitly.
+- **The guard in `route()` has to take the language into account.** It skipped a
+  repeated question on question, mode, sites and view — but not on language. So
+  a language switch did change the buttons and not the answer, and that looks
+  like a half-broken translation. `state.answerLanguage` remembers which
+  language the answer currently on screen was written in; it is separate from
+  `state.language`, because the latter has already been updated by the time
+  `route()` has to decide.
+- **`?lang=` is *always* in the URL of a question**, unlike `sites`. The answer
+  *is* written in that language, so a shared link without the language delivers
+  something other than what it promises.
+
+What is not translated and should not be either: the config errors and the
+terminal lines. Those are for whoever runs the app, not for whoever visits it.
+`emptyAnswer()` is the exception — that is the answer itself.
+
+**The layout language sits in three places and has to stay in sync:**
+`public/page.css` (the style), `skills/page-render.md` (what the model knows),
+and the allowlist in `public/sanitize.js` (what survives). If you add a class in
+one place only, it visibly does nothing — or worse, it is silently filtered out.
+
+**Model output never goes straight into the DOM.** It is text from a language
+model about content from a foreign website. `sanitizeHtml()` is not optional.
+
+**The examples in `docs/` are executed, not just read.**
+`testDocsExamples()` pulls every ```json block out of `docs/*.md`, runs it
+through `readItems` and chunks it. Documentation nobody executes ages silently:
+rename a field and the examples somebody starts out with are no longer correct.
+If you add an example, it falls under this automatically. That paid off
+immediately — the JIRA example produced five chunks where the text claimed four,
+because the metadata line above the first heading survives on its own.
+
+**The statistics page hangs off `/api/stats`, not off `/api/status`.** The
+latter is requested every 15 seconds by every open tab; the per-source count
+runs over the chunks and costs 137 ms on 800,000 chunks against 6 ms for
+`stats()`. Fine if somebody explicitly asks for it, not as background noise. So
+do not add anything to `stats()`.
+
+The page also shows a source that is **no longer in `sources[]`** but still has
+rows (`inConfig: false`). That is not an error but it is something to see: at
+the next startup it gets cleaned up, and that is the only place that erases a
+whole source.
+
+`#stats` in the URL opens it immediately — bookmarkable, and the only way to
+take a screenshot of it with headless Chrome. The hash goes through
+`replaceState` and not through `location.hash = …`: the latter fires `popstate`,
+and `route()` would then put the whole question to the model again.
+
+## Conventions
+
+**Everything in this repository is English.** Comments, identifiers, file names,
+error messages, the server's terminal output, config errors, test names, every
+Markdown file, the Dockerfile, the Kubernetes manifests and `.env.example`. No
+exceptions, and no "but this line is only for us". The project is open source
+and international; a contributor who cannot read the comments cannot fix the
+bug they explain.
+
+**The one piece of Dutch that stays is product content.** `public/i18n.js`
+carries the interface texts in five languages, and `nl` is one of them —
+alongside `de`, `fr` and `es`. Those are translations for visitors, not source
+language. The same goes for the five sentences in `NOT_FOUND` in `answer.ts`
+and for the Dutch BM25 stopword list in `store.ts`, which is behavior: translate
+it and keyword search changes.
+
+**The site stays multilingual, and that has a cost.** A Spanish visitor who gets
+an English error line is exactly the half-translation the rest of this project
+guards against. So every visitor-facing error carries a `code` next to its
+English `message` (`error.noquestion`, `error.toolong`, `error.empty`,
+`error.internal`); `showError()` in `app.js` looks it up in `i18n.js` and falls
+back to the server's English text when it does not know it. That fallback is
+deliberately not a bare key on screen: a new code from a newer server should
+produce a readable sentence, not "error.toolong".
+
+Two messages deliberately carry **no** code: a `ModelError` and the offline
+notice. They name a host and sometimes a command ("start `ollama serve`"); that
+is the next step for whoever runs the app, and an i18n key would hide it.
+`explainEmptyIndex()` goes to the log rather than to the browser for the same
+reason — a visitor has no use for "node scripts/upload.js".
+
+**The UI's default language is English** (`DEFAULT_LANGUAGE` in `i18n.js`), and
+so is the text hard-coded in `index.html`. A visitor's own language still wins:
+`?lang=` first, then their stored choice, then the browser's. The default only
+decides what someone with no preference at all sees, and for an international
+project that is English.
+
+- **Prompts to the model in English** — small models follow English
+  instructions noticeably better. Do not name an example language in the
+  language rule: "answer in Dutch if the question is Dutch" pushed
+  `llama3.1:8b` into Dutch for English questions.
+- Comments explain *why*, not *what*. Follow the existing style.
+- Error messages name the next step. "The index is empty" is a dead end;
+  `explainEmptyIndex()` shows how to do it properly.
+
+**A page that loses its text has to be cleaned up.** `indexPage()` calls
+`store.removePage` as soon as no chunks are left. Without that it was neither
+upserted (no chunks) nor cleaned up, and its old content stayed there forever —
+the model would then cite text that is no longer on the source, *with* a source
+link that does not contain it.
+
+The old safeguard "cleanup is only allowed after a healthy crawl" disappeared
+along with the crawl: the app no longer has a run with a beginning and an end,
+so there is no harvest to compare against either. Individual deletions go
+through the explicit DELETE endpoint — see the sources section above.
+
+**Vectors carry their provenance.** `pages.embed_model` says which model they
+were made with, and `loadVectors(model)` filters on that. The old majority
+heuristic on dimension did not even see two models *with* the same dimension
+(bge-m3 → mxbai, both 1024) and simply compared them against each other. Leave
+that filter in place, even though it looks redundant.
+
+**Model errors carry their status code.** `ModelError.status` is `null` on a
+connection error and otherwise the HTTP status. It determines whether the
+indexer makes a retry (5xx yes, 4xx no) and whether the hint "start `ollama
+serve`" is allowed — if the server answered with a status, then it *is* running
+and that hint is misleading. With protocol `openai` that hint is wrong anyway:
+there you do not start anything with `ollama serve`. And `chatStream` sends
+`think: false` only to Ollama models that have the `thinking` capability;
+sending it blindly gives HTTP 400.
+
+**Two protocols, one seam.** `src/provider.ts` is the only place that knows
+which server does what; `src/ollama.ts` and `src/openai.ts` are bare protocol
+and `src/model.ts` is the shared HTTP work. The rest of the app calls `embed()`
+and `chatStream()` and notices no difference. Four things you must not turn
+around:
+
+- **Detection tests `/api/version` before `/v1/models`.** Ollama also serves an
+  OpenAI layer. If detection guesses "openai" there, *nothing* breaks — only
+  `keep_alive` and the `thinking` capability disappear, and nobody notices that
+  until a thinking model leaves the page empty for minutes.
+- **The OpenAI stream is SSE, not NDJSON.** `data: {…}` per line, `[DONE]` as
+  the closing marker, the token in `choices[0].delta.content`. And
+  `stream_options.include_usage` has to be sent along, otherwise no `usage`
+  comes back and the truncation warning that *does* exist with Ollama
+  disappears — silently.
+- **`num_ctx` does not exist with OpenAI.** There the window is fixed at startup
+  (`--max-model-len`); `chat.numCtx` is then an *assumption about that server*
+  which only bounds the prompt budget in `answer.ts`. If it is out of step, you
+  over- or underestimate that budget.
+- **Discovery happens once per endpoint** (`resolved`, a WeakSet). Without that
+  memoization every question and every embedding batch costs two extra requests
+  in order to establish something that does not change for the lifetime of a
+  process.
+
+**Embedding also happens on every question.** This is the easiest point of the
+whole architecture to forget: `search.ts` embeds the question before any
+searching can be done, because it has to land in the same vector space as the
+chunks. So a ready-made index does take the embedding model out of the
+*indexing* path, but not out of the *question* path. `"embed": null` is
+therefore a real choice and not an optimization: it switches vector search off
+entirely and leaves only FTS5. The indexer then writes pages and FTS chunks
+without embeddings, and both the terminal and the UI say that only keyword
+search is being used. If FTS5 drops out *as well*, there is nothing left to
+search with and the server warns about that separately — either of the two on
+its own is survivable, together it is a dead product.
+
+**The per-request deadline must not cut the answer off.** A fetch signal keeps
+hanging on the body stream after the headers. Measured: a healthy stream that
+sends a line every 100 ms was truncated by a deadline of 500 ms after 4 of the
+20 pieces. With a chat answer that is fatal — 1500 tokens at ~8 tok/s takes well
+over three minutes against a `REQUEST_TIMEOUT_MS` of 120 s — and because that
+error carries *no* status, `noteOllamaFailure` afterwards put the app offline
+for *every* visitor. `withDeadline()` therefore returns a `detach()`, and
+`post(..., streaming = true)` calls it as soon as the headers are in; from that
+point on `IDLE_TIMEOUT_MS` guards the silence. Set `streaming` only on the two
+`chatStream` calls, never on `embed` or a probe: there the clock very much does
+have to cover the body.
+
+**The vector cache must not evict and must not reorder.** `loadVectors` scans
+every single search in `ORDER BY id`, and that is the pessimal case for LRU.
+Measured with a cache that could hold half the pages: a 5% hit rate instead of
+50%, because every miss threw away exactly the page that was up again a few
+steps later. Keep-what-is-there keeps the head of the scan permanently resident.
+Space is freed via the revision invalidation; *that* is the only thing that
+should evict on grounds of content.
+
+**`bumpRevision()` alongside `recordChange()`, and that difference is not a
+detail.** The search worker resets the *whole* cache if `PRAGMA data_version`
+moves while `vectorRevision` stays the same — the safety net for writers outside
+the app. A write of our own that only touched metadata looked exactly like that:
+the branch in `updatePageMetadata` that only updated `input_hash` marked
+nothing, after which every question during a resumed run read the complete cache
+off disk again. If you touch vectors, use `recordChange`; if you only touch
+metadata, use `bumpRevision`.
+
+**An unhandled rejection terminates the process.** `connect()` deliberately
+rethrows everything that is *not* a `ModelError`, and `scheduleReconnect()`
+calls `connectOllama()` with `void`. Reachable with the default settings: the
+warmup embedding goes through the same WorkQueue as the uploads, so during a
+bulk upload it gives a `QueueFullError` — not a `ModelError`. `runConnect`
+therefore catches *everything* and schedules a retry, `scheduleReconnect` has a
+second `.catch`, and `server.ts` does `connectModels()` without `await` but
+*with* a `.catch`. Do not remove any of those three: the process then stops
+without the `onClose` hook running, and therefore with an uncheckpointed WAL.
+
+**A dead search worker restarts, and `/api/status` says so.** `stopped` was set
+and never cleared, so every question failed for the rest of the process's
+lifetime while the status bar stayed green — that one reads the store on the
+main thread. The worker carries the vector matrices, so OOM is the most likely
+end here and that is precisely what is recoverable. `SearchWorker.health()`
+hangs under `search` in `/api/status`; in Kubernetes the livenessProbe should be
+looking at that.
+
+**The content of a passage sits inside a fence.** `hit.text` went into the
+prompt raw with `\n\n` as the only separator, so whoever is allowed to write in
+the source could imitate a next, non-existent passage: its own number, its own
+`Source:`, a date newer than any real page, and a `URL:` of its own. If the
+model cited that invented number, `buildCitations` linked it to a *real* page.
+`passageFence()` makes an unguessable marker per request; `excerpt()` puts it
+around the content and `CONTEXT_INTRO` explains what it means. The budget
+accounting stays correct because `selectContext` uses the same `excerpt()` for
+the overhead — so pass the fence to both.
+
+**The token estimate is off by a factor of two with a lot of punctuation.** ~3
+bytes per token holds for running text; measured upper bounds are 2.68 for a
+markdown table, 2.09 for a list of ids and 1.89 for minified JSON — exactly what
+a Confluence or Jira export produces. Underestimating costs you the system
+prompt (Ollama truncates from the front, vLLM refuses with HTTP 400);
+overestimating costs one chunk. See `tokenCost()`; the truncation branch uses
+the same measure.
+
+**`detectFormat` separates block tags from inline tags, and looks past code.**
+You do not accidentally write block tags in markdown and they decide
+immediately. `<br>`, `<a>`, `<b>` and `<code>` on the other hand *do* occur in
+markdown: a `<br>` in a table cell is the common trick for a line break. One
+combined list caused a Jira export to be read as `html`, after which the
+headings disappeared, `heading` stayed empty and the chunker cut on length
+instead of on section. Code is stripped first, because on a documentation site
+writing *about* `<div>` is perfectly normal.
+
+**`HEADING_ANCHOR` may contain inline markup.** With `[^<]` the match stopped at
+the first inline tag: `## Comment — **De Vries** {#comment-1}` got no `id` (so
+the citation landed on the top of the page) *and* `{#comment-1}` stayed
+literally in the heading text, and thereby ended up in `chunks.heading`, in FTS
+*and* in the embedding. The warning still holds: not `[\s\S]`, but a negative
+lookahead for a heading boundary.
+
+**The deduplication in `chunkPage` looks at heading *and* anchor, not just at
+text.** Headings are not a block, so two sections with the same sentence stood
+right next to each other in `page.blocks`. Measured: "Windows → Not supported"
+followed by "Linux → Not supported" made the entire Linux section disappear,
+after which a question about Linux produced the Windows chunk *with* a source
+citation.
+
+**Unknown keys are an error at the top level *too*.** `mergeSection` rejects
+them inside a section; `loadConfig` read the top level by hand and checked
+nothing. `"serach": { "topK": 20 }` loaded without a word, and `"dbpath"` with a
+lowercase p silently put the index back on the default path instead of on the
+volume.
+
+**The dimension of the embedding model is pinned down in `meta`.**
+`pages.embed_model` is a *name*, and that does not change when the model
+underneath it *does* change. If a build with 768 dimensions arrives under the
+same name, the changed pages get 768 and all the others keep 1024;
+`vectorSearch` skips deviating dimensions, so from that moment on vector search
+only yields that handful. No error, no warning, and BM25 keeps working — so it
+looks healthy. That is why `indexPage` writes `embedDim:<model>` and refuses a
+deviation *with* a next step.
+
+**`chunkPage` flushes *before* appending, not after.** Afterwards, every chunk
+overshot `targetChars` by the full length of the last block — measured 2851 at a
+limit of 1400 — and undid the cutting work of `splitOversized`. On top of that,
+a table that does not fit in one chunk gets its header row plus separator row
+before *every* piece; without that, everything after the first piece is no
+longer a table and the model cannot see what column 3 means.
+
+**`th` and `td` belong in `BLOCK_ELEMENTS`, and the descend branch looks at
+`pre,table,h1..h6`.** Otherwise a table inside an `li` or a `blockquote` went
+through `$el.text()`: cell text glued together into "NameStatus" and the column
+relationship disappeared. A heading inside such a container never reached
+`headingPath` — Confluence panels regularly render as `blockquote` — so that
+chunk missed both its heading context and its deep link, and the heading
+exception to the noise threshold did not apply.
+
+**`find()` *with* a context is quadratic in the number of direct siblings.**
+Cheerio sorts that result with `compareDocumentPosition`, and that looks up, per
+node, its index in the parent's child list. Measured: 542 ms for a flat page
+with 8000 paragraphs, against 192 ms with the `scopedFind()` helper that
+searches document-wide and filters. Even a selector with zero hits cost 67 ms,
+because it is in the sorting and not in the matching.
+
+**`/api/stats` runs on the main-thread store, not via the search worker.** That
+worker handles messages strictly serially, and `detailedStats()` is a LEFT JOIN
+with GROUP BY over all the chunks. For as long as it ran, *every* question stood
+still. The reason for doing it in the worker (one connection per database) did
+not apply: `app.ts` has its own store. There is a five-second cache on it.
+
+**The connection generation determines whether an error still counts.**
+`noteOllamaFailure` only looked at `ollama.ok` at the moment of the error. A
+question that hit its deadline after 120 s while the reconnect had already
+succeeded at t=15 s still put the app offline for everybody — on the grounds of
+an error that was 105 seconds old. Every route records `connectionGeneration`
+before the work and passes it along.
+
+**An SSE consumer that does not read gets 30 seconds.** Waiting for `drain` with
+only the close signal meant waiting until the OS gave up on the TCP connection:
+one sleeping mobile tab thus occupied one of the two answer slots for hours, and
+the heartbeat did not notice because it skips the write as soon as
+`writableNeedDrain` is set. After the deadline comes `destroy()`, because only
+then does `close` fire and only then does `clientAbort` stop the work behind it.
+
+**Upload bytes are bounded before reading.** The queue bounds the *work*; the
+429 only came after buffering and parsing the body. With four concurrent uploads
+plus sixteen waiting, twenty requests of `maxUploadBytes` could be inside the
+app at the same time. The `onRequest` hook counts the announced bytes;
+`bodyLimit` remains the hard limit per request.
+
+**The system role is not universal.** Gemma-style chat templates reject it with
+HTTP 400 from inside the Jinja template. `provider.ts` tries it once, and after
+that folds the system text into the first user turn (`foldSystemIntoUser`). That
+retry is safe because the 400 falls before the first token; do not move it to a
+place where streaming may already have started.
+
+**Historical measurement from before the search worker.** Measured on a
+synthetic index of 800,000 chunks (roughly 200,000 Confluence pages), 1024
+dimensions, a 3.7 GB database. Three things turned out to be expensive, and all
+three for a reason that is invisible at small scale:
+
+- **`keywordSearch` did two joins that did nothing.** `JOIN chunks` and
+  `JOIN pages` are only there in order to be able to filter on source. Without a
+  filter they cost two index lookups per hit: **6308 ms → 35 ms** for one rare
+  word. So build the query in two forms and leave the joins out when `sources`
+  is `null`.
+- **`vectorSearch` created an object per chunk and sorted all of them.** 800,000
+  allocations plus a sort of 800,000 elements in order to keep 60 of them — more
+  work than the cosine itself. Now a top-K in two flat arrays: **844 ms → 515
+  ms**, and the remaining time *is* the cosine (measured separately: 513 ms).
+- **`stats()` grouped without an index on `pages.source`**, and is requested
+  every 15 seconds by every open tab: **110 ms → 25 ms**.
+
+The cold vector search went from 24427 ms to 4459 ms, but that is a side benefit
+of less allocation. Since the review of 2026-09-10, retrieval runs in a worker
+and vector matrices are updated per page. The cold first search stays linear, but
+one upload no longer causes a full rebuild. `npm run benchmark` measures these
+paths on temporary data.
+
+## Pitfalls that have cost time
+
+- **In `page.css` every `> * + *` spacing rule loses to the component resets.**
+  `.doc > * + *` is (0,1,0); `.doc p { margin: 0 }` and `.doc h1, .doc h2,
+  .doc h3 { margin: 0 }` are (0,1,1) and therefore always won. Only elements
+  *without* a margin rule of their own (`.grid`, `.callout`) got their 30px —
+  the lede stuck to the title and every heading to the block above it. That was
+  masked with `margin-bottom: -12px` on the headings, which at document level
+  worked out exactly right (30 − 12 = 18) but leaked in every container with a
+  smaller spacing of its own: in a `.card` it became 8 − 12 = −4 and the heading
+  slid *over* its own paragraph. All the spacing now sits in one block at the
+  bottom of `page.css`, every rule *with* a type selector so that it weighs as
+  much as the reset, sorted from generous to tight. Do not move that block
+  upwards, and never put a negative margin in it. Containers have `.doc` in
+  front of them for the same reason (`.doc .card > * + *`), just like
+  `.doc .tags`.
+- **The source highlight cannot lean on `:target`.** There *is* a
+  `.source:target` rule, but it never fires: the click deliberately uses
+  `history.replaceState` instead of `location.hash`, otherwise the back button
+  produces a popstate and the whole question goes to the model again. And
+  `#source-3` points at an empty `span.source-anchor` *inside* the row, not at
+  the row itself — hence `closest('.source')` in `highlightSource()`. Those
+  little anchors hang **inside `.source-title`** and not loose in `.source`: as a
+  direct child they are flex items, and then the row's `gap: 8px` does count
+  between them as well, even though they are zero wide. Every extra citation
+  thus pushed the site name 8px to the left — measured with four numbers: 37px
+  of margin on the right instead of 13px, which made the right-hand edge appear
+  to jump about from row to row. The forced reflow (`void row.offsetWidth`) is
+  there because removing-and-putting-back within one frame otherwise counts as
+  "nothing changed", and clicking the same number twice visibly does nothing.
+- **`[hidden]` loses to a `display` of its own.** `.offline { display: flex }`
+  made the `hidden` attribute meaningless, and `<section class="results"
+  hidden>` was never made visible. There is now
+  `[hidden] { display: none !important; }` in `style.css`; leave that in.
+- **A source row names its site as soon as there is more than one.** Two sites
+  can both have a page called "Getting started", and then there are two
+  identical rows and no way to see which is which. That is why `StoredChunk`
+  carries `site` *and* `siteTitle`; that label comes from `meta` and can
+  therefore not be joined in, which is why `getChunks` looks it up once per site
+  and not per chunk. With a single source it is left out — then every row says
+  the same thing and it is noise instead of answer. In the layout the site name
+  does *not* shrink along: the title already wraps over several lines anyway,
+  and a label truncated to "User Manual Ha…" is precisely what fails to answer
+  the only question that column asks.
+- **The source list groups per page, not per chunk.** The search returns chunks:
+  four passages from the same manual are four hits, and ungrouped that page
+  appeared in the list four times — with a heading, a quote *and* a URL per row.
+  That left everything there except the answer to the only question the list
+  asks: where does this come from? `groupByPage()` sits in
+  `public/citations.js` and not in `app.js`, because `app.js` touches the DOM on
+  import and is therefore untestable. Watch the `source-N` ids: the model cites
+  per chunk, so one row carries several numbers — the first as the `id` on the
+  link, the rest as empty `span` anchors inside it. Remove those and a click on
+  `[2]` no longer jumps anywhere.
+- **`describeFetchError` lives in `src/neterror.ts`, not in the crawler.** As
+  long as it only lived there, a closed Ollama port and a non-existent host both
+  gave the same meaningless "fetch failed".
+- **The sanitizer sets `target`/`rel` *after* the attribute loop.** The loop runs
+  over a snapshot, so a `target` that was *in* the tag after the `href` wiped out
+  the value it had itself just set. And only `#source-N` is an allowed anchor:
+  every other fragment goes nowhere (ids are stripped) but *does* fire
+  `popstate`, and then the whole question was put to the model again.
+- **Nothing may sit below the answer while it is streaming.** The sources come in
+  before the first token (measured: `sources`, *then* 123 token events), but they
+  are displayed *below* the answer. Putting them down straight away meant they
+  were pushed downwards for the entire length of the stream. `renderSources` is
+  therefore only called in `finish()`; the `sources` event only remembers. The
+  count *is* needed immediately, though, because the renderer only makes `[3]`
+  clickable if source 3 exists.
+- **`route()` runs *before* the network calls at startup.** If it came after
+  them, a shared link with `?q=…` would first show you the home screen while the
+  config and the status were on their way, and the question would only be sent
+  afterwards. `ask()` does not need the config — that only fills in the model
+  name.
+- **The frontend has no build and therefore no typecheck.** If you rename a field
+  in `state`, nothing notices. That is how the copy button copied `undefined`
+  for months (`state.markdown` no longer existed, it had become `state.raw`).
+- **Layout you *can* see here, and that pays off.** You do not need a test setup
+  for the UI in order to find a cascade bug — a standalone little HTML file that
+  loads `style.css` and `page.css` with some representative markup in it, and
+  then:
 
   ```bash
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless \
@@ -854,162 +1047,167 @@ meer. `npm run benchmark` meet deze paden op tijdelijke data.
     --screenshot=na.png --allow-file-access-from-files fixture.html
   ```
 
-  Zo kwam de specificiteitsfout hierboven boven water, en meteen nog twee die
-  niemand gemeld had. Voor DOM-logica werkt dezelfde truc met `--dump-dom` en
-  `--virtual-time-budget=2000`: laat het script zijn uitkomst in een `<pre>`
-  zetten en lees die terug. Doe dit bij élke wijziging in `page.css` of
+  That is how the specificity bug above came to light, and straight away two
+  more that nobody had reported. For DOM logic the same trick works with
+  `--dump-dom` and `--virtual-time-budget=2000`: have the script put its outcome
+  in a `<pre>` and read that back. Do this on *every* change in `page.css` or
   `style.css`.
-- **Ollama-fouten en afgebroken verzoeken zijn niet hetzelfde.** Een bezoeker
-  die wegklikt levert een `AbortError`; die mag niet als `OllamaError` worden
-  ingepakt, anders markeert de app Ollama als offline voor iedereen.
-- **De server is stil tijdens het indexeren geweest.** Dat is niet te
-  onderscheiden van een vastloper. De eerste poging hing de console aan
-  `onProgress`, en dat werkte niet: die stroom is bewust afgeknepen (250 ms in
-  de indexer, nog eens 3 s in de server) en draagt één veranderlijk
-  `message`-veld, dus een run van twaalf pagina's kwam eruit als twee regels
-  zonder één URL. Sindsdien zijn er twee kanalen en die hebben elk hun eigen
-  taak — meng ze niet:
-  - `onProgress` — afgeknepen momentopnamen voor de UI (SSE, statusbalk).
-  - `onEvent` — losse `IndexEvent`s, niet afgeknepen, één per pagina. Hierop
-    hing `src/log.ts`. Beide zijn met het crawlen mee verdwenen: de app heeft
-    geen run meer met een begin en een eind, dus er is geen voortgang om te
-    tonen. Wat een terminal nu te zien krijgt, zijn de regels van
+- **Ollama errors and aborted requests are not the same thing.** A visitor who
+  clicks away produces an `AbortError`; that must not be wrapped as an
+  `OllamaError`, otherwise the app marks Ollama as offline for everybody.
+- **The server has been silent during indexing.** That is indistinguishable from
+  a hang. The first attempt hung the console off `onProgress`, and that did not
+  work: that stream is deliberately throttled (250 ms in the indexer, another 3 s
+  in the server) and carries one mutable `message` field, so a run of twelve
+  pages came out as two lines without a single URL. Since then there have been
+  two channels and they each have their own task — do not mix them:
+  - `onProgress` — throttled snapshots for the UI (SSE, status bar).
+  - `onEvent` — individual `IndexEvent`s, not throttled, one per page.
+    `src/log.ts` hung off this one. Both disappeared along with the crawling: the
+    app no longer has a run with a beginning and an end, so there is no progress
+    to show. What a terminal gets to see now are the lines from
     `scripts/upload.js`.
-- **De gebruiker wil een exact itemtotaal en een vaste voortgangsbalk.**
-  Daarom telt `countItems()` reguliere JSON-bestanden vooraf, inclusief arrays,
-  met maximaal vier gelijktijdige reads. Alleen aantallen blijven bewaard;
-  daarna leest de uploadpipeline bestanden opnieuw in zijn begrensde buffers.
-  Deze expliciete wens vervangt de eerdere afspraak om alleen bestanden te
-  tellen en vóór de eerste upload geen inhoud te lezen. Geen stille telfase:
-  de terminal toont eerst `Counting items...` met de bestandsvoortgang.
+- **The user wants an exact item total and a fixed progress bar.** That is why
+  `countItems()` counts regular JSON files up front, arrays included, with at
+  most four concurrent reads. Only the counts are kept; after that the upload
+  pipeline reads the files again in its bounded buffers. This explicit wish
+  replaces the earlier agreement to count only files and to read no content
+  before the first upload. No silent counting phase: the terminal first shows
+  `Counting items...` with the file progress.
 
-  De uploadbalk telt afgeronde items, inclusief fouten, en toont percentage en
-  `(processed out of total)`. Daaronder staan de vier statustellers, vast
-  uitgelijnd. Losse itemregels alleen met `--verbose`; foutdetails blijven in
-  het eindresultaat staan. Omgeleide output gebruikt geen cursorcodes.
+  The upload bar counts completed items, errors included, and shows a percentage
+  and `(processed out of total)`. Below it are the four status counters, fixed in
+  alignment. Individual item lines only with `--verbose`; error details stay in
+  the final result. Redirected output uses no cursor codes.
 
-  FIFO's en andere streams worden niet vooraf geopend: die zouden de telfase
-  blokkeren of inhoud consumeren. Hun totaal is onbekend totdat ze gelezen
-  zijn. De bestaande FIFO-test moet blijven slagen. De ID-controle blijft over
-  de hele import bestaan, nooit per bestand; verschillende ID's mogen dezelfde
-  URL dragen, ook binnen één batch.
-- **`tests/` viel buiten de typecheck.** `tsconfig.json` had alleen `src` in
-  `include`, dus een testfixture die niet meer bij zijn type paste (een veld
-  erbij in een gedeeld type) bleef stil kapot: `undefined` waar een getal hoorde.
-  Nu staat `tests` erin, met `allowJs` erbij omdat de tests `public/markdown.js`
-  importeren. `public/` zelf wordt nog steeds niet gecontroleerd.
-- **Certificaatcontrole uitzetten werkt procesbreed, niet per verzoek.** De
-  fetch van Node kent geen `rejectUnauthorized`; de enige knop is
-  `NODE_TLS_REJECT_UNAUTHORIZED`, en die geldt voor élke TLS-verbinding van het
-  proces — ook die naar de modelserver. Er zit daarom geen knop meer voor in
-  deze app. Heeft het script dat jouw inhoud ophaalt een intern certificaat te
-  slikken, dan hoort die vlag daar te staan en niet hier.
-- **`npm install <pkg>` heeft hier ooit de devDependencies gesloopt.** Wil je
-  iets tijdelijks installeren voor een test, doe dat in een aparte map buiten
-  het project.
+  FIFOs and other streams are not opened up front: they would block the counting
+  phase or consume content. Their total is unknown until they have been read. The
+  existing FIFO test has to keep passing. The ID check spans the whole import,
+  never per file; different IDs may carry the same URL, within one batch as well.
+- **`tests/` fell outside the typecheck.** `tsconfig.json` had only `src` in
+  `include`, so a test fixture that no longer matched its type (an extra field in
+  a shared type) stayed silently broken: `undefined` where a number belonged.
+  `tests` is in there now, with `allowJs` alongside it because the tests import
+  `public/markdown.js`. `public/` itself is still not checked.
+- **Turning off certificate validation works process-wide, not per request.**
+  Node's fetch has no `rejectUnauthorized`; the only knob is
+  `NODE_TLS_REJECT_UNAUTHORIZED`, and that applies to *every* TLS connection of
+  the process — including the one to the model server. That is why there is no
+  knob for it in this app anymore. If the script that fetches your content has an
+  internal certificate to swallow, that flag belongs there and not here.
+- **`npm install <pkg>` has wrecked the devDependencies here once.** If you want
+  to install something temporarily for a test, do that in a separate directory
+  outside the project.
 
-**Het embed-endpoint heeft een eigen map.** `embedding/` bevat een Dockerfile
-(Ollama met het model er al in) en een README over modelkeuze, downloaden en de
-drie manieren om het te draaien. Die staat los van `OLLAMA.md`: dat gaat over
-beide modellen samen en over de keuze van een chatmodel, dit alleen over de
-vectorkant. Voeg je daar iets toe, houd het dan bij één van de twee — twee
-plekken die hetzelfde beweren lopen uiteen.
+**The embedding endpoint has a directory of its own.** `embedding/` contains a
+Dockerfile (Ollama with the model already in it) and a README about model
+choice, downloading and the three ways to run it. It stands apart from
+`OLLAMA.md`: that one is about both models together and about choosing a chat
+model, this one only about the vector side. If you add something there, keep it
+in one of the two — two places that claim the same thing drift apart.
 
-## Wat nog niet geverifieerd is
+## What has not been verified yet
 
-- **De draaiende app is nu wél gezien.** Op 2026-09-08 met `npm start`, twee
-  gepushte Jira-items, een echte vraag en headless Chrome: het homescherm, de
-  verwijzingenlijst en het antwoord met `[1]` kloppen. Wat daarbij gemeten is:
-  BM25 vindt `PHOPSPAC-124` als trefwoordtreffer 1, dus de sleutel overleeft het
-  tekst-naar-HTML-pad; een tweede push van dezelfde items levert
-  `0 opgeslagen, 2 overgeslagen` op, dus de `lastUpdated`-vergelijking werkt.
-- **Wat nog níét in de draaiende app is gezien:** de pagina-modus (`?refs=` weg)
-  met echte inhoud, en de bron-keuze met méér dan één bron.
-- **De leeftijdsweging is niet gemeten.** `recencyBoost: 0.15` en
-  `recencyHalfLifeDays: 180` zijn beredeneerd. Met twee items in de index valt
-  er niets over te zeggen; dat kan pas met een echte Jira-export erin.
-- **`embedding/Dockerfile` is nooit gebouwd.** De Docker-daemon draaide niet
-  toen hij geschreven werd. Het patroon (`ollama serve &`, wachten tot hij
-  antwoordt, dan `ollama pull`) is de gebruikelijke manier om een model in een
-  image te bakken, maar behandel de eerste build als een test.
-- **Pagina-modus met een reasoning-model** (bv. `gpt-oss:20b`): onbekend of de
-  pagina lang leeg blijft tijdens het redeneren, en of harmony-markeringen in
-  `message.content` lekken. `chatStream` leest alleen `message.content`.
-
-
-## Review van 2026-09-10
-
-- `src/app.ts` bouwt een testbare Fastify-app; `src/server.ts` doet processtart.
-- `tests/review.mts` controleert HTTP-upload, metadata-hergebruik, scoped DELETE,
-  migratie, bronselectie en onvolledige streams. Testdata staat uitsluitend in tmp.
-- `maxTokens` telt volledig mee in het contextbudget; een te klein venster wordt
-  geweigerd. De byte-gebaseerde tokenschatting blijft modelafhankelijk.
-- Een stream zonder afsluitbericht of met `finish_reason: length` is onvolledig,
-  geen succesvolle generatie en geen globale modelstoring.
-- Vraag-embeddings delen een begrensde cache. Annulering stopt gedeeld werk pas
-  als de laatste afnemer weg is. Wachtrijen begrenzen gelijktijdigheid en geven
-  vragen voorrang op wachtende documentembeddings.
-- `minVectorScore` filtert cosine vóór RRF; de standaard 0.35 is een startwaarde,
-  geen universele calibratie. Gebruik `npm run evaluate` met eigen verwachtingen.
+- **The running app *has* now been seen.** On 2026-09-08 with `npm start`, two
+  pushed Jira items, a real question and headless Chrome: the home screen, the
+  citation list and the answer with `[1]` are correct. What was measured along
+  the way: BM25 finds `PHOPSPAC-124` as keyword hit 1, so the key survives the
+  text-to-HTML path; a second push of the same items gives `0 saved, 2 skipped`,
+  so the `lastUpdated` comparison works.
+- **What has *not* been seen in the running app:** page mode (`?refs=` removed)
+  with real content, and the source picker with more than one source.
+- **The recency weighting has not been measured.** `recencyBoost: 0.15` and
+  `recencyHalfLifeDays: 180` are reasoned. With two items in the index there is
+  nothing to be said about it; that can only happen with a real Jira export in
+  there.
+- **`embedding/Dockerfile` has never been built.** The Docker daemon was not
+  running when it was written. The pattern (`ollama serve &`, wait until it
+  answers, then `ollama pull`) is the usual way to bake a model into an image,
+  but treat the first build as a test.
+- **Page mode with a reasoning model** (e.g. `gpt-oss:20b`): unknown whether the
+  page stays empty for a long time during the reasoning, and whether harmony
+  markers leak into `message.content`. `chatStream` reads only
+  `message.content`.
 
 
-## Bulk-upload van 2026-09-11
+## Review of 2026-09-10
 
-- Het standalone script bundelt standaard 50 items, 1 MiB JSON, vier verzoeken
-  tegelijk. Vier actieve batches plus één buffer; nooit alle inhoud vasthouden.
-  Een timer verstuurt ook een gedeeltelijke batch terwijl het volgende bestand
-  traag is. De bestaande FIFO-test moet dus blijven slagen.
-- Het hele API-verzoek is beperkt tot `maxUploadBytes` en 1000 items. De API
-  verwerkt maximaal `uploadItemConcurrency` items per actief verzoek; dezelfde
-  `(source,id)` deelt nog steeds een lock met DELETE. Resultaten op ID koppelen,
-  want afrondvolgorde is door parallel werk niet de invoervolgorde.
-- `src/embed-batcher.ts` bundelt teksten over itemgrenzen, maximaal 32 teksten en
-  128 KiB. Eén geannuleerde afnemer stopt geen gedeeld werk voor andere items.
-  Eén 400/413/422-input wordt via gesplitste batches geïsoleerd.
-- `input_hash` is een aparte, geversioneerde transportvingerafdruk, naast de
-  bestaande inhoudshash. Alleen de server berekent de opgeslagen hash uit een
-  echte upload. Checks zijn read-only en vergelijken ook URL, datum en model.
-  Dit behoudt het zelfstandige script zonder een Markdown-renderer te kopiëren.
-- Ongewijzigde chunks mogen vectoren hergebruiken binnen hetzelfde item/model,
-  met titel en kopcontext als onderdeel van de sleutel. Force omzeilt dit.
-- `npm run benchmark:upload -- 200` meet de echte script/API/SQLite-pipeline
-  met een modelstub en tijdelijke data. Geen uitspraak over echte GPU-snelheid.
+- `src/app.ts` builds a testable Fastify app; `src/server.ts` does the process
+  startup.
+- `tests/review.mts` checks HTTP upload, metadata reuse, scoped DELETE,
+  migration, source selection and incomplete streams. Test data lives exclusively
+  in tmp.
+- `maxTokens` counts in full towards the context budget; a window that is too
+  small is refused. The byte-based token estimate remains model-dependent.
+- A stream without a closing message or with `finish_reason: length` is
+  incomplete, not a successful generation and not a global model outage.
+- Question embeddings share a bounded cache. Cancellation only stops shared work
+  once the last consumer is gone. Queues bound concurrency and give questions
+  priority over waiting document embeddings.
+- `minVectorScore` filters cosine before RRF; the default of 0.35 is a starting
+  value, not a universal calibration. Use `npm run evaluate` with expectations of
+  your own.
 
-## Antwoordcontext van 2026-09-14
 
-- Beide modi krijgen herkomst en `sourceUpdated` in elke passage. Nooit de
-  uploaddatum als wijzigingsdatum presenteren; ontbrekend blijft onbekend.
-- Recency blijft een herweging van retrievalkandidaten. Modelinstructies
-  onderscheiden relevantie, inhoudelijke scope, ingangsdatum en bewerkingsdatum;
-  bij onduidelijke conflicten beide kanten citeren, niet stil mengen.
-- Alleen identieke tekst binnen dezelfde pagina en sectie wordt ontdubbeld,
-  vóór top-K én bij contextselectie. Interne witruimte behouden (code/tabellen).
-- Dezelfde passageformatter wordt gebruikt voor prompt en budgetberekening.
-  Bronlabels, datums, JSON-escaping en berichtteksten tellen allemaal mee.
-- De gebruiker wil een menselijke toon via algemene contextinstructies,
-  geen vastgelegde titels of voorbeelden gekoppeld aan een specifiek onderwerp.
-  Het model kiest zelf natuurlijke formuleringen bij de vraag en inhoud.
-  De opening maakt het onderwerp duidelijk; de tekst blijft gericht en
-  zakelijk, zonder minimumwoordenaantal.
-  `tests/context.mts` toetst input en selectie; stijl en
-  inhoud van echte modelantwoorden vragen daarnaast een eigen evaluatie.
+## Bulk upload of 2026-09-11
 
-## Contentgetrouwheid
+- The standalone script batches 50 items, 1 MiB of JSON and four concurrent
+  requests by default. Four active batches plus one buffer; never hold all the
+  content. A timer also sends a partial batch while the next file is slow. So the
+  existing FIFO test has to keep passing.
+- The whole API request is limited to `maxUploadBytes` and 1000 items. The API
+  processes at most `uploadItemConcurrency` items per active request; the same
+  `(source,id)` still shares a lock with DELETE. Match results on ID, because
+  with parallel work the completion order is not the input order.
+- `src/embed-batcher.ts` batches texts across item boundaries, at most 32 texts
+  and 128 KiB. One cancelled consumer does not stop shared work for other items.
+  One 400/413/422 input is isolated via split batches.
+- `input_hash` is a separate, versioned transport fingerprint, alongside the
+  existing content hash. Only the server computes the stored hash from a real
+  upload. Checks are read-only and also compare URL, date and model. This keeps
+  the standalone script standalone without copying a Markdown renderer into it.
+- Unchanged chunks may reuse vectors within the same item/model, with the title
+  and the heading context as part of the key. Force bypasses this.
+- `npm run benchmark:upload -- 200` measures the real script/API/SQLite pipeline
+  with a model stub and temporary data. It says nothing about real GPU speed.
 
-- `pre` gaat nooit door `squash`: inspringing en significante spaties zijn inhoud.
-  Codefragmenten krijgen afzonderlijke fences; samen bevatten ze exact dezelfde
-  code, zonder overlap of trimming. Test dit tot in de opgeslagen chunks.
-- Tabellen houden een begrensd raster bij voor rowspan én colspan. Rowspan=0
-  eindigt bij de rijgroep; gekopieerde celtekst telt mee voor de uitvoerlimiet.
+## Answer context of 2026-09-14
 
-- Retrieval fuseert rangnummers van unieke passages. Bij te weinig unieke
-  treffers verdubbelt het kandidaatbudget tot maximaal acht keer de startwaarde
-  (plafond 4096, of de expliciet hogere startwaarde). Dit blijft een begrensde
-  aanvulling, geen volledige scan op wijzigingsdatum.
+- Both modes get provenance and `sourceUpdated` in every passage. Never present
+  the upload date as the modification date; missing stays unknown.
+- Recency remains a reweighting of retrieval candidates. Model instructions
+  distinguish relevance, subject-matter scope, effective date and edit date; with
+  unclear conflicts, cite both sides rather than silently blending them.
+- Only identical text within the same page and section is deduplicated, before
+  top-K *and* during context selection. Preserve internal whitespace
+  (code/tables).
+- The same passage formatter is used for the prompt and for the budget
+  calculation. Source labels, dates, JSON escaping and message texts all count
+  towards it.
+- The user wants a human tone via general context instructions, not fixed titles
+  or examples tied to a specific subject. The model picks natural phrasings
+  itself, to suit the question and the content. The opening makes the subject
+  clear; the text stays focused and businesslike, without a minimum word count.
+  `tests/context.mts` tests input and selection; the style and content of real
+  model answers additionally call for an evaluation of their own.
 
-- `scripts/upload.js` streamt beide leespassen, ook binnen één JSON-array. Het
-  exacte totaal blijft behouden. Houd JSON-framing (strings/escapes/nesting) en
-  JSON-validatie gescheiden; de tweede gebeurt per item met JSON.parse. Respecteer
-  backpressure en sluit streams bij fouten of vroeg stoppen. Reguliere bestanden
-  met syntaxfouten worden tijdens de telfase volledig afgekeurd; FIFO's nooit
-  vooraf openen. Een afzonderlijk item heeft een limiet van 64 MiB invoer.
+## Content fidelity
+
+- `pre` never goes through `squash`: indentation and significant spaces are
+  content. Code fragments get separate fences; together they contain exactly the
+  same code, without overlap or trimming. Test this all the way into the stored
+  chunks.
+- Tables keep a bounded grid for rowspan *and* colspan. Rowspan=0 ends at the row
+  group; copied cell text counts towards the output limit.
+
+- Retrieval fuses the rank numbers of unique passages. When there are too few
+  unique hits, the candidate budget doubles up to at most eight times the
+  starting value (ceiling 4096, or the explicitly higher starting value). This
+  remains a bounded top-up, not a full scan on modification date.
+
+- `scripts/upload.js` streams both read passes, within a single JSON array as
+  well. The exact total is preserved. Keep JSON framing (strings/escapes/nesting)
+  and JSON validation separate; the second happens per item with JSON.parse.
+  Respect backpressure and close streams on errors or on stopping early. Regular
+  files with syntax errors are rejected in full during the counting phase; never
+  open FIFOs up front. An individual item has a limit of 64 MiB of input.

@@ -1,12 +1,13 @@
 # Page-render skill
 
-Deze tekst gaat mee als systeeminstructie wanneer de app in pagina-modus staat.
-Pas hem aan om de stijl van gegenereerde pagina's te sturen — er hoeft geen code
-voor herstart te worden aangeraakt, de server leest het bestand per verzoek.
+This text is sent along as the system instruction whenever the app is in page
+mode. Edit it to steer the style of generated pages — no code has to be touched
+and nothing has to be restarted, because the server rereads the file on every
+request.
 
-Blijft de vocabulaire hieronder gelijk aan `public/page.css` en aan de allowlist
-in `public/sanitize.js`? Zo niet, dan wordt wat het model produceert er bij het
-renderen stilzwijgend uitgefilterd.
+Does the vocabulary below still match `public/page.css` and the allowlist in
+`public/sanitize.js`? If it does not, whatever the model produces is silently
+filtered out again while the page is rendered.
 
 ---
 
@@ -38,7 +39,7 @@ own.
   missing from the product.
 - Never refer to "the excerpts", "the sources", "the context" or "the
   fragments". The reader sees a page, not your input.
-- Support claims with a source reference: `<a class="ref" href="#bron-2">2</a>`
+- Support claims with a source reference: `<a class="ref" href="#source-2">2</a>`
   directly after the sentence, where the number is the excerpt number. Every
   section should carry at least one.
 - Write in the same language as the question.
@@ -90,34 +91,34 @@ blockquote pre code strong em a span hr br`
 | `quote` | `blockquote` | A sentence quoted from the site verbatim. |
 | `kv` | `table` | Two-column facts: `tbody > tr > th + td`. Header row optional. |
 | `tags` / `tag` | `ul` / `li` | Row of short labels. |
-| `ref` | `a` | Source reference. `href="#bron-N"`, text is the number. |
+| `ref` | `a` | Source reference. `href="#source-N"`, text is the number. |
 
 ## Example
 
 ```html
 <article class="doc">
-  <p class="eyebrow">Verlof</p>
-  <h1 class="title">Verlof aanvragen</h1>
-  <p class="lede">Verlof vraag je aan via het HR-portaal, uiterlijk twee weken
-    voor de eerste vrije dag.<a class="ref" href="#bron-1">1</a></p>
+  <p class="eyebrow">Time off</p>
+  <h1 class="title">Requesting time off</h1>
+  <p class="lede">You request time off through the HR portal, no later than two
+    weeks before the first day away.<a class="ref" href="#source-1">1</a></p>
 
   <ol class="steps">
-    <li>Open het HR-portaal en kies <strong>Verlof &gt; Nieuwe aanvraag</strong>.</li>
-    <li>Vul de begin- en einddatum in.<a class="ref" href="#bron-1">1</a></li>
-    <li>Dien in; je leidinggevende krijgt een melding.<a class="ref" href="#bron-2">2</a></li>
+    <li>Open the HR portal and choose <strong>Time off &gt; New request</strong>.</li>
+    <li>Fill in the start and end dates.<a class="ref" href="#source-1">1</a></li>
+    <li>Submit it; your manager receives a notification.<a class="ref" href="#source-2">2</a></li>
   </ol>
 
   <div class="callout callout-warn">
-    <p>Aanvragen binnen twee weken worden alleen bij uitzondering
-      goedgekeurd.<a class="ref" href="#bron-2">2</a></p>
+    <p>Requests made within two weeks are approved only by
+      exception.<a class="ref" href="#source-2">2</a></p>
   </div>
 
   <section class="stack">
-    <h2>Hoeveel dagen heb je?</h2>
+    <h2>How many days do you get?</h2>
     <table class="kv">
       <tbody>
-        <tr><th>Fulltime</th><td>25 dagen per jaar<a class="ref" href="#bron-3">3</a></td></tr>
-        <tr><th>Parttime</th><td>Naar rato van je contracturen</td></tr>
+        <tr><th>Full-time</th><td>25 days per year<a class="ref" href="#source-3">3</a></td></tr>
+        <tr><th>Part-time</th><td>Pro rata to your contract hours</td></tr>
       </tbody>
     </table>
   </section>

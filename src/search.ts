@@ -8,49 +8,107 @@ const queryCache = new QueryCache<Float32Array>();
 
 export interface Hit extends StoredChunk {
   score: number;
-  /** Waar de treffer vandaan komt — handig om retrieval te debuggen. */
+  /** Where the hit comes from — handy for debugging retrieval. */
   from: { keyword: number | null; vector: number | null };
 }
 
-/** Alleen identieke passages van dezelfde pagina én kop zijn redundant. */
-export function passageKey(hit: StoredChunk): string {
+/** Only identical passages from the same page and heading are redundant. */
+export function passageKey(hit: Pick<StoredChunk, 'source' | 'pageId' | 'url' | 'heading' | 'text'>): string {
   return JSON.stringify([hit.source, hit.pageId ?? hit.url, hit.heading, hit.text.trim()]);
 }
 
-/** Reciprocal Rank Fusion: rangnummers fuseren, niet scores op verschillende schalen. */
+/** Reciprocal Rank Fusion: fuse ranks, not scores on different scales. */
 const RRF_K = 60;
 
 /**
- * De leeftijdsweging, als factor op de gefuseerde score.
+ * Reciprocal Rank Fusion of several hit lists.
  *
- * `w` loopt van 1 (nu) naar 0,5 op de halfwaardetijd; de factor daaromheen
- * loopt van `1 + boost` via `1` naar `1 - boost`. Het middelpunt ligt op 1,
- * zodat een pagina zonder datum neutraal is: met een factor die alleen omhoog
- * kan, zou elk gedateerd item elke gecrawlde pagina verslaan puur omdat het een
- * datum draagt.
+ * Three things sit in one loop here and every one of them is an off-by-one
+ * waiting to happen. Deduplication happens on `passageKey` and therefore on
+ * identical text within the same page and section. The rank only advances for
+ * chunks that stay: a discarded duplicate must not consume a place, otherwise
+ * everything below it drops a rung for no reason. And the first id seen is the
+ * representative of that passage, so that both lists add up on the same row
+ * instead of producing two half scores.
  *
- * Het is bewust een herweging van wat al gevonden is en geen derde
- * kandidatenlijst. De datum voegt geen kandidaat toe, maar verandert wel de
- * volgorde vóór de top-K wordt gekozen. Relevantie hangt dus ook af van de
- * kwaliteit van de oorspronkelijke trefwoord- en vectorkandidaten.
+ * The score is `weight / (RRF_K + rank)`, with rank starting at 1.
+ */
+export function rrfFuse(
+  lists: { hits: readonly { id: number; score: number }[]; field: 'keyword' | 'vector'; weight: number }[],
+  chunks: Map<number, Pick<StoredChunk, 'source' | 'pageId' | 'url' | 'heading' | 'text'>>,
+  k = RRF_K,
+): Map<number, { score: number; keyword: number | null; vector: number | null }> {
+  const representatives = new Map<string, number>();
+  const fused = new Map<number, { score: number; keyword: number | null; vector: number | null }>();
+  for (const { hits, field, weight } of lists) {
+    const seen = new Set<string>();
+    let rank = 0;
+    for (const hit of hits) {
+      const chunk = chunks.get(hit.id);
+      if (!chunk) continue;
+      const key = passageKey(chunk);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const id = representatives.get(key) ?? hit.id;
+      representatives.set(key, id);
+      const entry = fused.get(id) ?? { score: 0, keyword: null, vector: null };
+      entry.score += weight / (k + ++rank);
+      entry[field] = rank;
+      fused.set(id, entry);
+    }
+  }
+  return fused;
+}
+
+/**
+ * Is there nothing left to fetch?
+ *
+ * This is the only brake on the `for (;;)` that doubles the candidate budget,
+ * next to the ceiling. If the keyword side yielded fewer than `limit`, then the
+ * index is exhausted there. The same holds for the vector side, but with one
+ * extra case: if it did return `limit` rows and some of those dropped out on
+ * `minVectorScore`, then fetching more is pointless — those next rows score
+ * lower by definition and drop out too.
+ */
+export function isExhausted(
+  keywords: number,
+  rawVectors: number,
+  filteredVectors: number,
+  limit: number,
+): boolean {
+  return keywords < limit && (rawVectors < limit || filteredVectors < rawVectors);
+}
+
+/**
+ * The recency weighting, as a factor on the fused score.
+ *
+ * `w` runs from 1 (now) to 0.5 at the half-life; the factor around it runs from
+ * `1 + boost` through `1` to `1 - boost`. The midpoint lies at 1, so that a
+ * page without a date is neutral: with a factor that can only go up, every
+ * dated item would beat every crawled page purely because it carries a date.
+ *
+ * It is deliberately a reweighting of what has already been found and not a
+ * third candidate list. The date adds no candidate, but it does change the
+ * order before the top-K is chosen. Relevance therefore also depends on the
+ * quality of the original keyword and vector candidates.
  */
 export function recencyFactor(
   sourceUpdated: number | null,
   boost: number,
   halfLifeDays: number,
-  nu = Date.now(),
+  now = Date.now(),
 ): number {
   if (!boost || sourceUpdated === null) return 1;
-  const dagen = Math.max(0, (nu - sourceUpdated) / 86_400_000);
-  const w = Math.exp((-Math.LN2 * dagen) / halfLifeDays);
+  const days = Math.max(0, (now - sourceUpdated) / 86_400_000);
+  const w = Math.exp((-Math.LN2 * days) / halfLifeDays);
   return 1 + boost * (2 * w - 1);
 }
 
 /**
- * `sources` beperkt het zoeken tot een selectie bron-id's; `null` betekent
- * alles. Bewust `null` en niet "de lege verzameling": wie niets selecteert
- * bedoelt niet "zoek in niets", en een lege set zou stilzwijgend nul bronnen
- * opleveren met een antwoord dat zegt dat de bron er niets over zegt.
+ * `sources` limits the search to a selection of source ids; `null` means
+ * everything. Deliberately `null` and not "the empty set": whoever selects
+ * nothing does not mean "search in nothing", and an empty set would silently
+ * yield zero sources with an answer saying that the source says nothing about it.
  */
 export async function search(
   question: string,
@@ -63,10 +121,10 @@ export async function search(
   if (!trimmed) return [];
 
   const candidates = Math.max(cfg.search.topK, cfg.search.candidates);
-  // De vraag moet in dezelfde vectorruimte belanden als de fragmenten, dus ook
-  // bij een kant-en-klare index is hier een embed-endpoint nodig. Ontbreekt het,
-  // dan blijft alleen de trefwoordhelft over — dat werkt, maar het is niet meer
-  // hetzelfde product, en `connect()` zegt dat bij het opstarten hardop.
+  // The question has to end up in the same vector space as the chunks, so even
+  // with a ready-made index an embed endpoint is needed here. If it is missing,
+  // only the keyword half is left — that works, but it is no longer the same
+  // product, and `connect()` says so out loud at startup.
   signal?.throwIfAborted();
   const embedModel = await resolveEmbedModel(cfg);
   signal?.throwIfAborted();
@@ -76,8 +134,8 @@ export async function search(
     return vec!;
   }, signal) : null;
   signal?.throwIfAborted();
-  // Alleen bij te weinig unieke passages bijhalen, met een harde bovengrens.
-  // Vraagvector wordt één keer gemaakt; iedere ronde gebruikt één DB-snapshot.
+  // Only fetch more when there are too few unique passages, with a hard upper
+  // bound. The question vector is made once; every round uses one DB snapshot.
   const ceiling = Math.max(candidates, Math.min(4096, candidates * 8));
   for (let limit = candidates; ; limit = Math.min(ceiling, limit * 2)) {
     const result = await store.searchCandidates(trimmed, queryVec, limit, embedModel, sources,
@@ -87,116 +145,91 @@ export async function search(
     const keywordHits = result.keywordHits;
 
     const chunks = result.chunks;
-    const representatives = new Map<string, number>();
-    const fused = new Map<number, { score: number; keyword: number | null; vector: number | null }>();
-    const add = (
-      hits: { id: number; score: number }[],
-      field: 'keyword' | 'vector',
-      weight: number,
-    ) => {
-      const seen = new Set<string>();
-      let rank = 0;
-      for (const hit of hits) {
-        const chunk = chunks.get(hit.id);
-        if (!chunk) continue;
-        const key = passageKey(chunk);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const id = representatives.get(key) ?? hit.id;
-        representatives.set(key, id);
-        const entry = fused.get(id) ?? { score: 0, keyword: null, vector: null };
-        entry.score += weight / (RRF_K + ++rank);
-        entry[field] = rank;
-        fused.set(id, entry);
-      }
-    };
-    // Beide op 1,0 — de standaardvorm van RRF. Met 0,7 voor trefwoorden kon een
-    // fragment dat alléén door BM25 gevonden werd de top-8 nooit halen: zijn
-    // maximum was 0,7/61 = 0,01148, terwijl een vectortreffer op plek 8 al
-    // 1/68 = 0,01471 scoort. Een exacte match op een foutcode of API-naam die de
-    // embedding niet herkent, was daarmee onzichtbaar — precies het geval waar
-    // de trefwoordhelft voor bestaat.
-    add(vectorHits, 'vector', 1.0);
-    add(keywordHits, 'keyword', 1.0);
+    // Both at 1.0 — the standard form of RRF. With 0.7 for keywords, a chunk
+    // that was found only by BM25 could never make the top-8: its maximum was
+    // 0.7/61 = 0.01148, while a vector hit in position 8 already scores
+    // 1/68 = 0.01471. An exact match on an error code or API name that the
+    // embedding does not recognize was invisible that way — precisely the case
+    // the keyword half exists for.
+    const ranked = [...rrfFuse([
+      { hits: vectorHits, field: 'vector', weight: 1.0 },
+      { hits: keywordHits, field: 'keyword', weight: 1.0 },
+    ], chunks).entries()];
 
-    const ranked = [...fused.entries()];
-
-    // Eerst ophalen, dán wegen, dán afkappen: de leeftijd zit in de fragmentrij,
-    // dus vóór `getChunks` valt er niets te wegen.
+    // First fetch, then weigh, then truncate: the age sits in the chunk row, so
+    // before `getChunks` there is nothing to weigh.
     //
-    // De tweede reden die hier stond — een id dat inmiddels weg is zou een plek
-    // in de top-K bezetten — geldt niet meer. `searchCandidates` doet alles in
-    // één snapshot, dus `chunks` bevat per definitie de unie van beide
-    // treffer-lijsten. De `if (!chunk) continue` hieronder en die in `add` zijn
-    // daarmee onbereikbaar; ze blijven staan als goedkope vangregel, maar
-    // verdedig de volgorde er niet mee.
+    // The second reason that used to stand here — an id that is gone by now
+    // would occupy a place in the top-K — no longer applies. `searchCandidates`
+    // does everything in one snapshot, so `chunks` contains by definition the
+    // union of both hit lists. The `if (!chunk) continue` below and the one in
+    // `add` are therefore unreachable; they stay as a cheap safety net, but do
+    // not defend the order with them.
     const { recencyBoost, recencyHalfLifeDays, minScore, topK } = cfg.search;
-    const nu = Date.now();
+    const now = Date.now();
 
-    const gewogen: Hit[] = [];
+    const weighted: Hit[] = [];
     for (const [id, meta] of ranked) {
       const chunk = chunks.get(id);
       if (!chunk) continue;
-      // De ondergrens geldt op de gefuseerde score, vóór de weging: anders
-      // verschuift hij mee met de leeftijd en betekent dezelfde `minScore` per
-      // fragment iets anders.
+      // The lower bound applies to the fused score, before the weighting:
+      // otherwise it shifts along with the age and the same `minScore` means
+      // something different per chunk.
       if (meta.score < minScore) continue;
-      const factor = recencyFactor(chunk.sourceUpdated, recencyBoost, recencyHalfLifeDays, nu);
-      gewogen.push({
+      const factor = recencyFactor(chunk.sourceUpdated, recencyBoost, recencyHalfLifeDays, now);
+      weighted.push({
         ...chunk,
         score: meta.score * factor,
         from: { keyword: meta.keyword, vector: meta.vector },
       });
     }
 
-    gewogen.sort((a, b) => b.score - a.score);
-    const hits = gewogen.slice(0, topK);
-    const exhausted = keywordHits.length < limit &&
-      (result.vectorHits.length < limit || vectorHits.length < result.vectorHits.length);
+    weighted.sort((a, b) => b.score - a.score);
+    const hits = weighted.slice(0, topK);
+    const exhausted = isExhausted(keywordHits.length, result.vectorHits.length, vectorHits.length, limit);
     if (hits.length >= topK || exhausted || limit >= ceiling) return hits;
   }
 }
 
 /**
- * Een verwijzing onder een antwoord. Heet `Citation` en niet `Source`, omdat
- * `Source` sinds de bronnen-omzetting de *herkomst* is die in `sources[]` van
- * de config staat. Twee betekenissen voor één woord in dezelfde codebase is
- * hoe je later het verkeerde ding aanpast.
+ * A citation under an answer. It is called `Citation` and not `Source`, because
+ * since the sources conversion `Source` is the *origin* that lives in
+ * `sources[]` of the config. Two meanings for one word in the same codebase is
+ * how you end up changing the wrong thing later.
  */
 export interface Citation {
   n: number;
   pageId?: number;
   sourceId?: string;
-  /** Met `#kopje` erachter: springt naar de passage waar het fragment stond. */
+  /** With `#heading` appended: jumps to the passage where the chunk stood. */
   url: string;
   /**
-   * De pagina zonder anker. Meerdere fragmenten van dezelfde pagina leveren
-   * meerdere bronnen op; de UI groepeert daarop, zodat de lijst onder het
-   * antwoord de pagina's noemt en niet dezelfde pagina vier keer.
+   * The page without an anchor. Several chunks from the same page yield several
+   * citations; the UI groups on this, so that the list under the answer names
+   * the pages and not the same page four times.
    */
   pageUrl: string;
   title: string;
   heading: string;
   snippet: string;
   /**
-   * Het label van de bron. Met meerdere bronnen in één index is "waar komt dit
-   * vandaan?" niet te beantwoorden met alleen een paginatitel: twee bronnen
-   * kunnen prima allebei een pagina "Aan de slag" hebben.
+   * The label of the source. With several sources in one index, "where does this
+   * come from?" cannot be answered with a page title alone: two sources can
+   * perfectly well both have a page "Getting started".
    */
   source: string;
 }
 
 /**
- * De fragmenten die de LLM krijgt, plus de verwijzingen die de UI toont.
+ * The chunks the LLM gets, plus the citations the UI shows.
  *
- * `compact` laat `heading` en `snippet` weg. Die twee stammen uit de tijd dat
- * de lijst per frágment een kaartje toonde; sinds hij per pagina groepeert
- * leest de frontend ze niet meer. Over de SSE waren ze bij `topK: 8` ruim 2 KB
- * per vraag die alleen verstuurd werd om weggegooid te worden. `/api/search`
- * geeft ze wél, want dat is de losse zoek-API en daar kan een afnemer ze
- * gebruiken.
+ * `compact` leaves out `heading` and `snippet`. Those two date from the time
+ * when the list showed a card per chunk; since it groups per page the frontend
+ * no longer reads them. Over the SSE they were well over 2 KB per question at
+ * `topK: 8`, sent only to be thrown away. `/api/search` does give them, because
+ * that is the standalone search API and there a consumer can use them.
  */
-export function buildCitations(hits: Hit[], opties: { compact?: boolean } = {}): Citation[] {
+export function buildCitations(hits: Hit[], options: { compact?: boolean } = {}): Citation[] {
   return hits.map((hit, i) => ({
     n: i + 1,
     pageId: hit.pageId,
@@ -204,8 +237,8 @@ export function buildCitations(hits: Hit[], opties: { compact?: boolean } = {}):
     url: hit.anchorUrl,
     pageUrl: hit.url,
     title: hit.pageTitle,
-    heading: opties.compact ? '' : hit.heading,
-    snippet: opties.compact ? '' : hit.text.slice(0, 240).trim(),
+    heading: options.compact ? '' : hit.heading,
+    snippet: options.compact ? '' : hit.text.slice(0, 240).trim(),
     source: hit.sourceTitle,
   }));
 }

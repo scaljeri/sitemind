@@ -1,9 +1,9 @@
-# De index hoort in een volume, niet in het image (zie Dockerfile). Een
-# meegekopieerde lokale data/ zou een index van een andere machine het image in
-# smokkelen, en die wordt bij het eerste volume alsnog onzichtbaar — je weet dan
-# niet meer wat je draait.
+# The index belongs in a volume, not in the image (see Dockerfile). A local
+# data/ that got copied along would smuggle an index from another machine into
+# the image, and the first volume mount would then hide it again — leaving you
+# unsure what you are actually running.
 data/
-# Het ingest-token staat hierin.
+# The ingest token lives in here.
 .env
 node_modules/
 .git/
@@ -12,5 +12,5 @@ node_modules/
 Dockerfile
 .dockerignore
 tests/
-# Manifesten horen in de repo, niet in het image.
+# Manifests belong in the repo, not in the image.
 k8s/

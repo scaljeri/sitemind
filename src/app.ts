@@ -2,113 +2,159 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
 import type { AppConfig } from './config.js';
 import { Store } from './store.js';
 import { ingestItem, withItemLock } from './ingest.js';
 import { SearchWorker } from './search-worker-client.js';
 import { WorkQueue, QueueFullError } from './work-queue.js';
-import { IncompleteAnswerError } from './model.js';
-import { ContextBudgetError } from './answer.js';
-import { ExtractionError } from './extract.js';
 import { once } from 'node:events';
-import type { FastifyReply, FastifyRequest } from 'fastify';
-import { leesItems } from './upload.js';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { createMcpServer } from './mcp.js';
+import { readItems } from './upload.js';
 import { search, buildCitations } from './search.js';
-import { buildPrompt, emptyAnswer, isAnswerLanguage, parseMode, DEFAULT_MODE } from './answer.js';
+import { buildPrompt, emptyAnswer, parseMode, DEFAULT_MODE } from './answer.js';
 import { chatStream, connect, initialStatus, modelInfo, resolveEmbedModel, ModelError, type ProviderStatus } from './provider.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-/**
- * Hoe lang we op een SSE-afnemer wachten die niet leest. Zie `openSse`: zonder
- * deze grens houdt één zo'n afnemer een antwoordslot bezet tot het OS de
- * TCP-verbinding opgeeft, en dat duurt uren.
- */
-const SSE_WRITE_TIMEOUT_MS = 30_000;
+import {
+  AppError, SSE_WRITE_TIMEOUT_MS, announcedBytes, abortOnClose, describeError,
+  ftsWarning, authorized, ageLabel, readSourceFilter, readLanguage, readQuestion, routePath, uploadRoute,
+  emptyIndexHint, mayAdmit, mayHeartbeat, sseComment, sseFrame, sseAfterWrite, countsAsOutage,
+  uploadSummary,
+} from './request.js';
 
-export async function createApp(cfg: AppConfig, accessToken: string | null = null) {
-  // Zónder vectorcachebudget: deze store doet geen `loadVectors`, dat is het
-  // werk van de zoekworker. Stond het er wel, dan leek het alsof de app twee
-  // keer `vectorCacheMiB` reserveert — en dat is precies de rekenfout die je
-  // bij het instellen van een geheugenlimiet niet wilt maken.
+export async function createApp(
+  cfg: AppConfig,
+  accessToken: string | null = null,
+  /**
+   * The read token for `/mcp`. Deliberately a *different* token than
+   * `accessToken`: that one is the write key, and a client that only searches
+   * should not have one it could also upload with. Not set means `/mcp` does
+   * not exist — off, not open, the same pattern as the upload routes.
+   */
+  mcpToken: string | null = null,
+  /**
+   * Does the machine side (`/api/upload/*` and `/mcp`) run on its own port? Then
+   * it gets its own Fastify instance, which `server.ts` makes listen, and the
+   * main port only carries the site. Not set means everything on one port, and
+   * that is the simplest setup as long as an ingress already routes on path.
+   */
+  machinePort: number | null = null,
+) {
+  // Without a vector cache budget: this store does no `loadVectors`, that is
+  // the work of the search worker. If it were here, it would look as if the app
+  // reserves `vectorCacheMiB` twice — and that is exactly the miscalculation
+  // you do not want to make when setting a memory limit.
   const store = new Store(cfg.dbPath);
-  // Bij élke start opnieuw, vóór het eerste verzoek: een titel die je in de config
-  // bijstelt hoort meteen te gelden.
+  // Again on every startup, before the first request: a title you adjust in the
+  // config should take effect immediately.
   store.setSources(cfg.sources);
 
-  // Bronnen die uit de config verdwenen zijn, gaan hier weg. Dit is de enige plek
-  // die een hele bron wist, dus hij zegt wát er weg is — een aantal alleen is niet
-  // te onderscheiden van een bron die je zelf net hebt weggehaald.
+  // Sources that have disappeared from the config are removed here. This is the
+  // only place that wipes a whole source, so it says *what* is gone — a count
+  // alone is indistinguishable from a source you just removed yourself.
   for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)))) {
     console.warn(
-      `  ⚠️  Bron "${source}" staat niet meer in sources[]; ${pages} pagina('s) verwijderd.`,
+      `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
     );
   }
 
   /**
-   * Zonder token bestaan de upload-routes niet. Uit, niet open: elk ander endpoint
-   * van deze app leest, dit is het eerste dat schrijft — en het schrijft in de
-   * index die alle bezoekers lezen. Wie mag pushen bepaalt wat het model straks
-   * mét bronvermelding citeert.
+   * Without a token the upload routes do not exist. Off, not open: every other
+   * endpoint of this app reads, this is the first one that writes — and it
+   * writes in the index that all visitors read. Whoever may push decides what
+   * the model will later cite with a source reference.
    *
-   * Geen lege standaardwaarde: dan is "vergeten te zetten" niet te onderscheiden
-   * van "bewust uit".
+   * No empty default value: then "forgot to set it" is indistinguishable from
+   * "deliberately off".
    */
   const ACCESS_TOKEN = accessToken?.trim() || null;
   let closing = false;
   const searchWorker = new SearchWorker(cfg);
   const questions = new WorkQueue(cfg.server.questionConcurrency, cfg.server.maxQueuedRequests);
-  // Verzoeken en items zijn begrensd; withItemLock serialiseert dezelfde identiteit.
+  // Requests and items are bounded; withItemLock serializes the same identity.
   const uploads = new WorkQueue(cfg.server.uploadConcurrency, cfg.server.maxQueuedRequests);
 
-  /** Status van de koppeling met de modelserver(s); wordt bij het opstarten gevuld. */
-  let ollama: ProviderStatus = initialStatus(cfg, 'Nog niet verbonden met de modelserver.');
+  /** Status of the connection with the model server(s); filled at startup. */
+  let ollama: ProviderStatus = initialStatus(cfg, 'Not yet connected to the model server.');
 
   const app = Fastify({
-    // Met `SITEMIND_`-prefix zoals elke andere variabele van deze app: een
-    // chart die globaal LOG_LEVEL=debug zet hoorde dit logniveau niet
-    // ongevraagd mee te veranderen.
+    // With a `SITEMIND_` prefix like every other variable of this app: a chart
+    // that sets LOG_LEVEL=debug globally should not change this log level
+    // unasked.
     logger: { level: process.env.SITEMIND_LOG_LEVEL ?? 'warn' },
-    // Zie `server.maxUploadBytes` in de config: Fastify's standaard van 1 MB is
-    // te weinig voor een lange pagina, en de juiste grens hangt van je inhoud af.
+    // See `server.maxUploadBytes` in the config: Fastify's default of 1 MB is
+    // too little for a long page, and the right limit depends on your content.
     bodyLimit: cfg.server.maxUploadBytes,
-    // Zonder dit blijft `app.close()` wachten op de gehijackte SSE-sockets, en
-    // dan reageert Ctrl+C niet zolang er ergens een tabblad openstaat.
+    // Without this, `app.close()` keeps waiting for the hijacked SSE sockets,
+    // and then Ctrl+C does not respond as long as a tab is open somewhere.
     forceCloseConnections: true,
+    /**
+     * Reclaim a socket that announces a body and then never sends it.
+     *
+     * Fastify disables Node's own request timeout, so a client that sends
+     * headers with a `content-length` and then stalls holds its announced bytes
+     * in the admission counter below for as long as the TCP connection lives.
+     * Four such sockets were enough to lock out every real upload
+     * indefinitely. The SSE routes hijack their reply before this can bite, so
+     * a long-running answer is unaffected.
+     */
+    requestTimeout: 60_000,
+    connectionTimeout: 60_000,
   });
+  /**
+   * A backstop behind `sanitizeHtml`.
+   *
+   * This app renders a language model's output, written about content from
+   * somewhere else, straight into the DOM. The sanitizer is the real boundary,
+   * but one allowlist regression should not become script execution. There is
+   * no inline script and no external origin in this page, so the policy can be
+   * this strict. `frame-ancestors` keeps the answer out of somebody else's
+   * frame; `nosniff` keeps an uploaded body from being re-interpreted.
+   */
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('content-security-policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+      "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('referrer-policy', 'no-referrer');
+    return payload;
+  });
+
   await app.register(fastifyStatic, { root: join(here, '..', 'public') });
 
   app.get('/api/config', async () => ({
     title: cfg.title,
     subtitle: cfg.subtitle,
-    // Uit de config, dus inclusief een bron waar nog niets in staat. Kwam deze
-    // lijst uit `pages`, dan ontbrak precies de bron waar je als eerste naartoe
-    // pusht — en dan kon je hem in de UI ook niet kiezen.
+    // From the config, so including a source that has nothing in it yet. If
+    // this list came from `pages`, exactly the source you push to first would be
+    // missing — and then you could not choose it in the UI either.
     sources: store.stats().sources,
-    // De UI mag laten zien dat er zónder vectoren gezocht wordt; anders lijkt een
-    // mager antwoord een modelprobleem terwijl het de zoekhelft is die ontbreekt.
+    // The UI may show that searching happens without vectors; otherwise a thin
+    // answer looks like a model problem while it is the search half that is missing.
     ...modelInfo(cfg),
     defaultMode: DEFAULT_MODE,
   }));
 
   /**
-   * Wat er in de index zit, per bron. Een eigen endpoint en geen uitbreiding van
-   * `/api/status`: die wordt elke 15 seconden gepolld en deze telling loopt over
-   * de fragmenten. Iemand die de pagina opent betaalt dat; een open tabblad niet.
+   * What is in the index, per source. Its own endpoint and not an extension of
+   * `/api/status`: that one is polled every 15 seconds and this count runs over
+   * the chunks. Someone who opens the page pays for that; an open tab does not.
    */
   /**
-   * Op de hoofdthread-store, niet via de zoekworker.
+   * On the main-thread store, not via the search worker.
    *
-   * Die worker handelt berichten strikt serieel af, en `detailedStats()` is een
-   * LEFT JOIN met GROUP BY over alle fragmenten — honderden milliseconden op
-   * 800.000 rijen. Zolang die liep stond élke vraag stil, en met genoeg
-   * gelijktijdige stats-verzoeken raakten vragen uitgehongerd. De reden om het
-   * in de worker te doen (één connectie per database) gold niet: `app.ts` heeft
-   * zijn eigen store.
+   * That worker handles messages strictly serially, and `detailedStats()` is a
+   * LEFT JOIN with GROUP BY over all chunks — hundreds of milliseconds on
+   * 800,000 rows. While it ran, *every* question stood still, and with enough
+   * concurrent stats requests questions got starved. The reason to do it in the
+   * worker (one connection per database) did not apply: `app.ts` has its own
+   * store.
    *
-   * Plus een korte cache: de cijfers bewegen alleen bij een upload, en een
-   * openstaande statistiekpagina met refresh hoort geen scan per keer te kosten.
+   * Plus a short cache: the numbers only move on an upload, and an open stats
+   * page with refresh should not cost a scan every time.
    */
   let statsCache: { at: number; value: Awaited<ReturnType<Store['detailedStats']>> } | null = null;
   app.get('/api/stats', async () => {
@@ -125,64 +171,55 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
   app.get('/api/status', async () => ({
     index: store.stats(),
     ollama,
-    // Zoeken kan stuk zijn terwijl de index en het model kloppen: de worker
-    // draait apart en kan OOM'en. Zonder dit veld bleef de statusbalk groen bij
-    // een app die geen enkele vraag meer beantwoordde.
+    // Search can be broken while the index and the model are fine: the worker
+    // runs separately and can OOM. Without this field the status bar stayed
+    // green on an app that no longer answered a single question.
     search: searchWorker.health(),
   }));
 
-  /* ---------------- inhoud ontvangen ---------------- */
+  /* ---------------- receiving content ---------------- */
+
+
+  const MCP_TOKEN = mcpToken?.trim() || null;
 
   /**
-   * Vergelijkt in constante tijd. Zonder dit verraadt de responstijd hoeveel
-   * tekens van het token kloppen.
+   * Everything that requires a token and is called by a script or an agent.
+   *
+   * As a plugin, so that the port split is a setting and not a structure:
+   * without `machinePort` it hangs on the main app, with it it gets its own
+   * listener. A NetworkPolicy or firewall targets a port and not a path, so
+   * that second port is what you need when the shielding has to happen at
+   * network level.
    */
-  function tokenKlopt(meegestuurd: string): boolean {
-    if (!ACCESS_TOKEN) return false;
-    const a = Buffer.from(meegestuurd);
-    const b = Buffer.from(ACCESS_TOKEN);
-    // `timingSafeEqual` eist gelijke lengte; die vergelijking zelf lekt alleen de
-    // lengte, en die is geen geheim.
-    return a.length === b.length && timingSafeEqual(a, b);
-  }
-
-  function geautoriseerd(req: { headers: Record<string, unknown> }): boolean {
-    const raw = req.headers.authorization;
-    if (typeof raw !== 'string') return false;
-    const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
-    return match ? tokenKlopt(match[1]!.trim()) : false;
-  }
-
+  const machineRoutes: FastifyPluginAsync = async (scope) => {
   if (ACCESS_TOKEN) {
     /**
-     * De wachtrij begrenst het wérk, niet de payload.
+     * The queue bounds the *work*, not the payload.
      *
-     * `uploads.run()` geeft pas 429 nádat Fastify de hele body gebufferd en
-     * geparsed heeft. Met `uploadConcurrency: 4` plus `maxQueuedRequests: 16`
-     * kunnen er dus twintig verzoeken tegelijk in de app zitten, elk tot
-     * `maxUploadBytes` — en die grens zet je juist omhoog voor lange pagina's.
-     * Ruwe body plus de geparste objectgraaf is dan al snel een gigabyte, naast
-     * de vectorcache. Het proces gaat OOM in plaats van netjes 429 te geven.
+     * `uploads.run()` only gives a 429 *after* Fastify has buffered and parsed
+     * the whole body. With `uploadConcurrency: 4` plus `maxQueuedRequests: 16`
+     * there can therefore be twenty requests inside the app at once, each up to
+     * `maxUploadBytes` — and that is exactly the limit you raise for long pages.
+     * The raw body plus the parsed object graph is then quickly a gigabyte, next
+     * to the vector cache. The process goes OOM instead of neatly giving a 429.
      *
-     * Deze hook telt de aangekondigde bytes vóór het lezen. `content-length`
-     * kan ontbreken of liegen; dat is geen bezwaar, want `bodyLimit` blijft de
-     * harde grens per verzoek. Dit begrenst alleen hoeveel er tegelijk binnen
-     * mag zijn.
+     * This hook counts the announced bytes before reading. `content-length` can
+     * be missing or lie; that is no objection, because `bodyLimit` remains the
+     * hard limit per request. This only bounds how much may be inside at once.
      */
     const MAX_INFLIGHT_BYTES = cfg.server.maxUploadBytes * (cfg.server.uploadConcurrency + 1);
     let inflightBytes = 0;
     /**
-     * Token en bron één keer, niet per route. De wacht stond vier keer
-     * uitgeschreven en de broncontrole drie keer, elk met hun eigen
-     * `req as never`-cast.
+     * Token and source once, not per route. The guard was written out four
+     * times and the source check three times, each with its own
+     * `req as never` cast.
      */
-    app.addHook('preHandler', async (req, reply) => {
-      if (!req.url.startsWith('/api/upload')) return;
-      if (!geautoriseerd(req as never)) return reply.code(401).send({ error: 'Invalid token.' });
+    scope.addHook('preHandler', async (req, reply) => {
+      if (!uploadRoute(req)) return;
       const { source } = (req.params ?? {}) as { source?: string };
       if (source !== undefined && !cfg.sources.some((s) => s.id === source)) {
-        // Mét de bekende id's erbij: "onbekende bron" alleen laat je zoeken naar
-        // een typefout zonder te tonen waar je uit kunt kiezen.
+        // With the known ids included: "unknown source" alone makes you hunt for
+        // a typo without showing what you can choose from.
         return reply.code(404).send({
           error: `Unknown source "${source}". Add it to sources[] in the config.`,
           sources: cfg.sources.map((s) => s.id),
@@ -190,38 +227,51 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
       }
     });
 
-    app.addHook('onRequest', async (req, reply) => {
-      if (req.method !== 'POST' || !req.url.startsWith('/api/upload/')) return;
-      const aangekondigd = Number(req.headers['content-length'] ?? 0);
-      const bytes = Number.isFinite(aangekondigd) && aangekondigd > 0 ? aangekondigd : 0;
-      if (inflightBytes + bytes > MAX_INFLIGHT_BYTES && inflightBytes > 0) {
+    /**
+     * Authentication belongs in `onRequest`, ahead of everything else.
+     *
+     * Fastify's order is `onRequest` → body parsing → `preHandler`. With the
+     * token checked in `preHandler`, an anonymous client could make the server
+     * buffer and `JSON.parse` a whole `maxUploadBytes` body, and could charge
+     * the admission counter below without ever presenting a token — four idle
+     * sockets were enough to give every real upload a 429.
+     */
+    scope.addHook('onRequest', async (req, reply) => {
+      if (!uploadRoute(req)) return;
+      if (!authorized(req.headers.authorization, ACCESS_TOKEN)) {
+        return reply.code(401).send({ error: 'Invalid token.' });
+      }
+      if (req.method !== 'POST') return;
+      const bytes = announcedBytes(req.headers['content-length'], cfg.server.maxUploadBytes);
+      if (!mayAdmit(inflightBytes, bytes, MAX_INFLIGHT_BYTES)) {
         reply.header('retry-after', '1');
         return reply.code(429).send({
           message: 'The server is busy. Please try again shortly.',
-          code: 'fout.druk',
+          code: 'error.busy',
         });
       }
       inflightBytes += bytes;
-      // `onResponse` vuurt ook bij een afgebroken of mislukt verzoek, dus de
-      // teller loopt niet weg.
+      // `onResponse` also fires on an aborted or failed request, so the counter
+      // does not run away.
       reply.raw.once('close', () => { inflightBytes -= bytes; });
     });
 
     /**
-     * Valideert het token én levert de bronnenlijst, in één aanroep. Daarom een
-     * eigen endpoint en niet `/api/config`: zo merkt de aanbieder een fout token
-     * voordat hij alles heeft ingevuld, in plaats van bij het eerste item.
+     * Validates the token *and* delivers the source list, in one call. That is
+     * why it is its own endpoint and not `/api/config`: this way the provider
+     * notices a wrong token before he has filled in everything, instead of at
+     * the first item.
      */
-    app.get('/api/upload', async (req, reply) => {
+    scope.get('/api/upload', async (req, reply) => {
       return { sources: store.stats().sources,
-        // `embedConcurrency` erbij: meer gelijktijdige uploads dan embed-slots
-        // leveren geen doorvoer op, alleen wachttijd binnen de deadline van de
-        // client. Het script neemt dit als plafond zolang je zelf niets opgeeft.
+        // `embedConcurrency` included: more concurrent uploads than embed slots
+        // yield no throughput, only waiting time within the deadline of the
+        // client. The script takes this as a ceiling as long as you specify nothing yourself.
         upload: { fingerprintVersion: 1, maxBytes: cfg.server.maxUploadBytes, maxItems: 1000,
           embedConcurrency: cfg.server.embedConcurrency } };
     });
 
-    app.post('/api/upload/:source/check', async (req, reply) => {
+    scope.post('/api/upload/:source/check', async (req, reply) => {
       const { source } = req.params as { source: string };
       if (!Array.isArray(req.body) || req.body.length > 1000) return reply.code(400).send({ error: 'Expected at most 1000 fingerprints.' });
       const checks = req.body as { id: string; url: string; hash: string; lastUpdated: number | null }[];
@@ -231,41 +281,58 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
         return reply.code(400).send({ error: 'Invalid fingerprint.' });
       }
       const model = await resolveEmbedModel(cfg);
-      return { results: checks.map((c) => {
-        const known = store.pageState({ source, externalId: c.id });
-        return { id: c.id, needed: !known || known.hash === null || known.inputHash !== c.hash || known.embedModel !== model ||
-          known.url !== c.url || known.sourceUpdated !== c.lastUpdated };
-      }) };
+      const abort = clientAbort(req, reply);
+      try {
+        // Through the same queue as the uploads themselves. This route does up
+        // to a thousand blocking `pageState()` lookups on the main thread, and
+        // it is the path the uploader takes right after a batch times out — so
+        // several of them can arrive at once and stall the event loop, which the
+        // client reads as another timeout.
+        return await uploads.run(async () => ({ results: checks.map((c) => {
+          const known = store.pageState({ source, externalId: c.id });
+          return { id: c.id, needed: !known || known.hash === null || known.inputHash !== c.hash || known.embedModel !== model ||
+            known.url !== c.url || known.sourceUpdated !== c.lastUpdated };
+        }) }), abort.signal);
+      } catch (err) {
+        if (abort.signal.aborted) { reply.hijack(); return; }
+        if (err instanceof QueueFullError) reply.header('retry-after', '1');
+        return reply.code(err instanceof QueueFullError ? 429 : 500).send(describe(err));
+      }
     });
 
-    app.post('/api/upload/:source', async (req, reply) => {
+    scope.post('/api/upload/:source', async (req, reply) => {
 
       const { source } = req.params as { source: string };
       const force = (req.query as { force?: string }).force === '1';
       if (Array.isArray(req.body) && req.body.length > 1000) return reply.code(413).send({ error: 'At most 1000 items per request.' });
-      const { items, fouten } = leesItems(req.body);
-      // `new` en `updated` staan los van elkaar omdat het antwoord op "wat is er
-      // met mijn upload gebeurd?" anders halveert: bij een herhaalde run wil je
-      // zien wát er veranderde, niet alleen dát er iets veranderde.
+      const { items, errors: failures } = readItems(req.body);
+      // `new` and `updated` are separate from each other because the answer to
+      // "what happened to my upload?" otherwise halves: on a repeated run you
+      // want to see *what* changed, not only *that* something changed.
       const results: {
         url?: string;
         id?: string;
         status: 'new' | 'updated' | 'skipped' | 'failed';
         chunks?: number;
         reason?: string;
-        /** Alleen gezet als `format` ontbrak en dus geraden is; zie `detecteerFormat`. */
+        /** Only set if `format` was missing and thus guessed; see `detectFormat`. */
         detectedFormat?: string;
-      }[] = fouten.map((f) => ({ url: f.url, id: f.id, status: 'failed', reason: f.reason }));
+      }[] = failures.map((f) => ({ url: f.url, id: f.id, status: 'failed', reason: f.reason }));
 
       const abort = clientAbort(req, reply);
       const started = performance.now();
       let processingStarted = started;
-      const generatie = koppelingGeneratie;
+      const generation = connectionGeneration;
       try {
         await uploads.run(async () => {
           processingStarted = performance.now();
           let next = 0;
-          await Promise.all(Array.from({ length: Math.min(items.length, cfg.server.uploadItemConcurrency) }, async () => {
+          // `allSettled`, not `all`: the first abort used to reject here while up
+          // to seven sibling item workers were still embedding and committing.
+          // The queue slot was released on the spot, new requests were admitted,
+          // and `uploadConcurrency` was silently exceeded during exactly the
+          // retry storm the limit exists for.
+          const settled = await Promise.allSettled(Array.from({ length: Math.min(items.length, cfg.server.uploadItemConcurrency) }, async () => {
             while (next < items.length) {
               const item = items[next++]!;
               abort.signal.throwIfAborted();
@@ -275,11 +342,13 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
                   ...(item.detectedFormat ? { detectedFormat: item.format } : {}) });
               } catch (err) {
                 if (abort.signal.aborted) throw err;
-                noteOllamaFailure(err, generatie);
+                noteOllamaFailure(err, generation);
                 results.push({ url: item.url, id: item.id, status: 'failed', reason: describe(err).message });
               }
             }
           }));
+          const failed = settled.find((r) => r.status === 'rejected');
+          if (failed) throw (failed as PromiseRejectedResult).reason;
         }, abort.signal);
       } catch (err) {
         if (abort.signal.aborted) { reply.hijack(); return; }
@@ -287,17 +356,9 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
         return reply.code(err instanceof QueueFullError ? 429 : 500).send(describe(err));
       }
 
-      const tel = (status: string) => results.filter((r) => r.status === status).length;
-      return {
-        new: tel('new'),
-        updated: tel('updated'),
-        skipped: tel('skipped'),
-        failed: tel('failed'),
-        results,
-        timings: { queueMs: Math.round(processingStarted - started), totalMs: Math.round(performance.now() - started) },
-      };
+      return uploadSummary(results, { started, processingStarted, now: performance.now() });
     });
-    app.delete('/api/upload/:source/:id', async (req, reply) => {
+    scope.delete('/api/upload/:source/:id', async (req, reply) => {
       const { source, id } = req.params as { source: string; id: string };
       const abort = clientAbort(req, reply);
       try {
@@ -311,8 +372,62 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
 
   }
 
-  /** Handmatig opnieuw koppelen, bijvoorbeeld nadat `ollama serve` alsnog is gestart. */
-  app.post('/api/ollama/reconnect', async () => {
+  if (MCP_TOKEN) {
+    // Stateless: a transport per request, `sessionIdGenerator: undefined`. A
+    // proxy that knows nothing about sessions is enough for that, and so is a
+    // restart between two calls.
+    scope.addHook('preHandler', async (req, reply) => {
+      // Match on the *routed* path, never on `req.url`: that one carries the
+      // query string, so `POST /mcp?x=1` compared unequal here and walked
+      // straight past the token while Fastify still routed it to the handler
+      // below. The whole index was readable without credentials.
+      if (routePath(req) !== '/mcp') return;
+      // The same guard as with the write token, and therefore the same
+      // function: this was written out separately here, and two copies of one
+      // line drift apart.
+      if (!authorized(req.headers.authorization, MCP_TOKEN)) {
+        return reply.code(401).send({ error: 'Invalid token.' });
+      }
+    });
+    scope.post('/mcp', async (req, reply) => {
+      // A server *per request*, not one shared instance. `Protocol.connect`
+      // stores the transport on the server it is called on, and closing one
+      // transport runs `_onclose()`, which aborts every handler that instance
+      // is running. With one shared server a quick `sitemind_list_sources` finishing
+      // beside a slow `search` killed the search: no response was ever written
+      // and the client hung until its own timeout.
+      const abort = clientAbort(req, reply);
+      const mcp = createMcpServer({ cfg, store, searchWorker, questions, signal: abort.signal });
+      const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      reply.raw.on('close', () => void transport.close());
+      await mcp.connect(transport);
+      await transport.handleRequest(req.raw, reply.raw, req.body);
+    });
+  }
+  };
+
+  /**
+   * One extra Fastify instance if the machine side gets its own port. It shares
+   * the store and the search worker in-process: no second SQLite connection, no
+   * second worker, no network hop.
+   */
+  const machine = machinePort === null ? null : Fastify({
+    logger: { level: process.env.SITEMIND_LOG_LEVEL ?? 'warn' },
+    bodyLimit: cfg.server.maxUploadBytes,
+    forceCloseConnections: true,
+  });
+  await (machine ?? app).register(machineRoutes);
+
+  /**
+   * Reconnect manually, for example after `ollama serve` has been started after
+   * all. Behind the write token: it cancels the backoff, fires probes and a
+   * warmup embed at the model server, and reports the host and both model names
+   * back. Everything else on this port only reads the index.
+   */
+  app.post('/api/ollama/reconnect', async (req, reply) => {
+    if (!authorized(req.headers.authorization, ACCESS_TOKEN)) {
+      return reply.code(401).send({ error: 'Invalid token.' });
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -327,10 +442,10 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     } catch (err) {
       return reply.code(400).send(describe(err));
     }
-    if (!q) return reply.code(400).send({ message: 'Parameter "q" is missing.', code: 'fout.geenvraag' });
-    // Vóór de try, zodat de catch hem ziet: een fout uit dit verzoek telt alleen
-    // als de koppeling sindsdien niet opnieuw is opgebouwd.
-    const generatie = koppelingGeneratie;
+    if (!q) return reply.code(400).send({ message: 'Parameter "q" is missing.', code: 'error.noquestion' });
+    // Before the try, so that the catch sees it: an error from this request only
+    // counts if the connection has not been rebuilt since.
+    const generation = connectionGeneration;
     try {
       const abort = clientAbort(req, reply);
       const hits = await questions.run(() => search(q, cfg, searchWorker, sourceFilter(req), abort.signal), abort.signal);
@@ -341,149 +456,71 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
       };
     } catch (err) {
       if (req.raw.aborted || reply.raw.destroyed) { reply.hijack(); return; }
-      noteOllamaFailure(err, generatie);
+      noteOllamaFailure(err, generation);
       return reply.code(err instanceof QueueFullError ? 429 : 502).send(describe(err));
     }
   });
 
   /**
-   * "De index is leeg" is een doodlopend spoor: het zegt niet wát er moet
-   * gebeuren. Sinds de app zelf niets meer ophaalt, is dat antwoord kort — er is
-   * nog niets gepusht — maar het moet er wél staan, en het moet het commando
-   * noemen.
+   * "The index is empty" is a dead end: it does not say *what* has to happen.
+   * Since the app no longer fetches anything itself, that answer is short —
+   * nothing has been pushed yet — but it does have to be there, and it has to
+   * name the command.
    */
-  function explainEmptyIndex(): string {
-    const leeg = cfg.sources.filter((s) => store.countPages(s.id) === 0).map((s) => s.id);
-    const bron = leeg[0] ?? cfg.sources[0]?.id ?? '<bron>';
-    return (
-      `Er staat nog niets in de index. De app haalt zelf geen inhoud op; die wordt aangeboden ` +
-      `via POST /api/upload/<bron>. ` +
-      (leeg.length
-        ? `Nog leeg: ${leeg.join(', ')}. `
-        : '') +
-      `Bijvoorbeeld: node scripts/upload.js --source ${bron} ./export` +
-      (ACCESS_TOKEN ? '' : ' — en zet eerst SITEMIND_ACCESS_TOKEN, anders bestaan die routes niet.')
-    );
-  }
+  const explainEmptyIndex = () =>
+    emptyIndexHint(cfg.sources, (id) => store.countPages(id), Boolean(ACCESS_TOKEN));
 
   /**
-   * De bronkeuze uit de querystring: `?sources=a,b`. Ontbreekt hij, dan is het
-   * alles — en dat is met opzet niet hetzelfde als een lege lijst. Een id die niet
-   * (meer) bestaat laten we vallen in plaats van er nul resultaten op te geven:
-   * bronnen komen en gaan, gedeelde links blijven.
+   * The source choice from the query string: `?sources=a,b`. If it is missing it
+   * means all — and that is deliberately not the same as an empty list. An id
+   * that does not (any longer) exist we drop instead of returning zero results
+   * for it: sources come and go, shared links stay.
    */
-  function sourceFilter(req: { query: unknown }): Set<string> | null {
-    const raw = (req.query as { sources?: unknown }).sources;
-    const value = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof value !== 'string' || !value.trim()) return null;
-    const bekend = new Set(cfg.sources.map((s) => s.id));
-    const gekozen = new Set(
-      value
-        .split(',')
-        .map((k) => k.trim())
-        .filter((k) => bekend.has(k)),
-    );
-    // Alles gekozen is hetzelfde als niets kiezen; dan hoeft er ook niet
-    // gefilterd te worden en profiteert een nieuwe bron meteen mee.
-    if (gekozen.size === 0 || gekozen.size === bekend.size) return null;
-    return gekozen;
-  }
+  const sourceFilter = (req: { query: unknown }): Set<string> | null =>
+    readSourceFilter((req.query as { sources?: unknown }).sources, cfg.sources.map((s) => s.id));
 
   /**
-   * De taal waarin het antwoord geschreven moet worden, uit `?lang=`. Een
-   * onbekende code negeren we in plaats van hem door te geven: dat zou vreemde
-   * tekst in de systeemprompt zetten, en die tekst komt van buiten.
+   * The language the answer has to be written in, from `?lang=`. An unknown
+   * code we ignore instead of passing it on: that would put strange text in the
+   * system prompt, and that text comes from outside.
    */
-  function answerLanguage(req: { query: unknown }): string | undefined {
-    const raw = (req.query as { lang?: unknown }).lang;
-    const value = Array.isArray(raw) ? raw[0] : raw;
-    return isAnswerLanguage(value) ? value : undefined;
-  }
+  const answerLanguage = (req: { query: unknown }): string | undefined =>
+    readLanguage((req.query as { lang?: unknown }).lang);
 
-  /** Een vraag van megabytes hoort niet ongefilterd de embedding en de prompt in. */
-  const MAX_QUESTION_CHARS = 1000;
+  const question = (req: { query: unknown }): string => readQuestion((req.query as { q?: unknown }).q);
 
-  /**
-   * Een melding die voor de bezoeker bedoeld is.
-   *
-   * De tekst is **Engels**, want de API is Engels — zie de taalgrens in
-   * `CLAUDE.md`. Maar de bezoeker leest de site in zijn eigen taal, en een Engelse
-   * foutregel onder een Spaanse interface is precies het soort halve vertaling
-   * waar de rest van dit project tegen beschermt. Daarom draagt elke melding een
-   * `code`: de UI zoekt die op in `i18n.js` en valt terug op de Engelse tekst als
-   * hij hem niet kent. Zo blijft de API zelfstandig leesbaar én de site meertalig.
-   *
-   * `waarden` vult de plaatshouders van de vertaalde variant; zonder dat zou een
-   * vertaling het aantal tekens niet kunnen noemen.
-   */
-  class AppMelding extends Error {
-    constructor(
-      readonly code: string,
-      message: string,
-      readonly waarden: Record<string, string | number> = {},
-    ) {
-      super(message);
-    }
-  }
-
-  /**
-   * Te lang afkappen deed de app stilzwijgend: een vraag van 1500 tekens werd
-   * beantwoord als de eerste 1000, en de bezoeker zag alleen een antwoord op een
-   * halve vraag. Nu is te lang een fout, en die zegt hoeveel er past.
-   */
-  class VraagTeLang extends AppMelding {
-    constructor(lengte: number) {
-      super(
-        'fout.telang',
-        `Your question is ${lengte} characters; ${MAX_QUESTION_CHARS} is the maximum.`,
-        { n: lengte, max: MAX_QUESTION_CHARS },
-      );
-    }
-  }
-
-  function question(req: { query: unknown }): string {
-    // Fastify maakt van een dubbele ?q= een array; en tellen op codepunten,
-    // anders telt een emoji voor twee.
-    const raw = (req.query as { q?: unknown }).q;
-    const value = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof value !== 'string') return '';
-    const tekens = [...value.trim()];
-    if (tekens.length > MAX_QUESTION_CHARS) throw new VraagTeLang(tekens.length);
-    return tekens.join('');
-  }
-
-  /** Het hoofdendpoint: bronnen eerst, daarna het antwoord token voor token. */
+  /** The main endpoint: sources first, then the answer token by token. */
   app.get('/api/ask', (req, reply) => {
     const mode = parseMode((req.query ?? {}) as Record<string, unknown>);
     const stream = openSse(reply);
     const abort = clientAbort(req, reply);
-    // Vastleggen wélke koppeling dit antwoord gebruikt: een fout die pas na
-    // twee minuten terugkomt, mag een intussen herstelde verbinding niet
-    // opnieuw op offline zetten.
-    const generatie = koppelingGeneratie;
+    // Record *which* connection this answer uses: an error that only comes back
+    // after two minutes must not put a connection that has recovered in the
+    // meantime back to offline.
+    const generation = connectionGeneration;
 
-    // Een stille SSE-stroom is voor een tussenliggende proxy niet te
-    // onderscheiden van een dode verbinding, en voor de bezoeker niet van een
-    // vastloper. `/api/progress` had al een hartslag; deze route niet.
-    const hartslag = setInterval(() => stream.comment('keepalive'), 15_000);
+    // A silent SSE stream is indistinguishable from a dead connection for an
+    // intermediate proxy, and from a hang for the visitor. `/api/progress`
+    // already had a heartbeat; this route did not.
+    const heartbeat = setInterval(() => stream.comment('keepalive'), 15_000);
 
     void (async () => {
       try {
         await questions.run(async () => {
           await stream.send('mode', { mode });
           const q = question(req);
-          if (!q) throw new AppMelding('fout.geenvraag', 'Ask a question first.');
+          if (!q) throw new AppError('error.noquestion', 'Ask a question first.');
           if (!ollama.ok) {
-            // Zonder code, dus onvertaald: deze melding noemt een host en soms een
-            // commando ("start `ollama serve`"). Dat is de vervolgstap voor wie de
-            // app draait; vertalen zou hem onherkenbaar maken.
-            throw new AppMelding('', ollama.hint ? `${ollama.message} — ${ollama.hint}` : ollama.message);
+            // Without a code, so untranslated: this message names a host and
+            // sometimes a command ("start `ollama serve`"). That is the next step
+            // for whoever runs the app; translating it would make it unrecognizable.
+            throw new AppError('', ollama.hint ? `${ollama.message} — ${ollama.hint}` : ollama.message);
           }
           if (store.stats().chunks === 0) {
-            // De uitgebreide versie is voor wie de app draait en noemt het commando;
-            // die hoort in de log en niet in de browser van een bezoeker.
+            // The extended version is for whoever runs the app and names the command;
+            // that belongs in the log and not in the browser of a visitor.
             app.log.warn(explainEmptyIndex());
-            throw new AppMelding('fout.leeg', 'There is nothing in the index yet.');
+            throw new AppError('error.empty', 'There is nothing in the index yet.');
           }
           const lang = answerLanguage(req);
           const hits = await search(q, cfg, searchWorker, sourceFilter(req), abort.signal);
@@ -494,9 +531,9 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
             return;
           }
 
-          // Alleen de fragmenten die het model daadwerkelijk krijgt, worden als
-          // bron getoond — anders staat er een bron in de lijst waarvan het model
-          // zegt dat hij er niet is.
+          // Only the chunks the model actually gets are shown as a source —
+          // otherwise there is a source in the list of which the model says
+          // that it does not exist.
           const { messages, used } = await buildPrompt(q, hits, cfg, mode, lang);
           await stream.send('sources', buildCitations(used, { compact: true }));
           for await (const token of chatStream(cfg, messages, abort.signal)) {
@@ -506,74 +543,63 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
         }, abort.signal);
       } catch (err) {
         if (!abort.signal.aborted) {
-          noteOllamaFailure(err, generatie);
+          noteOllamaFailure(err, generation);
           await stream.send('error', describe(err)).catch(() => {});
         }
       } finally {
-        clearInterval(hartslag);
+        clearInterval(heartbeat);
         stream.end();
       }
     })();
   });
 
   /**
-   * Wat de bezoeker te zien krijgt: een Engelse tekst plus een `code` waarmee de
-   * UI hem kan vertalen.
+   * What the visitor gets to see: an English text plus a `code` the UI can
+   * translate it with.
    *
-   * Onze eigen meldingen zijn geschreven om gelezen te worden en noemen de
-   * vervolgstap; die mogen door. Alles wat er verder uit komt is een interne fout
-   * — een SQLite-melding, een TypeError uit een bug — en die hoort in de
-   * serverlog, niet in de browser: `server.host` is instelbaar en staat niet
-   * noodzakelijk op localhost.
+   * Our own messages are written to be read and name the next step; those may
+   * pass. Everything else that comes out of it is an internal error — a SQLite
+   * message, a TypeError from a bug — and that belongs in the server log, not
+   * in the browser: `server.host` is configurable and is not necessarily on
+   * localhost.
    *
-   * Een `ModelError` heeft geen code: die meldingen noemen hosts en commando's
-   * ("start `ollama serve`") en zijn voor wie de app draait, niet voor wie hem
-   * bezoekt. Vertalen zou de vervolgstap onherkenbaar maken.
+   * A `ModelError` has no code: those messages name hosts and commands
+   * ("start `ollama serve`") and are for whoever runs the app, not for whoever
+   * visits it. Translating would make the next step unrecognizable.
    */
-  function describe(err: unknown): { message: string; code?: string; waarden?: Record<string, string | number> } {
-    if (err instanceof ExtractionError) return { message: err.message };
-    if (err instanceof QueueFullError || err instanceof IncompleteAnswerError || err instanceof ContextBudgetError) {
-      return { message: err.message, code: err.code };
-    }
-    if (err instanceof ModelError) {
-      return { message: err.hint ? `${err.message} — ${err.hint}` : err.message };
-    }
-    if (err instanceof AppMelding) {
-      return { message: err.message, code: err.code, waarden: err.waarden };
-    }
-    app.log.error({ err }, 'onverwachte fout naar de client');
-    return {
-      message: 'Something went wrong internally. The details are in the app\'s server log.',
-      code: 'fout.intern',
-    };
+  function describe(err: unknown): { message: string; code?: string; values?: Record<string, string | number> } {
+    const { intern, ...payload } = describeError(err);
+    // The log is the only place where the *real* message belongs: what is
+    // returned above deliberately names no paths, table names or pieces of query.
+    if (intern) app.log.error({ err }, 'unexpected error to the client');
+    return payload;
   }
 
   /**
-   * Ollama kan ná een geslaagde koppeling alsnog omvallen. Zonder dit blijft de
-   * status "verbonden" terwijl elke vraag faalt, en wordt er nooit opnieuw
-   * geprobeerd.
+   * Ollama can still fall over *after* a successful connection. Without this the
+   * status stays "connected" while every question fails, and it is never
+   * retried.
    */
   /**
-   * Hoogt op bij elke geslaagde koppeling. Een fout uit een verzoek dat vóór
-   * die koppeling begon bewijst niets over de huidige verbinding: een vraag die
-   * na 120 s op zijn deadline liep terwijl de reconnect op t=15 s al geslaagd
-   * was, zette de app alsnog voor iedereen op offline — op grond van een fout
-   * die 105 seconden oud was.
+   * Increments on every successful connection. An error from a request that
+   * started before that connection proves nothing about the current connection:
+   * a question that ran into its deadline after 120 s while the reconnect at
+   * t=15 s had already succeeded, still put the app on offline for everyone —
+   * on the grounds of an error that was 105 seconds old.
    */
-  let koppelingGeneratie = 0;
+  let connectionGeneration = 0;
 
-  function noteOllamaFailure(err: unknown, generatie = koppelingGeneratie): void {
-    if (generatie !== koppelingGeneratie) return;
-    if (!ollama.ok || !(err instanceof ModelError) || (err.status !== null && err.status < 500)) return;
+  function noteOllamaFailure(err: unknown, generation = connectionGeneration): void {
+    if (!countsAsOutage(err, generation, connectionGeneration, ollama.ok)) return;
     ollama = { ...ollama, ok: false, version: null, message: err.message, hint: err.hint ?? null };
     scheduleReconnect();
   }
 
-  /** De response-socket sluit ook als het requestbody al volledig ontvangen was. */
+  /** The response socket also closes if the request body had already been fully received. */
   function clientAbort(req: FastifyRequest, reply: FastifyReply): AbortController {
     const abort = new AbortController();
     req.raw.once('aborted', () => abort.abort());
-    reply.raw.once('close', () => { if (!reply.raw.writableFinished) abort.abort(); });
+    reply.raw.once('close', () => { if (abortOnClose(reply.raw.writableFinished)) abort.abort(); });
     return abort;
   }
 
@@ -588,66 +614,61 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     return {
       async send(event: string, data: unknown) {
         closed.signal.throwIfAborted();
-        if (!reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
-          // Wachten op `drain` met alléén het close-signaal betekende: wachten
-          // tot het OS de TCP-verbinding opgeeft. Een afnemer die niet leest
-          // (een slapende mobiele tab, een proxy die hangt, TCP zero-window)
-          // hield daarmee één van de twee antwoordslots uren bezet, en de
-          // hartslag merkte het niet eens omdat die de write overslaat zodra
-          // `writableNeedDrain` staat. Een client die niet leest is niet te
-          // onderscheiden van een dode verbinding, dus behandel hem zo.
+        if (sseAfterWrite(reply.raw.write(sseFrame(event, data))) === 'wait') {
+          // Waiting for `drain` with *only* the close signal meant: waiting
+          // until the OS gives up on the TCP connection. A consumer that does
+          // not read (a sleeping mobile tab, a proxy that hangs, TCP
+          // zero-window) thereby kept one of the two answer slots occupied for
+          // hours, and the heartbeat did not even notice because it skips the
+          // write as soon as `writableNeedDrain` is set. A client that does not
+          // read is indistinguishable from a dead connection, so treat it as one.
           try {
             await once(reply.raw, 'drain', {
               signal: AbortSignal.any([closed.signal, AbortSignal.timeout(SSE_WRITE_TIMEOUT_MS)]),
             });
           } catch (err) {
-            // `destroy()` is nodig: pas daarna vuurt `close`, en pas dán stopt
-            // `clientAbort` het werk dat nog achter deze stream hangt.
+            // `destroy()` is needed: only after that does `close` fire, and only
+            // *then* does `clientAbort` stop the work still hanging behind this stream.
             reply.raw.destroy();
             throw err;
           }
         }
       },
       comment(text: string) {
-        if (!closed.signal.aborted && !reply.raw.writableNeedDrain) reply.raw.write(`: ${text}\n\n`);
+        if (mayHeartbeat(closed.signal.aborted, reply.raw.writableNeedDrain)) reply.raw.write(sseComment(text));
       },
       end() { if (!reply.raw.destroyed) reply.raw.end(); },
     };
   }
 
   /**
-   * Zonder FTS5 mist de zoekfunctie zijn trefwoordhelft. Dat is te overleven,
-   * maar de gebruiker hoort te weten waaróm exacte termen minder goed werken.
+   * Without FTS5 the search function misses its keyword half. That is
+   * survivable, but the user should know *why* exact terms work less well.
    */
   function warnIfNoFts(hasFts: boolean): void {
-    if (hasFts) return;
-    console.warn(
-      `  ⚠️  Deze Node (${process.version}) heeft geen FTS5 in zijn ingebouwde SQLite.\n` +
-        '      Zoeken draait daarom vector-only: parafrases werken, exacte termen\n' +
-        '      (foutcodes, API-namen) wegen minder zwaar mee.\n' +
-        '      Een nieuwere Node lost dit op; controleer met:\n' +
-        `      node -e "new (require('node:sqlite').DatabaseSync)(':memory:').exec('CREATE VIRTUAL TABLE t USING fts5(x)')"\n`,
-    );
+    const message = ftsWarning(hasFts, process.version);
+    if (message) console.warn(message);
   }
 
-  /* ---------------- koppeling met de Ollama-server ---------------- */
+  /* ---------------- connection with the Ollama server ---------------- */
 
   const RECONNECT_INTERVAL_MS = 15_000;
   let reconnectTimer: NodeJS.Timeout | null = null;
   let connecting: Promise<ProviderStatus> | null = null;
 
   /**
-   * Legt de verbinding en start daarna pas het indexeren: zonder embeddings valt
-   * er niets te indexeren, en zonder chatmodel niets te beantwoorden.
+   * Establishes the connection and only then starts indexing: without
+   * embeddings there is nothing to index, and without a chat model nothing to
+   * answer.
    *
-   * `quiet` bewaart de regels tot het einde en drukt ze alleen af als de poging
-   * slaagt: een achtergrondretry hoeft elke 15 seconden niet dezelfde
-   * foutmelding te herhalen, maar het hérstel is wel nieuws.
+   * `quiet` keeps the lines until the end and only prints them if the attempt
+   * succeeds: a background retry does not need to repeat the same error message
+   * every 15 seconds, but the *recovery* is news.
    */
   function connectOllama(opts: { quiet?: boolean } = {}): Promise<ProviderStatus> {
-    // Een handmatige /api/ollama/reconnect kan samenvallen met de achtergrond-
-    // poging; twee gelijktijdige warmups en door elkaar lopende logregels zijn
-    // niemand van dienst.
+    // A manual /api/ollama/reconnect can coincide with the background attempt;
+    // two concurrent warmups and log lines running through each other serve
+    // nobody.
     if (connecting) return connecting;
     connecting = runConnect(opts).finally(() => {
       connecting = null;
@@ -655,13 +676,7 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     return connecting;
   }
 
-  /** Ouderdom van de index in mensentaal; minuten zijn hier nauwkeurig genoeg. */
-  function ageLabel(ms: number): string {
-    const minutes = Math.round(ms / 60_000);
-    if (minutes < 60) return `${minutes} min`;
-    const hours = Math.round(minutes / 60);
-    return hours < 48 ? `${hours} uur` : `${Math.round(hours / 24)} dagen`;
-  }
+
 
   async function runConnect({ quiet = false }: { quiet?: boolean }): Promise<ProviderStatus> {
     const buffer: string[] = [];
@@ -671,19 +686,19 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     try {
       ollama = await connect(cfg, (line) => log(`  ${line}`));
     } catch (err) {
-      // `connect()` gooit bewust alles door wat géén ModelError is — een bug in
-      // onze eigen code mag niet als "start ollama serve" gepresenteerd worden.
-      // Maar dat mag hem ook niet hier laten ontsnappen: deze functie wordt
-      // vanuit `scheduleReconnect()` met `void` aangeroepen, en een verwerping
-      // daar is een unhandledRejection die het hele proces beëindigt. Bereikbaar
-      // met de standaardinstellingen: de warmup-embed loopt door dezelfde
-      // WorkQueue als de uploads, dus tijdens een bulk-upload geeft hij
-      // `QueueFullError` — geen ModelError.
-      const melding = describe(err).message;
-      log(`\n  ⚠️  Verbinden met de modelserver liep stuk: ${melding}`);
-      log(`      De site blijft bereikbaar; opnieuw proberen elke ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
+      // `connect()` deliberately rethrows everything that is *not* a ModelError —
+      // a bug in our own code must not be presented as "start ollama serve".
+      // But that must not let it escape here either: this function is called
+      // from `scheduleReconnect()` with `void`, and a rejection there is an
+      // unhandledRejection that ends the whole process. Reachable with the
+      // default settings: the warmup embed runs through the same WorkQueue as
+      // the uploads, so during a bulk upload it gives `QueueFullError` — not a
+      // ModelError.
+      const message = describe(err).message;
+      log(`\n  ⚠️  Connecting to the model server broke down: ${message}`);
+      log(`      The site stays reachable; retrying every ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
       flush();
-      ollama = { ...ollama, ok: false, version: null, message: melding, hint: null };
+      ollama = { ...ollama, ok: false, version: null, message, hint: null };
       if (!closing) scheduleReconnect();
       return ollama;
     }
@@ -691,50 +706,50 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
 
     if (!ollama.ok) {
       log(`\n  ⚠️  ${ollama.message}${ollama.hint ? `\n      ${ollama.hint}` : ''}`);
-      log(`      De site blijft bereikbaar; opnieuw proberen elke ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
+      log(`      The site stays reachable; retrying every ${RECONNECT_INTERVAL_MS / 1000}s.\n`);
       buffer.length = 0;
       scheduleReconnect();
       return ollama;
     }
-    // Vanaf hier is de koppeling gezond. Alles wat vóór dit punt begon en later
-    // alsnog faalt, gaat niet meer over déze verbinding.
-    koppelingGeneratie++;
+    // From here on the connection is healthy. Everything that started before
+    // this point and fails later anyway no longer concerns *this* connection.
+    connectionGeneration++;
 
-    // Vectoren uit en FTS5 ontbreekt: dan is er geen enkele manier meer om een
-    // fragment te vinden en beantwoordt de app elke vraag met "niets gevonden".
-    // Elk van de twee alleen is te overleven; samen is het een dood product, en
-    // dat mag niet als een gewone lege index in beeld komen.
+    // Vectors off and FTS5 missing: then there is no way at all left to find a
+    // chunk and the app answers every question with "nothing found". Each of
+    // the two alone is survivable; together it is a dead product, and that must
+    // not appear on screen as an ordinary empty index.
     if (!cfg.embed && !store.hasFts) {
       log(
-        '\n  ⚠️  Zoeken is volledig uitgeschakeld: er is geen embed-endpoint ("embed": null)\n' +
-          `      én deze Node (${process.version}) heeft geen FTS5. Elke vraag levert nul bronnen op.\n` +
-          '      Zet een "embed"-sectie terug, of draai op een Node mét FTS5.\n',
+        '\n  ⚠️  Search is completely disabled: there is no embed endpoint ("embed": null)\n' +
+          `      and this Node (${process.version}) has no FTS5. Every question yields zero sources.\n` +
+          '      Put an "embed" section back, or run on a Node that does have FTS5.\n',
       );
     } else if (!cfg.embed) {
       log(
-        '  Zoeken gaat alleen op trefwoord: er is geen embed-endpoint, dus geen vectoren.\n' +
-          '      Een pagina waarvan de woorden niet in de vraag voorkomen, wordt niet gevonden.',
+        '  Search goes by keyword only: there is no embed endpoint, so no vectors.\n' +
+          '      A page whose words do not occur in the question will not be found.',
       );
     }
 
     const stats = store.stats();
-    // Er begint hier niets meer op de achtergrond: de app haalt niets op. Zeg dat
-    // hardop, want een terminal die na het opstarten stil blijft is niet te
-    // onderscheiden van logging die stuk is.
-    const age = stats.lastIndexedAt === null ? '' : `, ${ageLabel(Date.now() - stats.lastIndexedAt)} oud`;
+    // Nothing starts in the background here any more: the app fetches nothing.
+    // Say that out loud, because a terminal that stays silent after startup is
+    // indistinguishable from logging that is broken.
+    const age = stats.lastIndexedAt === null ? '' : `, ${ageLabel(Date.now() - stats.lastIndexedAt)} old`;
     log(
-      `  Index: ${stats.pages} pagina's, ${stats.chunks} fragmenten${age}, ` +
-        `${stats.sources.length} bron(nen).\n` +
-        `      De app haalt zelf niets op; inhoud komt binnen via POST /api/upload/<bron>.`,
+      `  Index: ${stats.pages} page(s), ${stats.chunks} chunks${age}, ` +
+        `${stats.sources.length} source(s).\n` +
+        `      The app fetches nothing itself; content comes in via POST /api/upload/<source>.`,
     );
     if (!ACCESS_TOKEN) {
       log(
-        `      SITEMIND_ACCESS_TOKEN staat niet, dus die routes bestaan niet — de index kan nu\n` +
-          `      alleen gelezen worden.`,
+        `      SITEMIND_ACCESS_TOKEN is not set, so those routes do not exist — the index can\n` +
+          `      only be read right now.`,
       );
     }
     for (const s of stats.sources) {
-      if (s.pages === 0) log(`      Bron "${s.id}" is nog leeg.`);
+      if (s.pages === 0) log(`      Source "${s.id}" is still empty.`);
     }
     flush();
     return ollama;
@@ -744,10 +759,10 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     if (closing || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      // Tweede lijn naast de try in `runConnect`: een verwerping hier is een
-      // unhandledRejection, en Node beëindigt daarop het proces.
+      // Second line of defense next to the try in `runConnect`: a rejection here
+      // is an unhandledRejection, and Node ends the process on it.
       void connectOllama({ quiet: true }).catch((err) => {
-        console.error(`  ⚠️  Achtergrondreconnect faalde: ${describe(err).message}`);
+        console.error(`  ⚠️  Background reconnect failed: ${describe(err).message}`);
       });
     }, RECONNECT_INTERVAL_MS);
     reconnectTimer.unref();
@@ -760,5 +775,5 @@ export async function createApp(cfg: AppConfig, accessToken: string | null = nul
     store.close();
   });
   warnIfNoFts(store.hasFts);
-  return { app, connectModels: connectOllama, store };
+  return { app, machine, machinePort, connectModels: connectOllama, store };
 }

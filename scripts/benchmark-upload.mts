@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 
-// Uitsluitend tijdelijke data en een modelstub. Meet de pipeline, geen GPU-snelheid.
+// Temporary data and a model stub only. Measures the pipeline, not GPU speed.
 const count = Number(process.argv[2] ?? 200);
 if (!Number.isInteger(count) || count < 20 || count > 20000) throw new Error('Choose 20–20000 items.');
 const dir = mkdtempSync(join(tmpdir(), 'sitemind-upload-benchmark-'));

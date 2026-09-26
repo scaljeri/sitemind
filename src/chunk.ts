@@ -3,10 +3,10 @@ import { fenceCode, type Block, type ExtractedPage } from './extract.js';
 
 export interface Chunk {
   url: string;
-  /** Deeplink naar de kop waaronder dit fragment staat. */
+  /** Deeplink to the heading this chunk sits under. */
   anchorUrl: string;
   pageTitle: string;
-  /** Kopjespad, gebruikt als context-prefix bij het embedden. */
+  /** Heading path, used as context prefix when embedding. */
   heading: string;
   ordinal: number;
   text: string;
@@ -14,16 +14,16 @@ export interface Chunk {
 
 const headingLabel = (path: string[]) => path.filter(Boolean).join(' › ');
 
-/** Korter dan dit kan geen antwoord bevatten; het is sitemeubilair. */
+/** Shorter than this cannot contain an answer; it is site furniture. */
 const NOISE_FLOOR_CHARS = 40;
 
 /**
- * Eén tekstblok kan op zichzelf al groter zijn dan een heel fragment — denk aan
- * een lang codeblok of een grote tabel. Ongesplitst vreet zo'n blok het halve
- * contextbudget op en wordt de embedding afgekapt, dus knippen we op regel- en
- * anders op zingrenzen.
+ * One text block can be larger than a whole chunk all by itself — think of a
+ * long code block or a big table. Unsplit, such a block eats half the context
+ * budget and the embedding gets truncated, so we cut on line and otherwise on
+ * sentence boundaries.
  */
-function splitOversized(block: Block, limit: number): Block[] {
+export function splitOversized(block: Block, limit: number): Block[] {
   if (block.text.length <= limit) return [block];
   if (block.code) {
     const match = /^(`+)\n([\s\S]*)\n\1$/.exec(block.text)!;
@@ -44,45 +44,45 @@ function splitOversized(block: Block, limit: number): Block[] {
     return parts;
   }
 
-  // Een tabel die niet in één fragment past, verliest zijn kopregel in elk
-  // stuk behalve het eerste: de regels erna zijn dan geen tabel meer en het
-  // model kan niet zien wat kolom 3 betekent. Bij Confluence-exports is een
-  // tabel van tientallen rijen de normale vorm, niet de uitzondering. Dus:
-  // kopregel plus scheidingsregel afsplitsen en vóór elk volgend stuk
-  // herhalen, hetzelfde patroon als `fenceCode` per stuk bij code.
-  const regels = block.text.split('\n');
-  const isTabel = regels.length > 2 && /^\s*\|.*\|\s*$/.test(regels[0]!) &&
-    /^\s*\|[\s|:-]+\|\s*$/.test(regels[1]!);
-  const tabelKop = isTabel ? `${regels[0]}\n${regels[1]}\n` : '';
-  const romp = isTabel ? regels.slice(2).join('\n') : block.text;
-  const ruimte = Math.max(40, limit - tabelKop.length);
+  // A table that does not fit in one chunk loses its header row in every
+  // piece except the first: the lines after it are then no longer a table and
+  // the model cannot see what column 3 means. With Confluence exports a table
+  // of dozens of rows is the normal shape, not the exception. So: split off
+  // the header row plus the separator row and repeat it before every
+  // following piece, the same pattern as `fenceCode` per piece for code.
+  const lines = block.text.split('\n');
+  const isTable = lines.length > 2 && /^\s*\|.*\|\s*$/.test(lines[0]!) &&
+    /^\s*\|[\s|:-]+\|\s*$/.test(lines[1]!);
+  const tableHeader = isTable ? `${lines[0]}\n${lines[1]}\n` : '';
+  const body = isTable ? lines.slice(2).join('\n') : block.text;
+  const room = Math.max(40, limit - tableHeader.length);
 
   const pieces: string[] = [];
   let current = '';
-  const units = romp.split(/(?<=\n)|(?<=\. )/);
+  const units = body.split(/(?<=\n)|(?<=\. )/);
   for (const unit of units) {
-    if (current && current.length + unit.length > ruimte) {
+    if (current && current.length + unit.length > room) {
       pieces.push(current);
       current = '';
     }
-    // Een enkele regel die zelf al te lang is: afkappen. Niet kaal op `limit`,
-    // want dat splijt een surrogaatpaar (emoji worden dan losse halve tekens en
-    // het fragment is geen geldige UTF-16 meer) en hakt woorden doormidden,
-    // waardoor het trefwoord verdwijnt waarop BM25 moet matchen.
-    if (unit.length > ruimte) {
+    // A single line that is itself already too long: truncate. Not bluntly at
+    // `limit`, because that splits a surrogate pair (emoji then become loose
+    // half characters and the chunk is no longer valid UTF-16) and cuts words
+    // in half, which makes the keyword that BM25 has to match on disappear.
+    if (unit.length > room) {
       let i = 0;
       while (i < unit.length) {
-        let eind = Math.min(i + ruimte, unit.length);
-        if (eind < unit.length) {
-          // Niet tussen een high en low surrogate knippen.
-          const code = unit.charCodeAt(eind - 1);
-          if (code >= 0xd800 && code <= 0xdbff) eind -= 1;
-          // Liever op de laatste spatie, zolang dat niet het halve stuk kost.
-          const spatie = unit.lastIndexOf(' ', eind);
-          if (spatie > i + ruimte / 2) eind = spatie;
+        let end = Math.min(i + room, unit.length);
+        if (end < unit.length) {
+          // Do not cut between a high and a low surrogate.
+          const code = unit.charCodeAt(end - 1);
+          if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+          // Preferably at the last space, as long as that does not cost half the piece.
+          const space = unit.lastIndexOf(' ', end);
+          if (space > i + room / 2) end = space;
         }
-        pieces.push(unit.slice(i, eind));
-        i = eind;
+        pieces.push(unit.slice(i, end));
+        i = end;
       }
       continue;
     }
@@ -90,29 +90,36 @@ function splitOversized(block: Block, limit: number): Block[] {
   }
   if (current) pieces.push(current);
 
+  // The ternary had two identical branches — the first piece was never treated
+  // differently — and the `.trim()` on top of it ate the newline that every unit
+  // ends with, so the pieces no longer concatenated back to the input. That was
+  // benign only by coincidence: `flush()` happens to rejoin the blocks with
+  // '\n'. Any other consumer of `splitOversized` would silently lose the line
+  // break. The filter keeps looking at the trimmed length, so a piece that holds
+  // nothing but whitespace (or nothing but the repeated table header) still goes.
   return pieces
-    .map((text, i) => ({ ...block, text: (i === 0 ? tabelKop + text : tabelKop + text).trim() }))
-    .filter((piece) => piece.text.length > tabelKop.trim().length);
+    .map((text) => ({ ...block, text: tableHeader + text }))
+    .filter((piece) => piece.text.trim().length > tableHeader.trim().length);
 }
 
 /**
- * Groepeert blokken tot fragmenten van ~targetChars, met overlap zodat een
- * antwoord dat over een grens valt niet halveert. Blokken met een ander
- * kopjespad starten een nieuw fragment: dat houdt de context zuiver.
+ * Groups blocks into chunks of ~targetChars, with overlap so that an answer
+ * that falls across a boundary is not halved. Blocks with a different heading
+ * path start a new chunk: that keeps the context clean.
  */
 export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
   const { targetChars, overlapChars, minChars } = cfg.chunk;
   const chunks: Chunk[] = [];
 
   let buffer: Block[] = [];
-  /** Hoeveel blokken vooraan in de buffer al in een vorig fragment zaten. */
+  /** How many blocks at the front of the buffer were already in a previous chunk. */
   let carried = 0;
   let currentHeading: string | null = null;
   let currentAnchor: string | null = null;
 
   const flush = () => {
-    // Bevat de buffer alleen nog de overlap-staart van het vorige fragment, dan
-    // zou dit fragment een letterlijk duplicaat zijn.
+    // If the buffer only holds the overlap tail of the previous chunk, this
+    // chunk would be a literal duplicate.
     if (buffer.length === 0 || buffer.length === carried) return;
 
     const text = buffer.map((b) => b.text).join('\n');
@@ -125,15 +132,15 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
       text,
     });
 
-    // Overlap: neem de staartblokken mee als opening van het volgende fragment.
+    // Overlap: carry the tail blocks along as the opening of the next chunk.
     const tail: Block[] = [];
     let size = 0;
     for (let i = buffer.length - 1; i >= 0 && size < overlapChars; i--) {
       const block = buffer[i]!;
-      // Een blok dat zelf veel groter is dan de gewenste overlap zou in zijn
-      // geheel herhaald worden: gemeten leverde één blok van 1300 tekens een
-      // volgend fragment op dat voor 176% uit duplicaat bestond. Twee bijna
-      // identieke fragmenten bezetten dan twee plekken in de top-K.
+      // A block that is itself much larger than the desired overlap would be
+      // repeated in full: measured, one block of 1300 characters produced a
+      // next chunk that consisted for 176% of duplicate. Two nearly identical
+      // chunks then occupy two spots in the top-K.
       if (block.code || block.text.length > overlapChars * 2) break;
       tail.unshift(block);
       size += block.text.length;
@@ -149,39 +156,39 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
 
   let previous: Block | null = null;
   for (const raw of page.blocks) {
-    // Sommige sites renderen dezelfde regel twee keer (een zichtbare en een
-    // schermlezer-variant); één keer in de index is genoeg. Kop én anchor horen
-    // in de vergelijking: twee secties mogen dezelfde zin bevatten, en dan is de
-    // kop juist het onderscheid — op alléén de tekst vergelijken liet de tweede
-    // sectie volledig uit de index verdwijnen.
+    // Some sites render the same line twice (a visible and a screen-reader
+    // variant); once in the index is enough. Heading and anchor belong in the
+    // comparison: two sections may contain the same sentence, and then the
+    // heading is precisely the distinction — comparing on the text alone made
+    // the second section disappear from the index entirely.
     //
-    // `vorige` als eigen const, want TypeScript versmalt `previous` niet ín de
-    // `every`-callback (TS18047).
-    const vorige = previous;
-    if (!raw.code && vorige && !vorige.code && raw.text === vorige.text &&
-      raw.anchor === vorige.anchor && raw.headingPath.length === vorige.headingPath.length &&
-      raw.headingPath.every((heading, i) => heading === vorige.headingPath[i])) continue;
+    // `prior` as its own const, because TypeScript does not narrow `previous`
+    // inside the `every` callback (TS18047).
+    const prior = previous;
+    if (!raw.code && prior && !prior.code && raw.text === prior.text &&
+      raw.anchor === prior.anchor && raw.headingPath.length === prior.headingPath.length &&
+      raw.headingPath.every((heading, i) => heading === prior.headingPath[i])) continue;
     previous = raw;
 
     for (const block of splitOversized(raw, targetChars)) {
       const label = headingLabel(block.headingPath);
-      // Ook de anchor telt mee: twee secties kunnen dezelfde kop hebben.
+      // The anchor counts too: two sections can have the same heading.
       const sameSection = currentHeading === label && currentAnchor === block.anchor;
       if (currentHeading === null) {
         startSection(block, label);
       } else if (!sameSection) {
         flush();
-        buffer = []; // nieuwe sectie: geen overlap over de grens heen
+        buffer = []; // new section: no overlap across the boundary
         carried = 0;
         startSection(block, label);
       }
 
-      // Flushen vóór het toevoegen. Erna liep elk fragment met de volle lengte
-      // van het laatste blok over `targetChars` heen — gemeten 2851 tekens bij
-      // een grens van 1400 — en maakte `chunkPage` het knipwerk van
-      // `splitOversized` weer ongedaan.
-      const huidig = buffer.reduce((n, b) => n + b.text.length + 1, 0);
-      if (buffer.length > carried && huidig + block.text.length + 1 > targetChars) flush();
+      // Flush before adding. Afterwards every chunk ran over `targetChars` by
+      // the full length of the last block — measured 2851 characters at a
+      // limit of 1400 — and `chunkPage` undid the cutting work of
+      // `splitOversized` again.
+      const currentSize = buffer.reduce((n, b) => n + b.text.length + 1, 0);
+      if (buffer.length > carried && currentSize + block.text.length + 1 > targetChars) flush();
       buffer.push(block);
       if (buffer.reduce((n, b) => n + b.text.length + 1, 0) >= targetChars) flush();
     }
@@ -192,11 +199,11 @@ export function chunkPage(page: ExtractedPage, cfg: AppConfig): Chunk[] {
 }
 
 /**
- * Losse kopjes met één zin leveren ruis op; plak ze aan hun buur vast. Alleen
- * binnen dezelfde sectie: anders zou de bronverwijzing van het samengevoegde
- * fragment naar het verkeerde kopje deeplinken.
+ * Lone headings with a single sentence produce noise; stick them onto their
+ * neighbor. Only within the same section: otherwise the citation of the merged
+ * chunk would deeplink to the wrong heading.
  */
-function mergeTinyChunks(chunks: Chunk[], minChars: number): Chunk[] {
+export function mergeTinyChunks(chunks: Chunk[], minChars: number): Chunk[] {
   const out: Chunk[] = [];
   for (const chunk of chunks) {
     const prev = out[out.length - 1];
@@ -208,18 +215,26 @@ function mergeTinyChunks(chunks: Chunk[], minChars: number): Chunk[] {
       out.push({ ...chunk });
     }
   }
-  // Wat na het samenvoegen nóg onder de ruisgrens zit is meestal een banner of
-  // knoplabel. Maar een eigen kopje verandert dat: `<h2>Plugins</h2><p>Niet
-  // ondersteund sinds 3.0.</p>` is 34 tekens en verdween hier volledig uit de
-  // index — terwijl de kop precies de vraag is die gesteld wordt, en het
-  // antwoord kort mag zijn. Een kop is het bewijs dat dit een echte sectie is;
-  // meubilair heeft er geen. `minChars` blijft hier bewust buiten: dat stuurt
-  // het samenvoegen, niet het weggooien.
-  const kept = out.filter((c) => c.heading !== '' || c.text.length >= NOISE_FLOOR_CHARS);
+  // Whatever is still below the noise floor after merging is usually a banner
+  // or a button label. But a heading of its own changes that: `<h2>Plugins</h2>
+  // <p>Not supported since 3.0.</p>` is 34 characters and disappeared from the
+  // index here entirely — while the heading is exactly the question that is
+  // being asked, and the answer may be short. A heading is the proof that this
+  // is a real section; furniture has none. `minChars` deliberately stays out of
+  // this: that steers the merging, not the discarding.
+  //
+  // The first chunk of a page is exempt as well, and that is a separate case.
+  // A block above the first heading has `heading === ''` by construction, and
+  // the merging above only ever merges backwards — so there was never anything
+  // for it to be rescued into. For a Jira export that block is precisely the
+  // metadata that opens the item: `Key: PROJ-123 / Status: Closed` is 28
+  // characters and ended up in neither FTS nor any vector, while the key is the
+  // very thing people search on.
+  const kept = out.filter((c, i) => i === 0 || c.heading !== '' || c.text.length >= NOISE_FLOOR_CHARS);
   return kept.length ? kept : out;
 }
 
-/** Wat er daadwerkelijk geëmbed wordt: kopcontext helpt de retrieval flink. */
+/** What actually gets embedded: heading context helps retrieval a great deal. */
 export function embeddableText(chunk: Pick<Chunk, 'pageTitle' | 'heading' | 'text'>): string {
   const context = [chunk.pageTitle, chunk.heading].filter(Boolean).join(' › ');
   return context ? `${context}\n\n${chunk.text}` : chunk.text;

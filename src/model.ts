@@ -1,22 +1,22 @@
-import { describeFetchError } from './netfout.js';
+import { describeFetchError } from './neterror.js';
 
 /**
- * De twee protocollen die we spreken. `ollama` is de eigen API van Ollama
- * (`/api/chat`, NDJSON); `openai` is de OpenAI-compatibele API die vLLM,
- * llama.cpp en TGI serveren (`/v1/chat/completions`, SSE).
+ * The two protocols we speak. `ollama` is Ollama's own API (`/api/chat`,
+ * NDJSON); `openai` is the OpenAI-compatible API that vLLM, llama.cpp and TGI
+ * serve (`/v1/chat/completions`, SSE).
  */
 export type Protocol = 'ollama' | 'openai';
 
 export class IncompleteAnswerError extends Error {
-  readonly code = 'fout.onvolledig';
+  readonly code = 'error.incomplete';
   constructor(reason: string) { super(`The answer is incomplete (${reason}). Please try again or ask a shorter question.`); }
 }
 
 export class ModelError extends Error {
   /**
-   * De HTTP-status als de server er één gaf, anders `null` (verbindingsfout of
-   * timeout). De indexer beslist hierop of een herkansing zin heeft: een 5xx is
-   * vaak een modelherlaad, een 4xx betekent dat het model weg is.
+   * The HTTP status if the server gave one, otherwise `null` (connection error
+   * or timeout). The indexer decides on this whether a retry makes sense: a 5xx
+   * is often a model reload, a 4xx means the model is gone.
    */
   readonly status: number | null;
 
@@ -28,72 +28,72 @@ export class ModelError extends Error {
 }
 
 /**
- * Hoe lang we op de modelserver wachten voordat we het een storing noemen.
- * Zonder deze grens hing een verzoek tot undici's standaard van 300 s: gemeten
- * kwam een hangende server pas na 396 s terug, en dan als een kale `TypeError:
- * terminated` die nergens als modelfout werd herkend.
+ * How long we wait on the model server before we call it an outage. Without
+ * this limit a request hung until undici's default of 300 s: measured, a
+ * hanging server only came back after 396 s, and then as a bare `TypeError:
+ * terminated` that was recognized as a model error nowhere.
  */
 export const REQUEST_TIMEOUT_MS = 120_000;
-/** Stilte tussen twee stukjes van een antwoord voordat we het opgeven. */
+/** Silence between two pieces of an answer before we give up. */
 export const IDLE_TIMEOUT_MS = 60_000;
 
 /**
- * Combineert het signaal van de bezoeker met onze eigen deadline.
+ * Combines the visitor's signal with our own deadline.
  *
- * `losKoppelen()` bestaat omdat een fetch-signaal ná de headers aan de
- * body-stream blijft hangen. Gemeten: een gezonde stream die elke 100 ms een
- * regel stuurt wordt door een deadline van 500 ms afgekapt na 4 van de 20
- * stukjes, met `TimeoutError`. Bij een chat-antwoord is dat fataal — een vol
- * antwoord van 1500 tokens op ~8 tokens/s duurt ruim drie minuten, dus de
- * deadline van 120 s knipt het antwoord zelf door. En omdat die fout geen
- * status draagt, markeert `noteOllamaFailure` de app voor élke bezoeker als
- * offline. Bij een stream geldt de deadline daarom tot de headers; daarna
- * neemt `IDLE_TIMEOUT_MS` het over (stilte is het echte faalsignaal).
+ * `detach()` exists because a fetch signal keeps hanging on the body stream
+ * after the headers. Measured: a healthy stream that sends a line every 100 ms
+ * is truncated by a deadline of 500 ms after 4 of the 20 pieces, with a
+ * `TimeoutError`. For a chat answer that is fatal — a full answer of 1500
+ * tokens at ~8 tokens/s takes well over three minutes, so the deadline of 120 s
+ * cuts the answer itself in half. And because that error carries no status,
+ * `noteOllamaFailure` marks the app as offline for every visitor. For a stream
+ * the deadline therefore applies up to the headers; after that `IDLE_TIMEOUT_MS`
+ * takes over (silence is the real failure signal).
  */
-export function metDeadline(signal: AbortSignal | undefined, ms: number): {
+export function withDeadline(signal: AbortSignal | undefined, ms: number): {
   signal: AbortSignal;
-  losKoppelen: () => void;
+  detach: () => void;
 } {
   const deadline = new AbortController();
   const timer = setTimeout(
-    () => deadline.abort(new DOMException(`Timeout na ${ms} ms`, 'TimeoutError')),
+    () => deadline.abort(new DOMException(`Timeout after ${ms} ms`, 'TimeoutError')),
     ms,
   );
   timer.unref?.();
   return {
     signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
-    losKoppelen: () => clearTimeout(timer),
+    detach: () => clearTimeout(timer),
   };
 }
 
 /**
- * Een timeout van ónze deadline is een storing; een abort van de bezoeker niet.
- * Dat verschil bepaalt of de app de modelserver als offline markeert, dus het
- * mag niet verloren gaan in één generieke catch.
+ * A timeout of *our* deadline is an outage; an abort by the visitor is not.
+ * That difference decides whether the app marks the model server as offline, so
+ * it must not get lost in one generic catch.
  */
-function isKlantAbort(signal: AbortSignal | undefined): boolean {
-  // Ook onze eigen fetch-deadline kan tijdens het uitlezen AbortError geven.
-  // Alleen het oorspronkelijke afnemerssignaal bewijst een annulering.
+function isClientAbort(signal: AbortSignal | undefined): boolean {
+  // Our own fetch deadline can give an AbortError while reading out as well.
+  // Only the original consumer signal proves a cancellation.
   return signal?.aborted === true;
 }
 
-/** Ook na de HTTP-headers kunnen een verbinding, deadline of JSON-body falen. */
+/** A connection, deadline or JSON body can fail after the HTTP headers too. */
 export async function readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
   try {
     signal?.throwIfAborted();
     return await response.json();
   } catch (err) {
-    if (isKlantAbort(signal)) throw signal!.reason;
+    if (isClientAbort(signal)) throw signal!.reason;
     throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`);
   }
 }
 
-/** Ollama verpakt zijn melding in JSON; die kale string leest een stuk beter. */
-function uitpakken(detail: string): string {
+/** Ollama wraps its message in JSON; that bare string reads a lot better. */
+export function unwrapError(detail: string): string {
   try {
     const parsed = JSON.parse(detail) as { error?: string | { message?: string } };
     if (typeof parsed.error === 'string') return parsed.error;
-    // vLLM volgt de OpenAI-vorm: {"error": {"message": "...", "type": "..."}}.
+    // vLLM follows the OpenAI shape: {"error": {"message": "...", "type": "..."}}.
     if (parsed.error?.message) return parsed.error.message;
     return detail;
   } catch {
@@ -102,34 +102,34 @@ function uitpakken(detail: string): string {
 }
 
 /**
- * Elke status heeft zijn eigen vervolgstap; "probeer opnieuw" helpt niemand.
- * De vervolgstap verschilt per protocol: bij Ollama haal je een model op met
- * `ollama pull`, bij vLLM staat het model vast bij het starten van de server en
- * is een 404 dus een verkeerde naam in de config.
+ * Every status has its own next step; "try again" helps nobody. The next step
+ * differs per protocol: with Ollama you fetch a model with `ollama pull`, with
+ * vLLM the model is fixed when the server starts and a 404 is therefore a wrong
+ * name in the config.
  */
-function hintBijStatus(status: number, protocol: Protocol): string | undefined {
+export function hintForStatus(status: number, protocol: Protocol): string | undefined {
   if (status === 404) {
     return protocol === 'ollama'
-      ? 'Haal het model binnen met `ollama pull <model>`, of controleer de naam.'
-      : 'Deze server serveert dat model niet. Laat "model" leeg om het te laten ontdekken, of kijk met `curl <host>/v1/models`.';
+      ? 'Fetch the model with `ollama pull <model>`, or check the name.'
+      : 'This server does not serve that model. Leave "model" empty to have it discovered, or look with `curl <host>/v1/models`.';
   }
   if (status === 400) {
     return protocol === 'ollama'
-      ? 'Ollama begreep het verzoek niet; controleer "keepAlive" en "numCtx" in de config.'
-      : 'De server wees het verzoek af. Bij Gemma-achtige chat-templates komt dit vaak door de system-role; zie README.';
+      ? 'Ollama did not understand the request; check "keepAlive" and "numCtx" in the config.'
+      : 'The server rejected the request. With Gemma-like chat templates this is often caused by the system role; see README.';
   }
-  if (status >= 500) return 'Onvoldoende geheugen of een gevallen modelproces; kijk in de serverlog.';
+  if (status >= 500) return 'Not enough memory or a crashed model process; look in the server log.';
   return undefined;
 }
 
-const OLLAMA_NIET_GESTART =
-  'Start de server met `ollama serve` (zie OLLAMA.md) en probeer het opnieuw.';
+const OLLAMA_NOT_STARTED =
+  'Start the server with `ollama serve` (see OLLAMA.md) and try again.';
 
-/** De hint bij "er luisterde niets": alleen bij Ollama is starten de vervolgstap. */
-export function nietBereikbaarHint(protocol: Protocol | null): string {
+/** The hint for "nothing was listening": only with Ollama is starting it the next step. */
+export function unreachableHint(protocol: Protocol | null): string {
   return protocol === 'openai'
-    ? 'Draait de modelserver op dit adres, en is hij vanaf hier bereikbaar (firewall, VPN, containernetwerk)?'
-    : OLLAMA_NIET_GESTART;
+    ? 'Is the model server running at this address, and is it reachable from here (firewall, VPN, container network)?'
+    : OLLAMA_NOT_STARTED;
 }
 
 export async function post(
@@ -138,10 +138,10 @@ export async function post(
   body: unknown,
   protocol: Protocol,
   signal?: AbortSignal,
-  /** Zet dit bij een streamend antwoord; zie `metDeadline`. */
+  /** Set this for a streaming answer; see `withDeadline`. */
   streaming = false,
 ): Promise<Response> {
-  const deadline = metDeadline(signal, REQUEST_TIMEOUT_MS);
+  const deadline = withDeadline(signal, REQUEST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(new URL(path, host), {
@@ -151,45 +151,46 @@ export async function post(
       signal: deadline.signal,
     });
   } catch (err) {
-    deadline.losKoppelen();
-    // Een afgebroken verzoek is geen storing bij het model — de bezoeker klikte
-    // weg. Inpakken als ModelError zou de hele app als "offline" markeren.
-    if (isKlantAbort(signal)) throw err;
+    deadline.detach();
+    // An aborted request is not a model outage — the visitor clicked away.
+    // Wrapping it as a ModelError would mark the whole app as "offline".
+    if (isClientAbort(signal)) throw err;
     if ((err as Error).name === 'TimeoutError') {
       throw new ModelError(
-        `${host} antwoordde niet binnen ${REQUEST_TIMEOUT_MS / 1000}s op ${path}.`,
-        'Laadt het model nog, of is de machine aan het swappen? Kijk in de serverlog.',
+        `${host} did not answer within ${REQUEST_TIMEOUT_MS / 1000}s on ${path}.`,
+        'Is the model still loading, or is the machine swapping? Look in the server log.',
       );
     }
-    // `fetch failed` alleen zegt niets: DNS, TLS en een dichte poort zien er
-    // identiek uit terwijl ze om iets heel anders vragen.
+    // `fetch failed` on its own says nothing: DNS, TLS and a closed port look
+    // identical while they ask for something completely different.
     throw new ModelError(
-      `Kan de modelserver niet bereiken op ${host}: ${describeFetchError(err as Error)}`,
-      nietBereikbaarHint(protocol),
+      `Cannot reach the model server at ${host}: ${describeFetchError(err as Error)}`,
+      unreachableHint(protocol),
     );
   }
   if (!res.ok) {
     let detail: string;
-    // Eerst ruim lezen, pas ná `uitpakken()` afkappen: andersom breekt de JSON
-    // middenin en verlies je juist bij de langste fouten de leesbare zin.
+    // Read generously first, truncate only after `unwrapError()`: the other way
+    // around breaks the JSON halfway and you lose the readable sentence exactly
+    // for the longest errors.
     try { detail = (await res.text()).slice(0, 8192); }
     catch (err) {
-      deadline.losKoppelen();
-      if (isKlantAbort(signal)) throw signal!.reason;
-      // De ontvangen HTTP-status blijft leidend voor retry/splitsen, ook als
-      // de foutbody onderweg afbreekt.
+      deadline.detach();
+      if (isClientAbort(signal)) throw signal!.reason;
+      // The HTTP status we received stays leading for retry/splitting, even if
+      // the error body breaks off on the way.
       detail = `Could not read the error response: ${describeFetchError(err as Error)}`;
     }
-    deadline.losKoppelen();
+    deadline.detach();
     throw new ModelError(
-      `${host}${path} gaf HTTP ${res.status}: ${uitpakken(detail).slice(0, 400)}`,
-      hintBijStatus(res.status, protocol),
+      `${host}${path} gave HTTP ${res.status}: ${unwrapError(detail).slice(0, 400)}`,
+      hintForStatus(res.status, protocol),
       res.status,
     );
   }
-  // De headers zijn binnen. Bij een stream mag de klok nu los, anders kapt hij
-  // het antwoord zelf af; bij een JSON-antwoord moet hij de body juist dekken.
-  if (streaming) deadline.losKoppelen();
+  // The headers are in. For a stream the clock may now be released, otherwise
+  // it truncates the answer itself; for a JSON answer it must cover the body.
+  if (streaming) deadline.detach();
   return res;
 }
 
@@ -203,8 +204,8 @@ export async function get(
     const res = await fetch(new URL(path, host), { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) {
       throw new ModelError(
-        `${host}${path} gaf HTTP ${res.status}`,
-        protocol ? hintBijStatus(res.status, protocol) : undefined,
+        `${host}${path} gave HTTP ${res.status}`,
+        protocol ? hintForStatus(res.status, protocol) : undefined,
         res.status,
       );
     }
@@ -212,13 +213,13 @@ export async function get(
   } catch (err) {
     if (err instanceof ModelError) throw err;
     throw new ModelError(
-      `Kan de modelserver niet bereiken op ${host}: ${describeFetchError(err as Error)}`,
-      nietBereikbaarHint(protocol),
+      `Cannot reach the model server at ${host}: ${describeFetchError(err as Error)}`,
+      unreachableHint(protocol),
     );
   }
 }
 
-/** L2-normaliseren maakt cosine-similarity een simpel dotproduct. */
+/** L2 normalizing makes cosine similarity a simple dot product. */
 export function normalize(vec: Float32Array): Float32Array {
   let sum = 0;
   for (const v of vec) sum += v * v;
@@ -232,48 +233,63 @@ export interface ChatMessage {
   content: string;
 }
 
-/** Wat een protocol-implementatie over een afgelopen antwoord terugmeldt. */
+/** What a protocol implementation reports back about a finished answer. */
 export interface StreamSlot {
-  /** Tokens in de prompt, als de server ze noemt. Voor de afkapwaarschuwing. */
+  /** Tokens in the prompt, if the server names them. For the truncation warning. */
   promptTokens: number | null;
-  /** `stop`, `length`, … — alles behalve een natuurlijk einde is verdacht. */
-  reden: string | null;
+  /** `stop`, `length`, … — anything but a natural ending is suspect. */
+  reason: string | null;
 }
 
 /**
- * Ollama kapt een te lange prompt stil af — gemeten: 5655 tokens prompt in een
- * venster van 1024 werd `prompt_eval_count: 514`, en de systeemprompt was weg.
- * Zonder deze waarschuwing is dat van buiten niet te zien; het lijkt dan alsof
- * het model de instructies negeert. vLLM kapt niet af maar geeft een 400 — daar
- * blijft de waarschuwing dus stil, en dat klopt.
+ * Ollama truncates a prompt that is too long silently — measured: a prompt of
+ * 5655 tokens in a window of 1024 became `prompt_eval_count: 514`, and the
+ * system prompt was gone. Without this warning that is invisible from the
+ * outside; it then looks as if the model is ignoring the instructions. vLLM
+ * does not truncate but gives a 400 — there the warning therefore stays silent,
+ * and that is correct.
  */
-export function waarschuwOverContext(slot: StreamSlot, numCtx: number, protocol: Protocol): void {
+export function warnAboutContext(slot: StreamSlot, numCtx: number, protocol: Protocol): void {
   if (slot.promptTokens !== null && slot.promptTokens > 0 && slot.promptTokens >= numCtx - 512) {
-    // De diagnose én de vervolgstap verschillen per protocol. Eén tekst voor
-    // allebei was bij vLLM twee keer onjuist: die kapt niet af maar weigert met
-    // HTTP 400, en `chat.numCtx` doet daar niets aan het venster — dat is
-    // `--max-model-len`. Bovendien vuurde hij daar bij élke vraag, omdat
-    // `numCtx` bij OpenAI alleen een aanname over die server is.
+    // Both the diagnosis and the next step differ per protocol. One text for
+    // both was wrong twice with vLLM: it does not truncate but refuses with
+    // HTTP 400, and `chat.numCtx` does nothing to the window there — that is
+    // `--max-model-len`. On top of that it fired there on every question,
+    // because `numCtx` with OpenAI is only an assumption about that server.
     console.warn(
       protocol === 'ollama'
-        ? `  ⚠️  De prompt vulde ${slot.promptTokens} van ${numCtx} tokens. Verlaag "search.topK" of ` +
-          'verhoog "chat.numCtx" — hierboven kapt Ollama de prompt af en verdwijnt de systeemprompt.'
-        : `  ⚠️  De prompt was ${slot.promptTokens} tokens terwijl "chat.numCtx" op ${numCtx} staat. ` +
-          'Deze server kapt niet af maar weigert met HTTP 400; zet "chat.numCtx" gelijk aan --max-model-len.',
+        ? `  ⚠️  The prompt filled ${slot.promptTokens} of ${numCtx} tokens. Lower "search.topK" or ` +
+          'raise "chat.numCtx" — above this Ollama truncates the prompt and the system prompt disappears.'
+        : `  ⚠️  The prompt was ${slot.promptTokens} tokens while "chat.numCtx" is set to ${numCtx}. ` +
+          'This server does not truncate but refuses with HTTP 400; set "chat.numCtx" equal to --max-model-len.',
     );
   }
-  if (slot.reden && slot.reden !== 'stop') {
-    console.warn(`  ⚠️  Het antwoord stopte op "${slot.reden}", niet op een natuurlijk einde.`);
+  if (slot.reason && slot.reason !== 'stop') {
+    console.warn(`  ⚠️  The answer stopped on "${slot.reason}", not on a natural ending.`);
   }
 }
 
 /**
- * Leest een stroom regel voor regel met een eigen deadline per stukje. Een
- * stroom die na één stukje verstomt, hing tot undici's standaard van 300
- * seconden — en kwam er dan uit als een kale `TypeError: terminated`, die
- * nergens als modelfout werd herkend.
+ * Reads a stream line by line with its own deadline per piece. A stream that
+ * falls silent after one piece hung until undici's default of 300 seconds — and
+ * then came out as a bare `TypeError: terminated`, which was recognized as a
+ * model error nowhere.
  */
-export async function* leesRegels(
+/**
+ * Splits a buffer into complete lines plus whatever is not finished yet.
+ *
+ * This is the shared framing layer of NDJSON (Ollama) and SSE (OpenAI). A line
+ * that falls across two network pieces is the normal course of events, not an
+ * edge case: without keeping the remainder every second `data:` line misses its
+ * beginning.
+ */
+export function splitLines(buffer: string): { lines: string[]; rest: string } {
+  const lines = buffer.split('\n');
+  const rest = lines.pop() ?? '';
+  return { lines, rest };
+}
+
+export async function* readLines(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal | undefined,
 ): AsyncGenerator<string> {
@@ -281,7 +297,7 @@ export async function* leesRegels(
   const decoder = new TextDecoder();
   let buffer = '';
 
-  const leesMetDeadline = async (): Promise<{ done?: boolean; value?: Uint8Array }> => {
+  const readWithDeadline = async (): Promise<{ done?: boolean; value?: Uint8Array }> => {
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
@@ -291,8 +307,8 @@ export async function* leesRegels(
             () =>
               reject(
                 new ModelError(
-                  `De modelserver stuurde ${IDLE_TIMEOUT_MS / 1000}s niets meer; het antwoord is afgebroken.`,
-                  'Draait het model nog? Kijk in de serverlog.',
+                  `The model server sent nothing for ${IDLE_TIMEOUT_MS / 1000}s; the answer was cut off.`,
+                  'Is the model still running? Look in the server log.',
                 ),
               ),
             IDLE_TIMEOUT_MS,
@@ -306,30 +322,30 @@ export async function* leesRegels(
 
   try {
     while (true) {
-      let stukje: { done?: boolean; value?: Uint8Array };
+      let piece: { done?: boolean; value?: Uint8Array };
       try {
-        stukje = await leesMetDeadline();
+        piece = await readWithDeadline();
       } catch (err) {
-        // Alleen een abort van de bezoeker mag ongewijzigd door; al het andere
-        // is een storing en moet als zodanig herkenbaar zijn.
-        if (err instanceof ModelError || isKlantAbort(signal)) throw err;
-        throw new ModelError(`De stroom van de modelserver brak af: ${describeFetchError(err as Error)}`);
+        // Only an abort by the visitor may pass through unchanged; everything
+        // else is an outage and must be recognizable as such.
+        if (err instanceof ModelError || isClientAbort(signal)) throw err;
+        throw new ModelError(`The stream from the model server broke off: ${describeFetchError(err as Error)}`);
       }
-      const { done, value } = stukje;
+      const { done, value } = piece;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+      const { lines, rest } = splitLines(buffer);
+      buffer = rest;
       for (const line of lines) yield line;
     }
-    // Eindigt de stream zonder afsluitende newline, dan staat de laatste regel
-    // nog in de buffer; de flush van de decoder haalt er een half
-    // multibyte-teken uit.
+    // If the stream ends without a closing newline, the last line is still in
+    // the buffer; the decoder's flush pulls a half multibyte character out of
+    // it.
     const tail = buffer + decoder.decode();
     if (tail.trim()) yield tail;
   } finally {
-    // Ook bij een vroegtijdige return (client weg) of een throw: zonder cancel
-    // blijft de verbinding met een half uitgelezen body hangen.
+    // On an early return (client gone) or a throw as well: without cancel the
+    // connection keeps hanging with a half-read body.
     await reader.cancel().catch(() => {});
   }
 }

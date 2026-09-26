@@ -1,8 +1,12 @@
-import { sameSources, questionUrl } from './route-state.js';
+import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
+import {
+  checkedState, citeNumber, errorText, finishState, nextSources,
+  parseI18nAttrs, pickLanguage, safeSourceHref, sourcePickLabel, stripCodeFence,
+} from './view-state.js';
 import { renderMarkdown } from './markdown.js';
 import { groupByPage } from './citations.js';
 import { sanitizeHtml } from './sanitize.js';
-import { TALEN, STANDAARDTAAL, browsertaal, isTaal, t } from './i18n.js';
+import { LANGUAGES, DEFAULT_LANGUAGE, browserLanguage, isLanguage, t } from './i18n.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -41,9 +45,10 @@ const els = {
 const state = {
   raw: '',
   /**
-   * De verwijzingen onder het antwoord dat nú in beeld staat. Heet `citations`
-   * en niet `sources`: dat laatste is het bronfilter hieronder, en met twee
-   * velden van dezelfde naam wint de laatste — dan wist `ask()` je filter.
+   * The citations under the answer that is on screen right now. Called
+   * `citations` and not `sources`: the latter is the source filter below, and
+   * with two fields of the same name the last one wins — and then `ask()` wiped
+   * your filter.
    */
   citations: [],
   stream: null,
@@ -51,99 +56,77 @@ const state = {
   mode: 'page',
   question: '',
   /**
-   * De gekozen bron-id's, of `null` voor "alle". Bewust `null` en niet de
-   * volledige lijst: zo telt een bron die er later bijkomt vanzelf mee, en
-   * blijft de URL van een gedeelde link kort.
+   * The chosen source ids, or `null` for "all". Deliberately `null` and not the
+   * full list: that way a source added later counts along by itself, and the
+   * URL of a shared link stays short.
    */
   sources: null,
-  /** De taal van de interface én van het antwoord dat het model schrijft. */
-  taal: STANDAARDTAAL,
+  /** The language of the interface and of the answer the model writes. */
+  language: DEFAULT_LANGUAGE,
   /**
-   * De taal waarin het antwoord dat nú in beeld staat geschreven is. Apart van
-   * `taal`, want die is al bijgewerkt op het moment dat `route()` moet
-   * beslissen of er opnieuw gevraagd moet worden.
+   * The language the answer that is on screen right now is written in. Separate
+   * from `language`, because that one has already been updated by the moment
+   * `route()` has to decide whether to ask again.
    */
-  antwoordTaal: null,
-  antwoordSources: null,
-  /** Het laatst opgehaalde antwoord van `/api/stats`; `null` = ophalen mislukt. */
+  answerLanguage: null,
+  answerSources: null,
+  /** The last fetched response from `/api/stats`; `null` = the fetch failed. */
   statsData: null,
 };
 
-/** Korter dan `t(state.taal, …)` op vijfentwintig plekken. */
-const vert = (sleutel, waarden) => t(state.taal, sleutel, waarden);
+/** Shorter than `t(state.language, …)` in twenty-five places. */
+const translate = (key, values) => t(state.language, key, values);
 
 /* ---------------- routing ---------------- */
 
+/**
+ * The title of the tab. One function, because it was worked out in three
+ * places and one of them ran too early: `ask()` fires before `/api/config` has
+ * answered, so a shared `?q=` link got "<question> — SiteMind" with the
+ * fallback name in it, and the config handler only corrected the title
+ * `if (!currentQuery())` — that is, never, when there was a question. The
+ * result kept the fallback for the whole visit.
+ */
+function setDocumentTitle(question) {
+  const site = state.config?.title ?? 'SiteMind';
+  document.title = question ? `${question} — ${site}` : site;
+}
+
 function showHome() {
   els.body.dataset.view = 'home';
-  document.title = state.config?.title ?? 'SiteMind';
+  setDocumentTitle('');
   $$('.search-input').forEach((el) => (el.value = ''));
   $('[data-form="hero"] .search-input')?.focus();
 }
 
-function currentQuery() {
-  return new URLSearchParams(location.search).get('q')?.trim() ?? '';
-}
-
-/**
- * Standaard bouwt het model de pagina zelf; `?refs=true` geeft het kale
- * antwoord met bronkaarten. `?self=true` is de expliciete vorm van de standaard
- * en bestaat vooral om een link ondubbelzinnig te kunnen maken.
- */
-function currentMode() {
-  const params = new URLSearchParams(location.search);
-  // Beide vormen, net als `parseMode` in src/answer.ts. Kende de client alleen
-  // `?refs=true`, dan bleef `state.mode === currentMode()` op een `?mode=refs`-
-  // link permanent onwaar — en dan stelde élke terug- of vooruit-klik de hele
-  // vraag opnieuw aan het model. Precies wat die wachter moest voorkomen.
-  if (params.get('refs') === 'true' || params.get('mode') === 'refs') return 'refs';
-  return 'page';
-}
-
-/** De bronkeuze uit de URL; ontbreekt hij, dan is het alles. */
-function currentSources() {
-  const raw = new URLSearchParams(location.search).get('sources');
-  if (!raw?.trim()) return null;
-  const keys = raw.split(',').map((k) => k.trim()).filter(Boolean);
-  return keys.length ? new Set(keys) : null;
-}
+const currentQuery = () => parseQuestion(location.search);
+const currentMode = () => parseMode(location.search);
+const currentSources = () => parseSources(location.search);
 
 function navigate(question, { replace = false, mode = currentMode(), sources = state.sources } = {}) {
-  const url = questionUrl(location.pathname, question, mode, state.taal, sources);
+  const url = questionUrl(location.pathname, question, mode, state.language, sources);
   history[replace ? 'replaceState' : 'pushState']({ q: question }, '', url);
   route();
 }
 
 function route() {
   const language = new URLSearchParams(location.search).get('lang');
-  if (isTaal(language) && language !== state.taal) {
-    state.taal = language;
+  if (isLanguage(language) && language !== state.language) {
+    state.language = language;
     renderLangPick();
-    pasTaalToe();
+    applyLanguage();
   }
   const q = currentQuery();
-  // Dezelfde vraag die al in beeld staat niet opnieuw stellen. Een
-  // fragmentnavigatie (een `#anker` uit de pagina, of de terug-knop erna) vuurt
-  // `popstate`, en dat wiste de pagina en stuurde de hele vraag opnieuw naar
-  // het model — een volledige generatie voor een klik die nergens heen ging.
-  // Ook de taal telt mee. Zonder dat keerde `route()` na een taalwissel meteen
-  // terug — zelfde vraag, zelfde modus, zelfde bronnen — en bleef het antwoord in
-  // de oude taal staan terwijl de knoppen eromheen wél waren vertaald. Dat is
-  // precies het soort halve wissel dat eruitziet als een kapotte vertaling.
-  if (
-    q &&
-    q === state.question &&
-    state.mode === currentMode() &&
-    sameSources(state.antwoordSources, currentSources()) &&
-    state.antwoordTaal === state.taal &&
-    els.body.dataset.view === 'results'
-  ) {
-    return;
-  }
+  // Do not ask the same question that is already on screen again; see `shouldReask`.
+  const reask = shouldReask({
+    question: state.question, mode: state.mode, answerSources: state.answerSources,
+    answerLanguage: state.answerLanguage, language: state.language, view: els.body.dataset.view,
+  }, { question: q, mode: currentMode(), sources: currentSources() });
+  if (!reask) return;
   if (!q) {
     state.stream?.close();
     state.stream = null;
-    state.antwoordTaal = null;
+    state.answerLanguage = null;
     els.body.dataset.busy = 'false';
     showHome();
     return;
@@ -151,15 +134,15 @@ function route() {
   ask(q);
 }
 
-/* ---------------- vraag stellen ---------------- */
+/* ---------------- asking a question ---------------- */
 
 function ask(question) {
   state.stream?.close();
   state.question = question;
   state.sources = currentSources();
-  state.antwoordSources = state.sources ? new Set(state.sources) : null;
-  // Vastleggen wélke taal dit antwoord krijgt; `route()` vergelijkt daarop.
-  state.antwoordTaal = state.taal;
+  state.answerSources = state.sources ? new Set(state.sources) : null;
+  // Record which language this answer gets; `route()` compares against it.
+  state.answerLanguage = state.language;
   state.raw = '';
   state.citations = [];
   state.mode = currentMode();
@@ -168,13 +151,13 @@ function ask(question) {
   els.body.dataset.view = 'results';
   els.body.dataset.mode = state.mode;
   els.body.dataset.busy = 'true';
-  document.title = `${question} — ${state.config?.title ?? 'SiteMind'}`;
+  setDocumentTitle(question);
   setText('question', question);
   setText('model', state.config?.chatModel ?? '');
 
   els.answer.innerHTML = '';
   els.answer.setAttribute('aria-busy', 'true');
-  els.answerStatus.textContent = vert('antwoord.bezig');
+  els.answerStatus.textContent = translate('answer.working');
   els.sources.innerHTML = '';
   els.sourcesTitle.hidden = true;
   els.error.hidden = true;
@@ -182,27 +165,26 @@ function ask(question) {
 
   els.page.replaceChildren();
   els.page.setAttribute('aria-busy', 'true');
-  els.pageStatus.textContent = vert('pagina.bezig');
+  els.pageStatus.textContent = translate('page.working');
   els.pageSources.innerHTML = '';
   els.pageFoot.hidden = true;
   els.pageError.hidden = true;
-  els.refsLink.href = questionUrl(location.pathname, question, 'refs', state.taal, state.sources);
-  els.pageLink.href = questionUrl(location.pathname, question, 'page', state.taal, state.sources);
+  els.refsLink.href = questionUrl(location.pathname, question, 'refs', state.language, state.sources);
+  els.pageLink.href = questionUrl(location.pathname, question, 'page', state.language, state.sources);
 
   $$('.search-input').forEach((el) => (el.value = question));
   window.scrollTo({ top: 0 });
-  // Het hero-formulier verdwijnt bij deze wissel; zonder dit valt de focus
-  // terug op <body> en weet een schermlezer niet dat er iets veranderd is.
+  // The hero form disappears on this switch; without this the focus falls back
+  // to <body> and a screen reader does not know anything has changed.
   $(state.mode === 'page' ? '[data-panel="page"]' : '[data-field="question"]')?.focus?.();
 
-  const params = new URLSearchParams({ q: question });
-  if (state.mode === 'refs') params.set('refs', 'true');
-  if (state.sources?.size) params.set('sources', [...state.sources].join(','));
-  params.set('lang', state.taal);
-  const stream = new EventSource(`/api/ask?${params}`);
+  // The same builder as every navigation. There used to be a second one here
+  // with the same four parameters in a different order; `route()` compared
+  // against what the first one makes while the stream was driven by the second.
+  const stream = new EventSource(questionUrl('/api/ask', question, state.mode, state.language, state.sources));
   state.stream = stream;
 
-  // De server bevestigt in welke modus hij antwoordt; die is leidend.
+  // The server confirms which mode it answers in; that one is authoritative.
   stream.addEventListener('mode', (event) => {
     if (state.stream !== stream) return;
     state.mode = JSON.parse(event.data).mode;
@@ -211,12 +193,11 @@ function ask(question) {
 
   stream.addEventListener('sources', (event) => {
     if (state.stream !== stream) return;
-    // Alleen onthouden, nog niet tonen. De bronnen komen vóór het eerste token
-    // binnen, maar ze staan ónder het antwoord: neerzetten betekent dat ze de
-    // hele stream lang naar beneden geduwd worden, regel voor regel. Ze
-    // verschijnen bij `finish()`, als het antwoord uitgegroeid is. Het aantal
-    // is wél meteen nodig — de renderer maakt `[3]` alleen klikbaar als bron 3
-    // bestaat.
+    // Only remember, do not show yet. The sources arrive before the first token,
+    // but they sit below the answer: putting them down means they get pushed
+    // downward for the whole length of the stream, line by line. They appear at
+    // `finish()`, once the answer has grown out. The count is needed right away
+    // though — the renderer only makes `[3]` clickable if source 3 exists.
     state.citations = JSON.parse(event.data);
   });
 
@@ -230,126 +211,224 @@ function ask(question) {
 
   stream.addEventListener('error', (event) => {
     if (state.stream !== stream) return;
-    // Een SSE-'error' zonder data is een verbroken verbinding, geen serverfout.
+    // An SSE 'error' without data is a dropped connection, not a server error.
     if (event.data) {
       showError(JSON.parse(event.data));
-      // De fout kan zijn dat Ollama is weggevallen; dat hoort de balk te tonen.
+      // The error may be that Ollama has dropped out; the bar should show that.
       void refreshStatus();
     } else {
       showError(
         state.raw
-          ? vert('stream.afgebroken')
-          : vert('stream.weg'),
+          ? translate('stream.interrupted')
+          : translate('stream.lost'),
       );
     }
-    finish(stream, false);
+    // `event.data` present means the server said what went wrong; absent means
+    // the connection simply went away. Two different sentences.
+    finish(stream, { complete: false, failed: Boolean(event.data) });
   });
 }
 
 /**
- * In pagina-modus levert het model HTML. Die gaat nooit rechtstreeks de DOM in:
- * de sanitizer houdt alleen de toegestane tags en opmaakklassen over. Half
- * binnengekomen markup is geen probleem — de parser sluit open tags zelf, dus
- * de pagina bouwt zich al streamend op.
+ * How many characters of text sit in `root` before (`node`, `offset`).
+ *
+ * The nodes themselves do not survive a re-render, so a position inside the
+ * answer is kept as a plain character count. That count stays valid while the
+ * model is streaming: it only ever appends at the end, so everything before the
+ * caret is the same text as a moment ago.
+ */
+function textOffset(root, node, offset) {
+  if (!node || !root.contains(node)) return null;
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.setEnd(node, offset);
+  return range.toString().length;
+}
+
+/** The reverse: the text node and offset that `count` characters land on. */
+function nodeAtOffset(root, count) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let seen = 0;
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const length = node.nodeValue.length;
+    // `>` and not `>=`: a position exactly on a boundary belongs to the start of
+    // the next node, not to the end of the previous one. Both are the same spot
+    // in the DOM, but Chrome serialises a selection that begins at the end of a
+    // block with a line break in front of it — measured: the restored selection
+    // came back as "\nEverything" where the visitor had selected "Everything".
+    if (seen + length > count) return { node, offset: count - seen };
+    seen += length;
+    last = { node, offset: length };
+  }
+  // Only the very last position is left over, and that one has no next node.
+  return seen === count ? last : null;
+}
+
+/**
+ * What the visitor was doing inside `root`, so it can be put back after the
+ * subtree has been replaced.
+ *
+ * Measured with the render timer running: within 900 ms `document.activeElement`
+ * went from `A.ref` to `BODY` and the selection was empty, with `data-busy`
+ * still on "true". A page answer at ~8 tok/s streams for minutes, so for those
+ * minutes a reader cannot select a sentence to copy and a keyboard user cannot
+ * reach a citation chip at all — every 100 ms the element under their focus was
+ * thrown away.
+ *
+ * A citation is found again by its number and not by its position: the answer
+ * grows between the two moments, so the third link is not the same link.
+ */
+function captureInteraction(root) {
+  const active = document.activeElement;
+  const cite = active && root.contains(active) && active !== root
+    ? citeNumber({ dataCite: active.dataset?.cite, href: active.getAttribute?.('href') })
+    : null;
+
+  const selection = window.getSelection?.();
+  const inside = selection && selection.rangeCount > 0 && !selection.isCollapsed
+    && root.contains(selection.anchorNode) && root.contains(selection.focusNode);
+  return {
+    cite,
+    start: inside ? textOffset(root, selection.anchorNode, selection.anchorOffset) : null,
+    end: inside ? textOffset(root, selection.focusNode, selection.focusOffset) : null,
+  };
+}
+
+/** Puts back what `captureInteraction` recorded. Anything it cannot find, it leaves. */
+function restoreInteraction(root, saved) {
+  if (saved.cite) {
+    const again = $(`[data-cite="${saved.cite}"], a[href="#source-${saved.cite}"]`, root);
+    // `preventScroll`, because the answer is still growing underneath: a focus
+    // call that scrolls would yank the page back ten times a second.
+    again?.focus?.({ preventScroll: true });
+  }
+  if (saved.start === null || saved.end === null) return;
+  const from = nodeAtOffset(root, saved.start);
+  const to = nodeAtOffset(root, saved.end);
+  const selection = window.getSelection?.();
+  if (!from || !to || !selection) return;
+  const range = document.createRange();
+  range.setStart(from.node, from.offset);
+  range.setEnd(to.node, to.offset);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+/**
+ * In page mode the model delivers HTML. That never goes straight into the DOM:
+ * the sanitizer keeps only the allowed tags and layout classes. Half-received
+ * markup is no problem — the parser closes open tags itself, so the page builds
+ * itself up while streaming.
  */
 function renderAnswer() {
+  const root = state.mode === 'page' ? els.page : els.answer;
+  const saved = captureInteraction(root);
   if (state.mode === 'page') {
     els.page.replaceChildren(sanitizeHtml(stripCodeFence(state.raw)));
   } else {
     els.answer.innerHTML = renderMarkdown(state.raw, state.citations.length);
   }
-  // Een bronverwijzing heet in een schermlezer anders alleen "link, 2". De
-  // sanitizer strookt `aria-label`, dus dit moet ná het saneren gebeuren.
+  // In a screen reader a citation is otherwise announced as just "link, 2". The
+  // sanitizer strips `aria-label`, so this has to happen after sanitizing.
   for (const ref of $$('.ref, .cite')) {
     if (!ref.getAttribute('aria-label')) {
-      ref.setAttribute('aria-label', vert('bron.aria', { n: ref.textContent }));
+      ref.setAttribute('aria-label', translate('source.aria', { n: ref.textContent }));
     }
   }
-}
-
-/** Sommige modellen verpakken hun HTML toch in ```html ... ``` ondanks de prompt. */
-function stripCodeFence(text) {
-  return text.replace(/^\s*```(?:html)?\s*\n?/i, '').replace(/```\s*$/, '');
+  // After the labels: focusing a link the screen reader has yet to be told the
+  // name of announces the bare number again.
+  restoreInteraction(root, saved);
 }
 
 /**
- * Elk token de volledige uitvoer opnieuw parsen en de DOM vervangen wordt bij
- * lange antwoorden merkbaar; één render per frame is ruim genoeg.
+ * Parsing the full output again and replacing the DOM on every token becomes
+ * noticeable on long answers; one render per frame is plenty.
  */
 let renderTimer = null;
 function scheduleRender() {
   if (renderTimer !== null) return;
-  // Maximaal tien volledige parses per seconde, ook bij snelle modelservers.
+  // At most ten full parses per second, even with fast model servers.
   renderTimer = setTimeout(() => {
     renderTimer = null;
     renderAnswer();
   }, 100);
 }
 
-function finish(stream, complete = true) {
+/**
+ * `failed` says the server named a cause and `showError` has put it on screen;
+ * without it a stream that stops is read as a dropped connection.
+ */
+function finish(stream, { complete = true, failed = false } = {}) {
   stream.close();
   if (state.stream !== stream) return;
   state.stream = null;
   els.body.dataset.busy = 'false';
   clearTimeout(renderTimer);
   renderTimer = null;
-  // Bronnen vóór het antwoord, en het renderen apart afgeschermd. Stond
-  // `renderAnswer()` ervóór en gooide die, dan bleef álles hieronder liggen:
-  // geen bronnenlijst, `aria-busy` op "true", geen kopieerknop. Elke `[n]` in
-  // het antwoord wees dan naar een `#bron-N` die niet bestond. Eén kapot
-  // antwoord is acceptabel; een antwoord zonder herkomst niet.
+  // Sources before the answer, and the rendering guarded separately. If
+  // `renderAnswer()` came first and threw, everything below it stayed undone: no
+  // source list, `aria-busy` on "true", no copy button. Every `[n]` in the
+  // answer then pointed at a `#source-N` that did not exist. One broken answer is
+  // acceptable; an answer without provenance is not.
   //
-  // Het antwoord groeit niet meer, dus de lijst blijft staan waar hij komt.
+  // The answer no longer grows, so the list stays where it lands.
   renderCitations(state.citations);
   try {
     renderAnswer();
   } catch (err) {
     console.error(err);
-    showError(vert('fout.intern'));
+    showError(translate('error.internal'));
   }
 
-  const count = state.citations.length;
+  // The number of *pages*, not of chunks. The list underneath runs through
+  // `groupByPage`, so four passages out of one manual are one row — and the
+  // status said "assembled from 8 sources" above three of them.
+  const common = {
+    complete, failed,
+    hasText: Boolean(state.raw),
+    citationCount: groupByPage(state.citations).length,
+  };
+  const refs = finishState({ ...common, mode: 'refs' });
+  const page = finishState({ ...common, mode: 'page' });
   els.answer.setAttribute('aria-busy', 'false');
-  els.answerStatus.textContent = vert(!complete ? 'stream.afgebroken' : state.raw ? 'antwoord.klaar' : 'antwoord.geen', { n: count });
-  els.answerActions.hidden = !state.raw;
+  els.answerStatus.textContent = translate(refs.statusKey, { n: refs.n });
+  els.answerActions.hidden = !refs.showActions;
 
   els.page.setAttribute('aria-busy', 'false');
-  els.pageStatus.textContent = vert(!complete ? 'stream.afgebroken' : state.raw ? 'pagina.klaar' : 'pagina.geen', { n: count });
-  els.pageFoot.hidden = !state.raw || count === 0;
+  els.pageStatus.textContent = translate(page.statusKey, { n: page.n });
+  els.pageFoot.hidden = !page.showFoot;
 }
 
 /**
- * De server spreekt Engels — dat is de taal van de API — maar de bezoeker leest
- * de site in zijn eigen taal. Draagt de fout een `code`, dan zoeken we die op;
- * kent `i18n.js` hem niet, dan blijft de Engelse tekst van de server staan.
+ * The server speaks English — that is the language of the API — but the visitor
+ * reads the site in their own language. If the error carries a `code`, we look
+ * that up; if `i18n.js` does not know it, the English text from the server
+ * stays.
  *
- * Die terugval is met opzet géén kale sleutel in beeld: een nieuwe foutcode van
- * een nieuwere server hoort een leesbare zin te geven, niet "fout.telang".
+ * That fallback is deliberately not a bare key on screen: a new error code from
+ * a newer server should give a readable sentence, not "error.toolong".
  *
- * `fout` mag ook een kale string zijn, voor de meldingen die de UI zelf maakt.
+ * `error` may also be a bare string, for the messages the UI makes itself.
  */
-function showError(fout) {
+function showError(error) {
   const target = state.mode === 'page' ? els.pageError : els.error;
-  const tekst =
-    typeof fout === 'string'
-      ? fout
-      : fout.code && t(state.taal, fout.code) !== fout.code
-        ? vert(fout.code, fout.waarden)
-        : fout.message;
-  target.textContent = tekst;
+  target.textContent = errorText(error, {
+    knows: (code) => t(state.language, code) !== code,
+    translate,
+  });
   target.hidden = false;
 }
 
 /**
- * De bronnenlijst onder het antwoord: één klikbare regel per pagina, met de
- * titel als die er is en anders de URL zelf. Eerder stond hier per fragment een
- * kaart met kopje, fragmenttekst én URL; dan staat dezelfde pagina er vier keer
- * in en verdrinkt de vraag "waar komt dit vandaan?" in de inhoud die je net al
- * gelezen hebt.
+ * The source list under the answer: one clickable row per page, with the title
+ * if there is one and otherwise the URL itself. This used to hold a card per
+ * chunk with heading, chunk text and URL; then the same page appears in it four
+ * times and the question "where does this come from?" drowns in the content you
+ * have just read.
  *
- * Beide modi delen deze lijst, maar hij staat altijd maar in één paneel: de
- * `bron-N`-ids waar de verwijzingen in het antwoord naartoe springen moeten
- * uniek blijven.
+ * Both modes share this list, but it only ever lives in one panel: the `source-N`
+ * ids that the citations in the answer jump to have to stay unique.
  */
 function renderCitations(citations) {
   const target = state.mode === 'page' ? els.pageSources : els.sources;
@@ -362,19 +441,20 @@ function renderCitations(citations) {
     const li = document.createElement('li');
     const a = document.createElement('a');
     a.className = 'source';
-    // De eerste verwijzing draagt het id; de rest hangt als leeg ankertje in
-    // dezelfde regel, zodat een klik op [3] hier ook uitkomt.
-    a.id = `bron-${page.numbers[0]}`;
-    // De URL komt van buiten en wordt hier een href. Een eigen schema mag —
-    // een tweede brein linkt met `obsidian://` — maar alles wat een browser
-    // uitvoert of inbedt niet. Zelfde denylist als in `src/upload.ts`; die van
-    // de server is de echte grens, deze is de tweede.
-    a.href = /^(javascript|data|vbscript|blob):/i.test(page.url) ? '#' : page.url;
+    // The first citation carries the id; the rest hang as an empty anchor in the
+    // same row, so that a click on [3] also ends up here.
+    a.id = `source-${page.numbers[0]}`;
+    // The URL comes from outside and becomes an href here. A scheme of its own
+    // is allowed — a second brain links with `obsidian://` — but anything a
+    // browser executes or embeds is not. Same denylist as in `src/upload.ts`;
+    // the server's is the real boundary, this one is the second.
+    a.href = safeSourceHref(page.url);
     a.target = '_blank';
     a.rel = 'noopener';
-    const titel = Object.assign(document.createElement('span'), {
+    const title = Object.assign(document.createElement('span'), {
       className: 'source-title',
-      // Zonder titel is de URL het enige houvast, en dan is hij de tekst.
+      // Without a title the URL is the only thing to hold on to, and then it is
+      // the text.
       textContent: page.title || page.url,
     });
     a.append(
@@ -382,12 +462,12 @@ function renderCitations(citations) {
         className: 'source-n',
         textContent: page.numbers.join(', '),
       }),
-      titel,
+      title,
     );
-    // Alleen bij meerdere bronnen: met één bron staat er op elke regel
-    // hetzelfde, en dan is het ruis in plaats van antwoord. Twee bronnen kunnen
-    // wél allebei een pagina "Aan de slag" hebben, en dán is dit de enige
-    // manier om te zien waar een bron vandaan komt.
+    // Only with multiple sources: with one source every row says the same thing,
+    // and then it is noise instead of answer. Two sources can both have a page
+    // "Aan de slag", and then this is the only way to see where a source comes
+    // from.
     if (page.source && (state.config?.sources?.length ?? 0) > 1) {
       a.append(
         Object.assign(document.createElement('span'), {
@@ -396,14 +476,14 @@ function renderCitations(citations) {
         }),
       );
     }
-    // Ín de titel, niet als broer van de bronnaam. Als los kind van de rij zijn
-    // het flex-items: nul breed, maar de `gap` van 8px telt er wél tussen, dus
-    // elke extra verwijzing duwde de bronnaam nog 8px naar links. Gemeten met
-    // vier nummers: 37px gat rechts in plaats van 13px, en dan lijkt de
-    // rechtermarge per regel te verspringen.
+    // Inside the title, not as a sibling of the source name. As a direct child
+    // of the row they are flex items: zero wide, but the `gap` of 8px does count
+    // between them, so every extra citation pushed the source name another 8px
+    // to the left. Measured with four numbers: a 37px gap on the right instead
+    // of 13px, and then the right margin seems to jump around from row to row.
     for (const n of page.numbers.slice(1)) {
-      titel.append(
-        Object.assign(document.createElement('span'), { className: 'source-anchor', id: `bron-${n}` }),
+      title.append(
+        Object.assign(document.createElement('span'), { className: 'source-anchor', id: `source-${n}` }),
       );
     }
     li.append(a);
@@ -411,34 +491,35 @@ function renderCitations(citations) {
   }
 }
 
-/* ---------------- index-status ---------------- */
+/* ---------------- index status ---------------- */
 
 /**
- * De omvang van de index. Er is geen voortgang meer om te tonen: de app haalt
- * zelf niets op, dus er kan hier niets lopen. Een lege index betekent daarom
- * niet "nog bezig" maar "er is nog niets gepusht", en dat is een ander bericht.
+ * The size of the index. There is no progress left to show: the app fetches
+ * nothing itself, so nothing can be running here. An empty index therefore does
+ * not mean "still busy" but "nothing has been pushed yet", and that is a
+ * different message.
  */
 function renderIndex(stats) {
   if (!stats) return;
 
   els.pill.hidden = false;
-  els.pill.textContent = vert('index.pil', {
-    'pagina’s': stats.pages,
-    fragmenten: stats.chunks,
+  els.pill.textContent = translate('index.pill', {
+    'pages': stats.pages,
+    chunks: stats.chunks,
   });
 
   const meta = $('[data-field="home-meta"]');
   if (!meta) return;
   meta.textContent =
     stats.chunks === 0
-      ? vert('index.leeg')
+      ? translate('index.empty')
       : [
-          vert('index.klaar', { 'pagina’s': stats.pages, fragmenten: stats.chunks }),
+          translate('index.ready', { 'pages': stats.pages, chunks: stats.chunks }),
           state.config?.chatModel,
-          // Zonder vectoren vindt hij alleen wat je letterlijk typt. Dat
-          // verzwijgen laat een mager antwoord op het model lijken terwijl
-          // het de zoekhelft is die ontbreekt.
-          state.config?.searchMode === 'keyword' ? vert('index.trefwoord') : null,
+          // Without vectors it only finds what you type literally. Keeping quiet
+          // about that makes a thin answer look like the model's fault while it
+          // is the search half that is missing.
+          state.config?.searchMode === 'keyword' ? translate('index.keyword') : null,
         ]
           .filter(Boolean)
           .join(' · ');
@@ -448,19 +529,19 @@ function renderOllama(status) {
   if (!status) return;
   els.offline.hidden = status.ok;
   if (!status.ok) {
-    // Het kan Ollama zijn, het kan een vLLM zijn. "Geen verbinding met Ollama"
-    // stuurde je bij een remote chatserver naar de verkeerde machine.
-    const wie = status.chatProtocol === 'openai' ? vert('offline.model') : 'Ollama';
-    els.offlineTitle.textContent = vert('offline.titel', { wie, host: status.host });
+    // It may be Ollama, it may be a vLLM. "No connection to Ollama" sent you to
+    // the wrong machine when you had a remote chat server.
+    const who = status.chatProtocol === 'openai' ? translate('offline.model') : 'Ollama';
+    els.offlineTitle.textContent = translate('offline.title', { who: who, host: status.host });
     els.offlineText.textContent = [status.message, status.hint].filter(Boolean).join(' — ');
   }
 }
 
-/** De laatste standen, zodat een taalwissel ze opnieuw kan tekenen. */
+/** The latest readings, so that a language switch can draw them again. */
 let latestStats = null;
 let latestOllama = null;
 
-/** Alles wat een vertaalde tekst draagt maar niet uit de HTML komt. */
+/** Everything that carries translated text but does not come from the HTML. */
 function renderStatus() {
   if (latestOllama) renderOllama(latestOllama);
   if (latestStats) renderIndex(latestStats);
@@ -475,37 +556,37 @@ async function refreshStatus() {
     renderOllama(data.ollama);
     renderIndex(data.index);
   } catch {
-    /* server nog niet klaar; de volgende poll corrigeert dit vanzelf */
+    /* server not ready yet; the next poll corrects this by itself */
   }
 }
 
-// Twee dingen veranderen terwijl de pagina openstaat: de modelserver kan
-// opkomen en wegvallen, en er kan inhoud gepusht worden. Voor allebei is dit
-// het enige signaal — er is geen voortgangsstroom meer, want de app indexeert
-// niet zelf.
+// Two things change while the page is open: the model server can come up and
+// drop out, and content can be pushed. For both of these this is the only
+// signal — there is no progress stream any more, because the app does not index
+// by itself.
 setInterval(refreshStatus, 15_000);
 
-/* ---------------- statistieken ---------------- */
+/* ---------------- statistics ---------------- */
 
-/** Duizendtallen met een spatie: leesbaarder dan 812394 en taalneutraal. */
-const getal = (n) => Math.round(n).toLocaleString(state.taal);
+/** Thousands with a space: more readable than 812394 and language-neutral. */
+const formatNumber = (n) => Math.round(n).toLocaleString(state.language);
 
-/** Een datum kort en in de taal van de bezoeker; `null` wordt "nooit". */
-function datum(ms) {
-  if (!ms) return vert('stats.nooit');
-  return new Date(ms).toLocaleDateString(state.taal, { year: 'numeric', month: 'short', day: 'numeric' });
+/** A date, short and in the visitor's language; `null` becomes "never". */
+function formatDate(ms) {
+  if (!ms) return translate('stats.never');
+  return new Date(ms).toLocaleDateString(state.language, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
-function cel(tekst, klasse) {
+function cell(text, cssClass) {
   const td = document.createElement('td');
-  if (klasse) td.className = klasse;
-  td.textContent = tekst;
+  if (cssClass) td.className = cssClass;
+  td.textContent = text;
   return td;
 }
 
 /**
- * Bouwt de tabel op. Wordt ook opnieuw aangeroepen bij een taalwissel, dus hij
- * mag geen staat buiten `state.statsData` hebben.
+ * Builds the table. Also called again on a language switch, so it may not hold
+ * any state outside `state.statsData`.
  */
 function renderStats() {
   const data = state.statsData;
@@ -513,111 +594,128 @@ function renderStats() {
   els.statsBody.replaceChildren();
   if (!data) {
     els.statsBody.append(
-      Object.assign(document.createElement('p'), { className: 'muted', textContent: vert('stats.mislukt') }),
+      Object.assign(document.createElement('p'), { className: 'muted', textContent: translate('stats.failed') }),
     );
     return;
   }
 
-  const totaalFragmenten = data.index.chunks;
-  const totaalPaginas = data.index.pages;
-  const kaarten = [
-    [vert('stats.pagina'), getal(totaalPaginas)],
-    [vert('stats.fragmenten'), getal(totaalFragmenten)],
-    [vert('stats.perpagina'), totaalPaginas ? (totaalFragmenten / totaalPaginas).toFixed(1) : '—'],
-    [vert('stats.bronnen'), getal(data.sources.length)],
-    [vert('stats.model'), data.embedModel ?? '—'],
-    [vert('stats.zoekwijze'), vert(`stats.${data.searchMode}`)],
+  const totalChunks = data.index.chunks;
+  const totalPages = data.index.pages;
+  const cards = [
+    [translate('stats.pages'), formatNumber(totalPages)],
+    [translate('stats.chunks'), formatNumber(totalChunks)],
+    [translate('stats.perpage'), totalPages ? (totalChunks / totalPages).toFixed(1) : '—'],
+    [translate('stats.sources'), formatNumber(data.sources.length)],
+    [translate('stats.model'), data.embedModel ?? '—'],
+    [translate('stats.searchmode'), translate(`stats.${data.searchMode}`)],
   ];
-  const rooster = document.createElement('div');
-  rooster.className = 'stats-grid';
-  for (const [label, waarde] of kaarten) {
-    const kaart = document.createElement('div');
-    kaart.className = 'stats-card';
-    kaart.append(
+  const grid = document.createElement('div');
+  grid.className = 'stats-grid';
+  for (const [label, value] of cards) {
+    const card = document.createElement('div');
+    card.className = 'stats-card';
+    card.append(
       Object.assign(document.createElement('span'), { className: 'stats-label', textContent: label }),
-      Object.assign(document.createElement('span'), { className: 'stats-value', textContent: waarde }),
+      Object.assign(document.createElement('span'), { className: 'stats-value', textContent: value }),
     );
-    rooster.append(kaart);
+    grid.append(card);
   }
-  els.statsBody.append(rooster);
+  els.statsBody.append(grid);
 
-  const tabel = document.createElement('table');
-  tabel.className = 'stats-table';
-  const kop = document.createElement('tr');
-  for (const [label, klasse] of [
-    [vert('stats.bron'), ''],
-    [vert('stats.pagina'), 'num'],
-    [vert('stats.fragmenten'), 'num'],
-    [vert('stats.perpagina'), 'num'],
-    [vert('stats.bijgewerkt'), 'num'],
-    [vert('stats.geupload'), 'num'],
+  const table = document.createElement('table');
+  table.className = 'stats-table';
+  const headRow = document.createElement('tr');
+  for (const [label, cssClass] of [
+    [translate('stats.source'), ''],
+    [translate('stats.pages'), 'num'],
+    [translate('stats.chunks'), 'num'],
+    [translate('stats.perpage'), 'num'],
+    [translate('stats.updated'), 'num'],
+    [translate('stats.uploaded'), 'num'],
   ]) {
     const th = document.createElement('th');
-    if (klasse) th.className = klasse;
+    if (cssClass) th.className = cssClass;
     th.textContent = label;
-    kop.append(th);
+    headRow.append(th);
   }
   const thead = document.createElement('thead');
-  thead.append(kop);
-  tabel.append(thead);
+  thead.append(headRow);
+  table.append(thead);
 
   const body = document.createElement('tbody');
-  for (const bron of data.sources) {
+  for (const source of data.sources) {
     const tr = document.createElement('tr');
-    const naam = document.createElement('td');
-    naam.append(Object.assign(document.createElement('span'), { className: 'stats-bron', textContent: bron.title }));
-    // De id erbij: die is wat je op de opdrachtregel typt en in de config zet,
-    // en hij verschilt vaak van de titel.
-    naam.append(Object.assign(document.createElement('code'), { textContent: bron.id }));
-    if (!bron.inConfig) {
-      const waarschuwing = Object.assign(document.createElement('span'), {
+    const nameCell = document.createElement('td');
+    nameCell.append(Object.assign(document.createElement('span'), { className: 'stats-source', textContent: source.title }));
+    // The id alongside it: that is what you type on the command line and put in
+    // the config, and it often differs from the title.
+    nameCell.append(Object.assign(document.createElement('code'), { textContent: source.id }));
+    if (!source.inConfig) {
+      const warning = Object.assign(document.createElement('span'), {
         className: 'stats-warn',
-        textContent: vert('stats.nietinconfig'),
+        textContent: translate('stats.notinconfig'),
       });
-      naam.append(waarschuwing);
+      nameCell.append(warning);
     }
-    if (bron.withoutDate > 0) {
-      naam.append(
+    if (source.withoutDate > 0) {
+      nameCell.append(
         Object.assign(document.createElement('span'), {
           className: 'stats-note',
-          textContent: vert('stats.zonderdatum', { n: getal(bron.withoutDate) }),
+          textContent: translate('stats.undated', { n: formatNumber(source.withoutDate) }),
         }),
       );
     }
-    tr.append(naam);
-    if (bron.pages === 0) {
-      const leeg = cel(vert('stats.leeg'), 'num muted');
-      leeg.colSpan = 5;
-      tr.append(leeg);
+    tr.append(nameCell);
+    if (source.pages === 0) {
+      const empty = cell(translate('stats.empty'), 'num muted');
+      empty.colSpan = 5;
+      tr.append(empty);
     } else {
       tr.append(
-        cel(getal(bron.pages), 'num'),
-        cel(getal(bron.chunks), 'num'),
-        cel(bron.chunksPerPage.toFixed(1), 'num'),
-        cel(datum(bron.newestUpdate), 'num'),
-        cel(datum(bron.lastUpload), 'num'),
+        cell(formatNumber(source.pages), 'num'),
+        cell(formatNumber(source.chunks), 'num'),
+        cell(source.chunksPerPage.toFixed(1), 'num'),
+        cell(formatDate(source.newestUpdate), 'num'),
+        cell(formatDate(source.lastUpload), 'num'),
       );
     }
     body.append(tr);
   }
-  tabel.append(body);
-  els.statsBody.append(tabel);
+  table.append(body);
+  els.statsBody.append(table);
 }
 
 /**
- * De hash bijwerken met `replaceState` en niet met `location.hash = …`.
- * Dat laatste vuurt `popstate`, en `route()` zou de hele vraag dan opnieuw aan
- * het model stellen — dezelfde reden als bij het markeren van een bron.
+ * Update the hash with `replaceState` and not with `location.hash = …`. The
+ * latter fires `popstate`, and `route()` would then put the whole question to
+ * the model again — the same reason as with highlighting a source.
  */
-function zetHash(waarde) {
+function setHash(value) {
   const url = new URL(location.href);
-  url.hash = waarde;
+  url.hash = value;
   history.replaceState(history.state, '', url);
 }
 
-async function toonStats() {
+/**
+ * Everything the sheet covers. `aria-modal="true"` is a promise to a screen
+ * reader and nothing more: the browser kept every background control tabbable,
+ * so Tab walked straight out of the dialog into the search field behind it.
+ * `inert` is the part that makes the promise true — it takes the subtree out of
+ * the tab order and out of the accessibility tree in one go.
+ *
+ * The offline bar is in this list too: it sits outside `main` and carries a
+ * Reconnect button, so it is background exactly like the rest.
+ */
+const behindTheSheet = () => [$('.topbar'), $('main'), els.offline].filter(Boolean);
+
+/** Who opened the sheet, so Escape can hand focus back instead of to `<body>`. */
+let statsOpener = null;
+
+async function showStats() {
+  statsOpener = document.activeElement;
   els.stats.hidden = false;
-  zetHash('stats');
+  for (const el of behindTheSheet()) el.inert = true;
+  setHash('stats');
   $('.sheet-card', els.stats)?.focus();
   try {
     state.statsData = await fetch('/api/stats').then((r) => r.json());
@@ -627,21 +725,41 @@ async function toonStats() {
   renderStats();
 }
 
-function sluitStats() {
+function closeStats() {
   els.stats.hidden = true;
-  zetHash('');
+  // Clear `inert` before the focus call: the button that opened the sheet is in
+  // the header, and focusing an inert element does nothing at all.
+  for (const el of behindTheSheet()) el.inert = false;
+  setHash('');
+  statsOpener?.focus?.();
+  statsOpener = null;
 }
 
 document.addEventListener('click', (event) => {
   if (!els.stats) return;
-  if (event.target.closest?.('[data-action="stats"]')) return void toonStats();
-  if (event.target.closest?.('[data-action="stats-close"]')) return sluitStats();
-  // Naast de kaart klikken sluit hem; erop niet.
-  if (!els.stats.hidden && event.target === els.stats) sluitStats();
+  if (event.target.closest?.('[data-action="stats"]')) return void showStats();
+  if (event.target.closest?.('[data-action="stats-close"]')) return closeStats();
+  // Clicking next to the card closes it; on it does not.
+  if (!els.stats.hidden && event.target === els.stats) closeStats();
 });
 
+/**
+ * Escape closes whatever is open, topmost first, and puts focus back on the
+ * control that opened it. It used to know only the statistics sheet: both
+ * dropdowns stayed open on Escape, and since focus never entered them there was
+ * no way out of either with a keyboard at all.
+ */
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && els.stats && !els.stats.hidden) sluitStats();
+  if (event.key !== 'Escape') return;
+  if (els.stats && !els.stats.hidden) return closeStats();
+  if (els.langpickMenu && !els.langpickMenu.hidden) {
+    toggleLangPick(false);
+    return void $('[data-action="langpick"]')?.focus();
+  }
+  if (els.sourcepickMenu && !els.sourcepickMenu.hidden) {
+    toggleSourcePick(false);
+    return void $('[data-action="sourcepick"]')?.focus();
+  }
 });
 
 /* ---------------- events ---------------- */
@@ -659,132 +777,133 @@ $('[data-action="home"]')?.addEventListener('click', () => navigate(''));
 
 $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
-  // Niet de tekst onthouden maar de sleutel: wisselt de taal terwijl we
-  // verbinden, dan zou de oude tekst terugkomen.
-  const herstel = () => (button.textContent = vert('opnieuw'));
+  // Do not remember the text but the key: if the language switches while we are
+  // connecting, the old text would come back.
+  const restore = () => (button.textContent = translate('reconnect'));
   button.disabled = true;
-  button.textContent = vert('opnieuw.bezig');
+  button.textContent = translate('reconnect.working');
   try {
     renderOllama(await fetch('/api/ollama/reconnect', { method: 'POST' }).then((r) => r.json()));
     await refreshStatus();
   } catch {
-    // Zonder catch flikkerde de knop en veranderde er niets: `refreshStatus`
-    // slikt zijn eigen fout, dus het offline-paneel bleef op de oude melding
-    // staan. De knop leek kapot terwijl hij netjes zijn werk deed.
-    showError(vert('server.stil'));
+    // Without a catch the button flickered and nothing changed: `refreshStatus`
+    // swallows its own error, so the offline panel kept showing the old message.
+    // The button looked broken while it was doing its job perfectly well.
+    showError(translate('server.quiet'));
   } finally {
     button.disabled = false;
-    herstel();
+    restore();
   }
 });
 
 $('[data-action="copy"]')?.addEventListener('click', async (event) => {
-  // currentTarget vóór de await lezen: daarna is het event afgehandeld en null.
+  // Read currentTarget before the await: after it the event is handled and null.
   const button = event.currentTarget;
   try {
     await navigator.clipboard.writeText(state.raw);
-    button.textContent = vert('kopieer.gelukt');
+    button.textContent = translate('copy.done');
   } catch {
-    // Buiten een secure context bestaat de clipboard-API niet.
-    button.textContent = vert('kopieer.mislukt');
+    // Outside a secure context the clipboard API does not exist.
+    button.textContent = translate('copy.failed');
   }
-  setTimeout(() => (button.textContent = vert('kopieer')), 1500);
+  setTimeout(() => (button.textContent = translate('copy')), 1500);
 });
 
-/** Hoe lang de aangewezen bronregel opgelicht blijft staan. */
-const MARKEER_MS = 3200;
-let markeerTimer = null;
+/** How long the highlighted source row stays lit up. */
+const HIGHLIGHT_MS = 3200;
+let highlightTimer = null;
 
 /**
- * Zet de aangewezen bronregel in de verf. Zonder dit landt een sprong van
- * veertig regels "ergens in het midden" en moet de lezer zelf uitzoeken welke
- * van acht regels bij het aangeklikte nummer hoort.
+ * Puts the highlighted source row in the spotlight. Without this, a jump of
+ * forty rows lands "somewhere in the middle" and the reader has to work out for
+ * themselves which of eight rows belongs to the number they clicked.
  *
- * Let op het element dat binnenkomt: bij `[3]` naar een pagina die ook `[1]`
- * leverde, is dat het lege `span.source-anchor` ín de regel — niet de regel.
- * Vandaar `closest('.source')`.
+ * Note the element that comes in: with `[3]` to a page that also produced `[1]`,
+ * that is the empty `span.source-anchor` inside the row — not the row itself.
+ * Hence `closest('.source')`.
  */
-function markeerBron(anker) {
-  const rij = anker.closest?.('.source') ?? anker;
-  clearTimeout(markeerTimer);
-  for (const eerder of document.querySelectorAll('.source.aangewezen')) {
-    eerder.classList.remove('aangewezen');
+function highlightSource(anchor) {
+  const row = anchor.closest?.('.source') ?? anchor;
+  clearTimeout(highlightTimer);
+  for (const previous of document.querySelectorAll('.source.highlighted')) {
+    previous.classList.remove('highlighted');
   }
-  // Twee keer op hetzelfde nummer klikken moet opnieuw oplichten. Zonder deze
-  // gedwongen herberekening ziet de browser weghalen-en-terugzetten binnen één
-  // frame als "er is niets veranderd" en gebeurt er zichtbaar niets.
-  void rij.offsetWidth;
-  rij.classList.add('aangewezen');
-  markeerTimer = setTimeout(() => rij.classList.remove('aangewezen'), MARKEER_MS);
-  return rij;
+  // Clicking the same number twice must light it up again. Without this forced
+  // reflow the browser sees removing-and-re-adding within one frame as "nothing
+  // has changed" and visibly nothing happens.
+  void row.offsetWidth;
+  row.classList.add('highlighted');
+  highlightTimer = setTimeout(() => row.classList.remove('highlighted'), HIGHLIGHT_MS);
+  return row;
 }
 
-// Klik op een bronverwijzing scrollt naar de bijbehorende regel en licht hem
-// op: `.cite` in referentiemodus, `.ref` in de door het model gebouwde pagina.
+// Clicking a citation scrolls to the matching row and lights it up: `.cite` in
+// reference mode, `.ref` in the page built by the model.
 document.addEventListener('click', (event) => {
   const cite = event.target.closest?.('.cite, .ref');
   if (!cite) return;
-  const number = cite.dataset.cite ?? cite.getAttribute('href')?.replace('#bron-', '');
+  const number = citeNumber({ dataCite: cite.dataset.cite, href: cite.getAttribute('href') });
   if (!number) return;
   event.preventDefault();
-  const anker = document.getElementById(`bron-${number}`);
-  // Tijdens het streamen staat de bronnenlijst er nog niet. Dan niets doen —
-  // en zeker de URL niet naar een anker zetten dat nergens heen gaat.
-  if (!anker) return;
-  const rij = markeerBron(anker);
-  // Wie "minder beweging" heeft ingesteld, wil ook hier geen geanimeerde sprong.
-  const zacht = !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  rij.scrollIntoView({ behavior: zacht ? 'smooth' : 'auto', block: 'center' });
-  // replaceState, niet location.hash: anders levert de terug-knop een popstate
-  // op en wordt de hele vraag opnieuw aan het model gesteld.
-  history.replaceState(history.state, '', `#bron-${number}`);
+  const anchor = document.getElementById(`source-${number}`);
+  // During streaming the source list is not there yet. Then do nothing — and
+  // certainly do not point the URL at an anchor that goes nowhere.
+  if (!anchor) return;
+  const row = highlightSource(anchor);
+  // Anyone who has set "reduce motion" does not want an animated jump here either.
+  const smooth = !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  row.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center' });
+  // replaceState, not location.hash: otherwise the back button produces a
+  // popstate and the whole question is put to the model again.
+  history.replaceState(history.state, '', `#source-${number}`);
 });
 
 window.addEventListener('popstate', route);
 
-/* ---------------- taalkeuze ---------------- */
+/* ---------------- language choice ---------------- */
 
-const TAAL_BEWAARD = 'sitemind.taal';
+const LANGUAGE_KEY = 'sitemind.taal';
 
 /**
- * De taal, in volgorde van gezag: wat er in de URL staat (zodat een gedeelde
- * link hetzelfde antwoord oplevert), dan wat deze bezoeker eerder koos, dan de
- * taal van zijn browser als we die spreken, en anders het Nederlands.
+ * The language, in order of authority: what is in the URL (so that a shared link
+ * gives the same answer), then what this visitor chose earlier, then the
+ * language of their browser if we speak it, and otherwise Dutch.
  */
-function beginTaal() {
-  const uitUrl = new URLSearchParams(location.search).get('lang');
-  if (uitUrl && isTaal(uitUrl)) return uitUrl;
+function initialLanguage() {
+  let stored = null;
   try {
-    const bewaard = localStorage.getItem(TAAL_BEWAARD);
-    if (bewaard && isTaal(bewaard)) return bewaard;
+    stored = localStorage.getItem(LANGUAGE_KEY);
   } catch {
-    // Privémodus of geblokkeerde opslag; dan gewoon de browsertaal.
+    // Private mode or blocked storage; then just the browserLanguage.
   }
-  return browsertaal(navigator.languages ?? [navigator.language]) ?? STANDAARDTAAL;
+  return pickLanguage({
+    fromUrl: new URLSearchParams(location.search).get('lang'),
+    stored,
+    browserLanguages: navigator.languages ?? [navigator.language],
+  }, { isLanguage, browserLanguage, fallback: DEFAULT_LANGUAGE });
 }
 
 /**
- * Zet elke gemarkeerde tekst om. `data-i18n` vervangt de inhoud,
- * `data-i18n-attr="placeholder:sleutel,aria-label:sleutel"` de attributen —
- * die laatste omdat een placeholder en een aria-label net zo goed vertaald
- * moeten worden, en juist niet opvallen als ze het niet zijn.
+ * Converts every marked-up text. `data-i18n` replaces the content,
+ * `data-i18n-attr="placeholder:key,aria-label:key"` the attributes —
+ * the latter because a placeholder and an aria-label deserve translating just as
+ * much, and are exactly what does not stand out when they are not.
  */
-function pasTaalToe() {
-  document.documentElement.lang = state.taal;
-  for (const el of $$('[data-i18n]')) el.textContent = vert(el.dataset.i18n);
+function applyLanguage() {
+  document.documentElement.lang = state.language;
+  for (const el of $$('[data-i18n]')) el.textContent = translate(el.dataset.i18n);
   for (const el of $$('[data-i18n-attr]')) {
-    for (const paar of el.dataset.i18nAttr.split(',')) {
-      const [attr, sleutel] = paar.split(':');
-      if (attr && sleutel) el.setAttribute(attr.trim(), vert(sleutel.trim()));
+    for (const [attr, key] of parseI18nAttrs(el.dataset.i18nAttr)) {
+      el.setAttribute(attr, translate(key));
     }
   }
-  // Deze twee dragen vertaalde tekst die niet uit de HTML komt. Let op:
-  // opnieuw *opbouwen*, niet alleen bijwerken — `syncSourcePick` raakt de vinkjes
-  // en de knop, maar niet de regel "Alle bronnen" ín het menu. Die werd bij het
-  // laden van de config één keer gezet en bleef daarna in de oude taal staan.
+  // These two carry translated text that does not come from the HTML. Note:
+  // rebuild, not just update — `syncSourcePick` touches the checkboxes and the
+  // button, but not the row "All sources" inside the menu. That one was set once
+  // when the config was loaded and stayed in the old language afterwards.
   if (state.config?.sources) renderSourcePick(state.config.sources);
-  // De statistiekentabel wordt in JS opgebouwd en staat dus niet in de HTML;
-  // zonder deze regel blijft hij na een taalwissel in de oude taal staan.
+  // The statistics table is built in JS and so is not in the HTML; without this
+  // line it stays in the old language after a language switch.
   if (els.stats && !els.stats.hidden) renderStats();
   renderStatus();
 }
@@ -792,43 +911,63 @@ function pasTaalToe() {
 function renderLangPick() {
   if (!els.langpickMenu) return;
   els.langpickMenu.replaceChildren();
-  for (const taal of TALEN) {
-    const knop = document.createElement('button');
-    knop.type = 'button';
-    knop.className = 'langpick-item';
-    knop.role = 'menuitemradio';
-    knop.dataset.lang = taal.code;
-    knop.setAttribute('aria-checked', String(taal.code === state.taal));
-    knop.append(
-      Object.assign(document.createElement('span'), { className: 'langpick-flag', textContent: taal.flag }),
-      Object.assign(document.createElement('span'), { textContent: taal.label }),
+  for (const language of LANGUAGES) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'langpick-item';
+    // Not `menuitemradio`: that role belongs to a `role="menu"` and promises the
+    // APG menu keys, which this dropdown never had. `aria-pressed` on an
+    // ordinary button says the same thing ("this one is on") with keys that
+    // really work — Tab to it, Enter or Space to pick it.
+    button.dataset.lang = language.code;
+    button.setAttribute('aria-pressed', String(language.code === state.language));
+    button.append(
+      Object.assign(document.createElement('span'), { className: 'langpick-flag', textContent: language.flag }),
+      Object.assign(document.createElement('span'), { textContent: language.label }),
     );
-    els.langpickMenu.append(knop);
+    els.langpickMenu.append(button);
   }
-  els.langpickFlag.textContent = TALEN.find((l) => l.code === state.taal)?.flag ?? '';
+  els.langpickFlag.textContent = LANGUAGES.find((l) => l.code === state.language)?.flag ?? '';
+}
+
+/**
+ * The first thing in a menu that can take focus. Opening a dropdown and leaving
+ * focus on the button means a keyboard user has to guess that Tab now leads
+ * somewhere new; this way the menu is simply where you are.
+ */
+function focusFirstIn(menu) {
+  $('button, input, a[href]', menu)?.focus();
 }
 
 function toggleLangPick(open) {
-  const zichtbaar = open ?? els.langpickMenu.hidden;
-  els.langpickMenu.hidden = !zichtbaar;
-  $('[data-action="langpick"]')?.setAttribute('aria-expanded', String(zichtbaar));
+  const visible = open ?? els.langpickMenu.hidden;
+  els.langpickMenu.hidden = !visible;
+  $('[data-action="langpick"]')?.setAttribute('aria-expanded', String(visible));
+  if (visible) focusFirstIn(els.langpickMenu);
 }
 
-function kiesTaal(code) {
-  if (!isTaal(code) || code === state.taal) return toggleLangPick(false);
-  state.taal = code;
+function chooseLanguage(code) {
+  // Closing puts focus back on the button: `renderLangPick()` below throws away
+  // the very item that was just clicked, and without this focus falls to
+  // `<body>` — the same dead end Escape used to leave you in.
+  const closeAndReturn = () => {
+    toggleLangPick(false);
+    $('[data-action="langpick"]')?.focus();
+  };
+  if (!isLanguage(code) || code === state.language) return closeAndReturn();
+  state.language = code;
   try {
-    localStorage.setItem(TAAL_BEWAARD, code);
+    localStorage.setItem(LANGUAGE_KEY, code);
   } catch {
-    // Kunnen we niet onthouden; de keuze geldt dan alleen deze sessie.
+    // We cannot remember it; the choice then only holds for this session.
   }
   renderLangPick();
-  pasTaalToe();
-  toggleLangPick(false);
+  applyLanguage();
+  closeAndReturn();
 
-  // Staat er een antwoord in beeld, dan is dat nog in de oude taal geschreven.
-  // Opnieuw stellen is het enige eerlijke: een half vertaalde pagina met een
-  // Duitse knoppenbalk boven een Nederlands antwoord is erger dan wachten.
+  // If an answer is on screen, it is still written in the old language. Asking
+  // again is the only honest thing: a half-translated page with a German button
+  // bar above a Dutch answer is worse than waiting.
   if (state.question && els.body.dataset.view === 'results') {
     navigate(state.question, { replace: true });
   } else {
@@ -841,73 +980,63 @@ function kiesTaal(code) {
 document.addEventListener('click', (event) => {
   if (!els.langpick) return;
   if (event.target.closest?.('[data-action="langpick"]')) return toggleLangPick();
-  const keuze = event.target.closest?.('[data-lang]');
-  if (keuze) return kiesTaal(keuze.dataset.lang);
+  const choice = event.target.closest?.('[data-lang]');
+  if (choice) return chooseLanguage(choice.dataset.lang);
   if (!event.target.closest?.('.langpick')) toggleLangPick(false);
 });
 
-/* ---------------- bronkeuze ---------------- */
+/* ---------------- source choice ---------------- */
 
 /**
- * Het label op de knop. Drie gevallen, en het middelste is de reden dat dit
- * geen gewone `<select multiple>` is: bij precies één site wil je zién welke,
- * bij meer is een aantal genoeg en zou een opsomming de balk laten uitdijen.
+ * The label on the button. Three cases, and the middle one is the reason this is
+ * not an ordinary `<select multiple>`: with exactly one site you want to see
+ * which one, with more a count is enough and a list would make the bar expand.
  */
-function sourcePickLabel(bronnen) {
-  const gekozen = state.sources;
-  if (!gekozen || gekozen.size === 0 || gekozen.size === bronnen.length) return vert('sources.alle');
-  if (gekozen.size === 1) {
-    const key = [...gekozen][0];
-    return bronnen.find((s) => s.id === key)?.title ?? key;
-  }
-  return vert('sources.aantal', { n: gekozen.size });
-}
-
 /**
- * Bouwt het uitklapmenu. Eén keer per configlading; daarna worden alleen de
- * vinkjes en het label bijgewerkt, zodat een open menu niet onder je handen
- * opnieuw wordt opgebouwd.
+ * Builds the dropdown menu. Once per config load; after that only the checkboxes
+ * and the label are updated, so that an open menu is not rebuilt under your
+ * hands.
  */
-function renderSourcePick(bronnen) {
-  // Een keuze uit één is geen keuze; dan blijft de knop weg.
-  if (!els.sourcepick || bronnen.length < 2) return;
+function renderSourcePick(sources) {
+  // A choice out of one is no choice; then the button stays away.
+  if (!els.sourcepick || sources.length < 2) return;
   els.sourcepick.hidden = false;
   els.sourcepickMenu.replaceChildren();
 
-  const rij = (key, titel, klasse) => {
+  const addRow = (key, title, cssClass) => {
     const label = document.createElement('label');
-    label.className = `sourcepick-item${klasse ? ` ${klasse}` : ''}`;
+    label.className = `sourcepick-item${cssClass ? ` ${cssClass}` : ''}`;
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.dataset.source = key;
     const span = document.createElement('span');
-    span.textContent = titel;
+    span.textContent = title;
     label.append(input, span);
     els.sourcepickMenu.append(label);
     return input;
   };
 
-  rij('*', vert('sources.alle'), 'sourcepick-all');
-  for (const bron of bronnen) rij(bron.id, bron.title);
-  syncSourcePick(bronnen);
+  addRow('*', translate('sources.all'), 'sourcepick-all');
+  for (const source of sources) addRow(source.id, source.title);
+  syncSourcePick(sources);
 }
 
-/** Zet de vinkjes en het label naar de huidige `state.sources`. */
-function syncSourcePick(bronnen) {
+/** Sets the checkboxes and the label to the current `state.sources`. */
+function syncSourcePick(sources) {
   if (!els.sourcepick || els.sourcepick.hidden) return;
-  const gekozen = state.sources;
-  const alles = !gekozen || gekozen.size === 0 || gekozen.size === bronnen.length;
+  const checks = checkedState(state.sources, sources.map((s) => s.id));
   for (const input of $$('input[data-source]', els.sourcepickMenu)) {
-    input.checked = input.dataset.source === '*' ? alles : alles || gekozen.has(input.dataset.source);
+    input.checked = Boolean(checks.get(input.dataset.source));
   }
-  els.sourcepickLabel.textContent = sourcePickLabel(bronnen);
+  els.sourcepickLabel.textContent = sourcePickLabel(state.sources, sources, translate);
 }
 
 function toggleSourcePick(open) {
-  const knop = $('[data-action="sourcepick"]');
-  const zichtbaar = open ?? els.sourcepickMenu.hidden;
-  els.sourcepickMenu.hidden = !zichtbaar;
-  knop?.setAttribute('aria-expanded', String(zichtbaar));
+  const button = $('[data-action="sourcepick"]');
+  const visible = open ?? els.sourcepickMenu.hidden;
+  els.sourcepickMenu.hidden = !visible;
+  button?.setAttribute('aria-expanded', String(visible));
+  if (visible) focusFirstIn(els.sourcepickMenu);
 }
 
 document.addEventListener('click', (event) => {
@@ -917,44 +1046,30 @@ document.addEventListener('click', (event) => {
     toggleSourcePick();
     return;
   }
-  // Buiten het menu geklikt: dichtklappen. Binnen het menu juist niet — daar
-  // zet je meerdere vinkjes achter elkaar.
+  // Clicked outside the menu: close it. Inside the menu precisely not — that is
+  // where you tick several checkboxes one after another.
   if (!event.target.closest?.('.sourcepick')) toggleSourcePick(false);
 });
 
 els.sourcepickMenu?.addEventListener('change', (event) => {
   const input = event.target;
   if (!input.dataset?.source) return;
-  const bronnen = state.config?.sources ?? [];
-  const alle = bronnen.map((s) => s.id);
+  const sources = state.config?.sources ?? [];
+  const allIds = sources.map((s) => s.id);
 
-  let gekozen;
-  if (input.dataset.source === '*') {
-    // "Alle bronnen" uitvinken zou nul bronnen betekenen, en dan is er niets meer
-    // om te doorzoeken. Dat is geen bruikbare stand, dus hij vinkt zichzelf
-    // meteen terug aan.
-    gekozen = null;
-  } else {
-    const huidig = new Set(state.sources ?? alle);
-    if (input.checked) huidig.add(input.dataset.source);
-    else huidig.delete(input.dataset.source);
-    // Alles aan is hetzelfde als geen filter; en de laatste uitvinken zou nul
-    // bronnen geven, dus dan valt hij terug op alles.
-    gekozen = huidig.size === 0 || huidig.size === alle.length ? null : huidig;
-  }
+  const selected = nextSources(allIds, state.sources, input.dataset.source, input.checked);
+  state.sources = selected;
+  syncSourcePick(sources);
 
-  state.sources = gekozen;
-  syncSourcePick(bronnen);
-
-  // Staat er een antwoord in beeld, dan hoort dat de nieuwe selectie te volgen;
-  // een filter dat pas bij de vólgende vraag werkt is een filter dat niets doet.
-  // `replace`, zodat de terug-knop naar de vórige vraag gaat en niet door al je
-  // filterstanden heen.
+  // If an answer is on screen, it should follow the new selection; a filter that
+  // only takes effect on the next question is a filter that does nothing.
+  // `replace`, so that the back button goes to the previous question and not
+  // through all your filter states.
   if (state.question && els.body.dataset.view === 'results') {
-    navigate(state.question, { replace: true, sources: gekozen });
+    navigate(state.question, { replace: true, sources: selected });
   } else {
     const url = new URL(location.href);
-    if (gekozen?.size) url.searchParams.set('sources', [...gekozen].join(','));
+    if (selected?.size) url.searchParams.set('sources', [...selected].join(','));
     else url.searchParams.delete('sources');
     history.replaceState(history.state, '', url);
   }
@@ -962,52 +1077,54 @@ els.sourcepickMenu?.addEventListener('change', (event) => {
 
 /* ---------------- start ---------------- */
 
-// De bronkeuze uit de URL móet vóór `route()` staan: `ask()` leest hem, en op
-// het homescherm (geen `?q=`) komt hij anders nooit in `state` terecht — dan
-// staat de knop op "Alle bronnen" terwijl de URL iets anders zegt.
+// The source choice from the URL must come before `route()`: `ask()` reads it,
+// and on the home screen (no `?q=`) it would otherwise never end up in `state` —
+// and then the button says "All sources" while the URL says something else.
 state.sources = currentSources();
-// De taal vóór alles: `route()` kan meteen een vraag stellen, en die gaat mét
-// taal de deur uit. Staat hij erna, dan is het eerste antwoord Nederlands.
-state.taal = beginTaal();
+// The language before everything else: `route()` may ask a question right away,
+// and that one goes out with a language. If it came after, the first answer
+// would be Dutch.
+state.language = initialLanguage();
 renderLangPick();
-pasTaalToe();
+applyLanguage();
 
-// Éérst de juiste weergave neerzetten, dán pas iets ophalen. Andersom stond bij
-// een gedeelde link met `?q=…` het homescherm in beeld zolang de config en de
-// status onderweg waren — twee round-trips lang het verkeerde scherm, en de
-// vraag ging pas daarna op weg. `ask()` heeft de config niet nodig; die vult
-// hooguit de modelnaam in, en dat gebeurt hieronder alsnog.
+// First put the right view in place, only then fetch anything. The other way
+// around, a shared link with `?q=…` showed the home screen for as long as the
+// config and the status were on their way — the wrong screen for two round
+// trips, and the question only set off after that. `ask()` does not need the
+// config; it fills in the model name at most, and that happens below anyway.
 route();
 
-// Faalt dit, dan mag de rest van de pagina niet blijven staan als leeg scherm:
-// zoeken werkt ook zonder de config, alleen zonder titel en sitelijst.
+// If this fails, the rest of the page must not be left as a blank screen:
+// searching works without the config too, only without a title and site list.
 try {
   const config = await fetch('/api/config').then((r) => r.json());
   state.config = config;
   setText('title', config.title);
   setText('subtitle', config.subtitle);
-  // Niet overschrijven als er al een vraag in beeld staat: die titel is
-  // "<vraag> — <sitenaam>" en is specifieker.
-  if (!currentQuery()) document.title = config.title;
-  // De modelnaam stond er nog niet toen de vraag begon.
+  // With a question on screen the title stays "<question> — <site name>"; only
+  // the site half was still the fallback, because `ask()` ran before this fetch
+  // came back.
+  setDocumentTitle(currentQuery());
+  // The model name was not there yet when the question started.
   if (!$('[data-field="model"]')?.textContent) setText('model', config.chatModel ?? '');
 
-  // Een bron-id is geen adres meer maar een naam die jij koos, dus er valt hier
-  // niets aan te klikken; alleen de titel.
-  const lijst = $('[data-field="source-list"]');
-  for (const bron of config.sources) {
+  // A source id is no longer an address but a name you chose, so there is
+  // nothing to click here; only the title.
+  const list = $('[data-field="source-list"]');
+  for (const source of config.sources) {
     const li = document.createElement('li');
-    li.textContent = bron.title;
-    lijst?.append(li);
+    li.textContent = source.title;
+    list?.append(li);
   }
   renderSourcePick(config.sources);
 } catch {
   const meta = $('[data-field="home-meta"]');
-  if (meta) meta.textContent = vert('server.stil');
+  if (meta) meta.textContent = translate('server.quiet');
 }
 
 await refreshStatus();
 
-// Een gedeelde link met #stats opent het paneel meteen; zo is een
-// statistiekpagina te bookmarken en te delen.
-if (location.hash === '#stats') void toonStats();
+// A shared link with #stats opens the panel right away; that makes a statistics
+// page bookmarkable and shareable.
+if (location.hash === '#stats') void showStats();

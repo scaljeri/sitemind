@@ -1,8 +1,8 @@
 {
   "title": "SiteMind",
-  "subtitle": "Je site denkt met je mee",
+  "subtitle": "Your site thinks along with you",
   "sources": [
-    { "id": "astro-docs", "title": "Astro documentatie" }
+    { "id": "astro-docs", "title": "Astro documentation" }
   ],
   "chat": {
     "host": "http://127.0.0.1:11434",

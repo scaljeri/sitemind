@@ -20,8 +20,9 @@
  */
 
 import { readdir, stat } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -78,7 +79,33 @@ for input that never comes is not a question but a hang.
 From .env or the environment: SITEMIND_URL, SITEMIND_ACCESS_TOKEN.
 `.trim();
 
-function parseArgs(argv) {
+/**
+ * @typedef {Object} Args
+ * @property {string[]} paths
+ * @property {boolean} dryRun
+ * @property {boolean} force
+ * @property {boolean} yes
+ * @property {boolean} verbose
+ * @property {boolean} quiet
+ * @property {number} batchSize
+ * @property {number} concurrency
+ * @property {number} batchBytes
+ * @property {boolean} check
+ * @property {boolean} [help]
+ * @property {string} [source]
+ * @property {string} [url]
+ * @property {string} [token]
+ * @property {string} [format]
+ * @property {number} [timeoutMs]
+ * @property {boolean} [concurrencyExplicit]
+ */
+
+/**
+ * @param {string[]} argv
+ * @returns {Args}
+ */
+export function parseArgs(argv) {
+  /** @type {Args} */
   const args = { paths: [], dryRun: false, force: false, yes: false, verbose: false, quiet: false, batchSize: 50, concurrency: 4, batchBytes: 1048576, check: true };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -115,7 +142,9 @@ function parseArgs(argv) {
     else if (arg === '--verbose' || arg === '-v') args.verbose = true;
     else if (arg === '--quiet' || arg === '-q') args.quiet = true;
     else if (arg === '--yes' || arg === '-y') args.yes = true;
-    else if (arg === '--help' || arg === '-h') { console.log(USAGE); process.exit(0); }
+    // No process.exit here: a parser that ends the process cannot be tested,
+    // and `--help` is simply one of the outcomes of parsing.
+    else if (arg === '--help' || arg === '-h') return { ...args, help: true };
     else if (arg.startsWith('-')) throw new Error(`Unknown option ${arg}.\n\n${USAGE}`);
     else args.paths.push(arg);
   }
@@ -193,7 +222,7 @@ async function jsonFiles(dir, out, countable) {
  * Regular files can be counted before uploading. Streams/FIFOs must only be
  * read once during the upload itself; opening one here could block forever.
  */
-async function collectFiles(path) {
+export async function collectFiles(path) {
   const abs = resolve(process.cwd(), path);
   let info;
   try {
@@ -214,7 +243,7 @@ async function collectFiles(path) {
  * this scanner only tracks strings, nesting and top-level array separators.
  * Input chunks are decoded by Node's stream, including split UTF-8 characters.
  */
-async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
+export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
   let state = 'start', array = false, index = 0;
   let depth = 0, quoted = false, escaped = false, primitive = false;
   let pieces = [], bytes = 0, oversized = false;
@@ -273,7 +302,7 @@ async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
   if (state !== 'end') throw new SyntaxError('incomplete JSON document');
 }
 
-async function* jsonItems(file) {
+export async function* jsonItems(file) {
   interrupt.signal.throwIfAborted();
   const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: 64 * 1024 });
   const iterator = stream[Symbol.asyncIterator]();
@@ -290,7 +319,7 @@ async function* jsonItems(file) {
 }
 
 /** Count entries, not files; discard each document immediately after counting. */
-async function countItems(files, countable, onProgress, errors = new Map()) {
+export async function countItems(files, countable, onProgress, errors = new Map()) {
   const sizes = new Map();
   let next = 0, scanned = 0;
   onProgress(0, files.length);
@@ -321,7 +350,7 @@ async function countItems(files, countable, onProgress, errors = new Map()) {
  * are usually in two different files. Only the keys are kept, never a body, so
  * this stays a few tens of megabytes at 200.000 items.
  */
-function newSeen() {
+export function newSeen() {
   return { id: new Map(), url: new Map() };
 }
 
@@ -329,7 +358,7 @@ function newSeen() {
  * Streams one object or array, yielding a validated item or rejection at a time.
  * Malformed regular files found during counting are rejected before any upload.
  */
-async function* readOneFile(file, abs, seen, priorError) {
+export async function* readOneFile(file, abs, seen, priorError) {
   const name = file.startsWith(abs) ? file.slice(abs.length + 1) || file.split(sep).pop() : file;
   if (priorError) { yield { where: name, reason: priorError }; return; }
   try {
@@ -362,7 +391,7 @@ async function* readOneFile(file, abs, seen, priorError) {
  * is the authority. This only catches what you want to know now rather than
  * after three thousand requests.
  */
-function validate(item) {
+export function validate(item) {
   if (typeof item !== 'object' || item === null || Array.isArray(item)) {
     return `item is not an object (got: ${Array.isArray(item) ? 'an array' : typeof item})`;
   }
@@ -398,6 +427,51 @@ function validate(item) {
   return null;
 }
 
+/**
+ * The address of the app, normalised once. A trailing slash would give
+ * `//api/upload`, and a pasted address carries a space more often than not.
+ */
+export function normalizeBase(raw) {
+  const base = String(raw ?? '').trim().replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(base);
+  } catch {
+    throw new Error(`Not a valid address: ${JSON.stringify(base)} — include http:// or https://`);
+  }
+  // `new URL('localhost:4173')` parses: the scheme becomes `localhost:`. That is
+  // the likeliest typo of all here, and without this check it only surfaces
+  // later as an unhelpful fetch failure.
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Not a valid address: ${JSON.stringify(base)} — include http:// or https://`);
+  }
+  return base;
+}
+
+/** A choice at the prompt is a number in the list or an id. Null means neither. */
+export function pickSource(choice, sources) {
+  const trimmed = String(choice ?? '').trim();
+  if (!trimmed) return null;
+  const byNumber = /^\d+$/.test(trimmed) ? sources[Number(trimmed) - 1] : undefined;
+  const byId = sources.find((s) => s.id === trimmed);
+  return (byNumber ?? byId)?.id ?? null;
+}
+
+/**
+ * What a status on `GET /api/upload` means. 404 is the one worth spelling out:
+ * without SITEMIND_ACCESS_TOKEN the route does not exist at all, and "not
+ * found" alone sends you looking for a typo in the address.
+ */
+export function probeError(status) {
+  if (status === 401) return 'the token is not accepted';
+  if (status === 404) {
+    return 'the app does not know /api/upload. Is an older version running, or is ' +
+      'SITEMIND_ACCESS_TOKEN unset on the app? Without that token the routes do not exist.';
+  }
+  if (status < 200 || status > 299) return `HTTP ${status}`;
+  return null;
+}
+
 /* ---------------- sending ---------------- */
 
 const BACKOFF = [1000, 3000, 8000];
@@ -428,14 +502,14 @@ function abortable(work, signal) {
   });
 }
 
-function retryDelay(res, attempt) {
+export function retryDelay(res, attempt) {
   const value = res?.headers.get('retry-after');
   const seconds = value === null || value === undefined ? NaN : Number(value);
   const specified = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value ?? '') - Date.now();
   return Math.min(60_000, Math.max(0, Number.isFinite(specified) ? specified : BACKOFF[attempt])) + Math.random() * 100;
 }
 
-function fingerprint(item) {
+export function fingerprint(item) {
   return createHash('sha256').update(JSON.stringify([1, item.title ?? null, item.format ?? null, item.body])).digest('hex');
 }
 
@@ -500,7 +574,7 @@ async function checkBatch(base, source, token, entries, timeoutMs, metrics) {
 }
 
 /** At most concurrency active batches plus one bounded buffer; never collect all bodies. */
-class BatchUploader {
+export class BatchUploader {
   buffer = [];
   bytes = 2;
   running = new Set();
@@ -550,7 +624,7 @@ const STATUSES = ['new', 'updated', 'skipped', 'failed'];
 /** One glyph per outcome, so a long run stays scannable. */
 const MARK = { new: '+', updated: '~', skipped: '=', failed: '✗' };
 
-function formatDuration(seconds) {
+export function formatDuration(seconds) {
   let remaining = seconds;
   let result = '';
   for (const [unit, size] of [['d', 86400], ['h', 3600], ['m', 60]]) {
@@ -561,8 +635,17 @@ function formatDuration(seconds) {
   return `${result}${remaining}s`;
 }
 
-/** Fixed terminal area; redirected output gets occasional plain-text snapshots. */
-function progress(quiet, stream = process.stdout, now = Date.now) {
+/**
+ * Fixed terminal area; redirected output gets occasional plain-text snapshots.
+ *
+ * `stream` and `now` are parameters and not globals so a test can hand it a
+ * buffer and a clock: without that, nothing about the bar is checkable.
+ *
+ * @param {boolean} quiet
+ * @param {{ isTTY?: boolean, columns?: number, write: (text: string) => unknown }} [stream]
+ * @param {() => number} [now]
+ */
+export function progress(quiet, stream = process.stdout, now = Date.now) {
   const terminal = Boolean(stream.isTTY) && process.env.TERM !== 'dumb';
   let previous = [], state = null, last = -Infinity, started = null;
   const clear = () => {
@@ -622,7 +705,7 @@ function progress(quiet, stream = process.stdout, now = Date.now) {
   };
 }
 
-function report(status, where, item, detail) {
+export function report(status, where, item, detail) {
   return `   ${MARK[status] ?? '?'} ${status.padEnd(7)} ${item.id ? `${item.id}  ` : ''}${item.url}` +
     (detail ? `\n       ${detail}` : '') +
     (where && status === 'failed' ? `\n       in ${where}` : '');
@@ -630,8 +713,9 @@ function report(status, where, item, detail) {
 
 /* ---------------- main ---------------- */
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)) {
+  const args = parseArgs(argv);
+  if (args.help) { console.log(USAGE); return 0; }
 
   let base = args.url ?? process.env.SITEMIND_URL ?? '';
   if (!base) {
@@ -639,12 +723,7 @@ async function main() {
       ? await ask('Address of the app', 'http://localhost:4173')
       : demand('The address of the app', '--url or SITEMIND_URL');
   }
-  base = base.replace(/\/+$/, '');
-  try {
-    new URL(base);
-  } catch {
-    throw new Error(`Not a valid address: ${JSON.stringify(base)}`);
-  }
+  base = normalizeBase(base);
 
   let token = args.token ?? process.env.SITEMIND_ACCESS_TOKEN ?? '';
   if (!token) {
@@ -658,14 +737,8 @@ async function main() {
   let sources, capabilities;
   try {
     const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` }, signal: deadline(args.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
-    if (res.status === 401) throw new Error('the token is not accepted');
-    if (res.status === 404) {
-      throw new Error(
-        'the app does not know /api/upload. Is an older version running, or is ' +
-          'SITEMIND_ACCESS_TOKEN unset on the app? Without that token the routes do not exist.',
-      );
-    }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const fout = probeError(res.status);
+    if (fout) throw new Error(fout);
     const info = await res.json();
     sources = info.sources ?? [];
     capabilities = info.upload;
@@ -684,12 +757,8 @@ async function main() {
     console.log('');
     for (;;) {
       const choice = await ask('Which source', sources.length === 1 ? sources[0].id : '');
-      const byNumber = sources[Number(choice) - 1];
-      const byId = sources.find((s) => s.id === choice);
-      if (byNumber || byId) {
-        source = (byNumber ?? byId).id;
-        break;
-      }
+      const gekozen = pickSource(choice, sources);
+      if (gekozen) { source = gekozen; break; }
       console.log(`  "${choice}" is none of the sources above.`);
     }
   } else if (!sources.some((s) => s.id === source)) {
@@ -918,17 +987,35 @@ async function main() {
   return counts.failed || rejectedCount ? 1 : 0;
 }
 
-main()
-  .then((code) => {
-    rl?.close();
-    process.exit(code);
-  })
-  .catch((err) => {
-    rl?.close();
-    if (interrupted) {
-      console.log('\n  Interrupted before uploading. Rerun the same command to resume.\n');
-      process.exit(130);
-    }
-    console.error(`\n  ${err.message}\n`);
-    process.exit(1);
-  });
+/**
+ * Only run when this file is the entry point. Without this guard `main()` also
+ * runs when a test imports the file, and then not a single function in here can
+ * be tested on its own. `import.meta.main` only exists from Node 24.2 onwards
+ * and `engines` says 24, so we compare paths instead.
+ */
+function isEntrypoint() {
+  const start = process.argv[1];
+  if (!start) return false;
+  try {
+    return realpathSync(start) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
+  main()
+    .then((code) => {
+      rl?.close();
+      process.exit(code);
+    })
+    .catch((err) => {
+      rl?.close();
+      if (interrupted) {
+        console.log('\n  Interrupted before uploading. Rerun the same command to resume.\n');
+        process.exit(130);
+      }
+      console.error(`\n  ${err.message}\n`);
+      process.exit(1);
+    });
+}

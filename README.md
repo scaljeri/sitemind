@@ -2,23 +2,23 @@
 
 > Give your static site a mind.
 
-SiteMind ontvangt documenten via een upload-API, indexeert ze in SQLite en
-beantwoordt vragen met bronvermelding. De app haalt zelf geen websites of exports
-op. Een eigen exporter levert de inhoud aan, bijvoorbeeld uit Jira, Confluence,
-een statische site of een notitieverzameling.
+SiteMind receives documents through an upload API, indexes them in SQLite and
+answers questions with citations. The app does not fetch websites or exports by
+itself. Your own exporter supplies the content — from Jira, Confluence, a static
+site or a collection of notes, for example.
 
 ```text
-exporter → upload → extractie → fragmenten → embeddings → SQLite
-vraag → vraag-embedding → trefwoorden + vectoren → context → model → antwoord
+exporter → upload → extraction → chunks → embeddings → SQLite
+question → question embedding → keywords + vectors → context → model → answer
 ```
 
-De modellen draaien op Ollama of een OpenAI-compatibele modelserver. Inhoud gaat
-naar de geconfigureerde modelendpoints; gebruik lokale endpoints als de inhoud
-op je eigen machine moet blijven.
+The models run on Ollama or on an OpenAI-compatible model server. Content is sent
+to the configured model endpoints; use local endpoints if the content has to stay
+on your own machine.
 
-## Starten
+## Getting started
 
-Node 24 of nieuwer is vereist.
+Node 24 or newer is required.
 
 ```bash
 npm ci
@@ -27,90 +27,94 @@ ollama pull bge-m3
 ollama pull mistral-small:24b
 ```
 
-Zet `SITEMIND_ACCESS_TOKEN` in je omgeving of in `.env` en start de app:
+Put `SITEMIND_ACCESS_TOKEN` in your environment or in `.env` and start the app:
 
 ```bash
 npm start
 # http://127.0.0.1:4173
 ```
 
-Zonder token bestaan de upload- en verwijderroutes niet. De zoekroutes blijven
-beschikbaar. De server blijft bereikbaar wanneer de modelserver nog niet klaar
-is en probeert de verbinding opnieuw. Er begint geen automatische crawl.
+Without a token the upload and delete routes do not exist. The search routes stay
+available. The server remains reachable while the model server is not ready yet,
+and it retries the connection. No crawl starts automatically.
 
-De voorbeeldconfig bevat de bron `astro-docs`. Maak een JSON-export en upload die:
+The example config contains the source `astro-docs`. Create a JSON export and
+upload it:
 
 ```bash
 node scripts/upload.js --source astro-docs ./export
 ```
 
-Een bestand bevat één item of een array van items:
+A file contains a single item or an array of items:
 
 ```json
 {
   "id": "plugins",
   "url": "https://example.test/plugins",
-  "title": "Plugins configureren",
+  "title": "Configuring plugins",
   "lastUpdated": "2026-09-10T12:00:00Z",
   "format": "markdown",
-  "body": "## Configuratie\n\nVoeg de plugin toe aan de configuratie en herstart de toepassing."
+  "body": "## Configuration\n\nAdd the plugin to the configuration and restart the application."
 }
 ```
 
-Zie [docs/README.md](docs/README.md) voor het itemformaat en voorbeelden per
-bronsysteem, en [embedding/README.md](embedding/README.md) voor het embed-endpoint.
+See [docs/README.md](docs/README.md) for the item format and examples per source
+system, and [embedding/README.md](embedding/README.md) for the embedding
+endpoint.
 
-## Grote imports
+## Large imports
 
-Het uploadscript stuurt standaard maximaal **50 items per verzoek**, met **vier
-verzoeken tegelijk** en een streefgrens van **1 MiB JSON per batch**. Het leest
-bestanden en JSON-arrays item voor item en bewaart maximaal vier actieve batches
-plus één uploadbuffer. Een groot arraybestand hoeft niet volledig in geheugen.
-Eén afzonderlijk item mag maximaal 64 MiB JSON-invoer bevatten; grotere items
-worden lokaal afgekeurd, waarna de volgende items doorgaan. De limiet van de
-app kan lager zijn.
+By default the upload script sends at most **50 items per request**, with **four
+requests at a time** and a target limit of **1 MiB of JSON per batch**. It reads
+files and JSON arrays item by item and holds at most four active batches plus one
+upload buffer. A large array file does not have to fit in memory as a whole. A
+single item may contain at most 64 MiB of JSON input; larger items are rejected
+locally, after which the remaining items continue. The app's own limit may be
+lower.
 
 ```bash
 node scripts/upload.js --source astro-docs ./export --batch-size 50 --concurrency 4
 ```
 
-- `--batch-bytes`: bovengrens voor batches; één groter item gaat apart.
-  De server meldt zijn eigen limiet bij het aanmelden. Bij HTTP 413 splitst het
-  script een batch verder; een individueel te groot item wordt als fout gemeld.
-- `--timeout`: deadline per verzoek, standaard 120 seconden. De app werkt door
-  nadat de client opgeeft en commit per item; het script vraagt na een timeout
-  via de vingerafdrukcheck welke items er wél staan en telt die als `skipped`.
-  Voor lange documenten kun je de batch verkleinen of de deadline verhogen.
-- `--concurrency`: zonder deze vlag is het aantal embed-slots van de app
-  (`server.embedConcurrency`) het plafond. Meer verzoeken tegelijk dan slots
-  leveren geen doorvoer op, alleen wachttijd binnen de deadline.
-- Ctrl+C breekt de lopende verzoeken af, verstuurt niets nieuws meer en drukt
-  de samenvatting tot dan af (exitcode 130). Dezelfde opdracht opnieuw draaien
-  hervat: wat er staat wordt overgeslagen.
-- Twee items met verschillende `id` maar dezelfde `url` worden allebei
-  opgeslagen, als twee pagina's. Het script telt ze in de slotregel; controleer
-  dan de export.
-- HTTP 429 en 5xx worden begrensd herkanst. `Retry-After` wordt gerespecteerd tot
-  maximaal 60 seconden per pauze, met een kleine willekeurige spreiding.
-- Bij herhalen vergelijkt het script eerst fingerprints en verstuurt alleen
-  gewijzigde documenten. `--no-check` zet die optimalisatie uit; `--force`
-  slaat zowel de check als vectorhergebruik over. Een lege bron krijgt direct
-  documenten. Een oudere app zonder deze mogelijkheid krijgt gewone uploads.
-- De voortgang staat op vaste terminalregels: een balk met percentage en
-  `(afgehandeld out of totaal)`, daaronder skipped/failed/updated/new en vervolgens
-  items/seconde en ETA. Het slot toont verzoeken, bytes, retries en servertijden;
-  gelijktijdig werk overlapt en die tijden zijn dus niet optelbaar tot looptijd.
+- `--batch-bytes`: upper bound for batches; a single larger item goes on its own.
+  The server reports its own limit when you sign in. On HTTP 413 the script
+  splits a batch further; an individual item that is too large is reported as a
+  failure.
+- `--timeout`: deadline per request, 120 seconds by default. The app keeps working
+  after the client gives up and commits per item; after a timeout the script uses
+  the fingerprint check to ask which items did land and counts those as `skipped`.
+  For long documents you can reduce the batch size or raise the deadline.
+- `--concurrency`: without this flag the app's number of embedding slots
+  (`server.embedConcurrency`) is the ceiling. More concurrent requests than slots
+  produce no extra throughput, only waiting time within the deadline.
+- Ctrl+C aborts the requests in flight, sends nothing new and prints the summary
+  so far (exit code 130). Running the same command again resumes: whatever is
+  already stored is skipped.
+- Two items with a different `id` but the same `url` are both stored, as two
+  pages. The script counts them in the final line; check your export when it
+  does.
+- HTTP 429 and 5xx are retried within limits. `Retry-After` is honored up to a
+  maximum of 60 seconds per pause, with a small random spread.
+- On a repeat run the script first compares fingerprints and only sends changed
+  documents. `--no-check` turns that optimization off; `--force` skips both the
+  check and vector reuse. An empty source receives documents right away. An older
+  app without this capability receives ordinary uploads.
+- Progress is shown on fixed terminal lines: a bar with a percentage and
+  `(processed out of total)`, below it skipped/failed/updated/new and then
+  items/second and ETA. The final block shows requests, bytes, retries and server
+  times; concurrent work overlaps, so those times do not add up to the wall-clock
+  runtime.
 
-Vooraf telt een zichtbare telfase het aantal items, inclusief items binnen
-JSON-arrays. Daarbij worden maximaal vier bestanden tegelijk gestreamd en wordt
-ieder item na het tellen losgelaten. Dat vraagt een extra leesronde, zodat de upload een exact totaal kan
-tonen. Gebruik een ongewijzigde export tijdens de run; bij gewijzigde bestanden
-wordt de teller gecorrigeerd. Streams/FIFO's worden niet vooraf gelezen: hun
-totaal blijft `?` totdat ze gelezen zijn.
+A visible counting phase first counts the number of items, including items inside
+JSON arrays. It streams at most four files at a time and releases every item after
+counting it. That costs an extra read pass, so the upload can show an exact total.
+Use an unchanged export during the run; if files do change, the counter is
+corrected. Streams and FIFOs are not read in advance: their total stays `?` until
+they have been read.
 
-Ongeldige reguliere JSON-bestanden worden tijdens tellen ontdekt en vóór het
-uploaden afgekeurd. Wijzigt een bestand daarna, of komt er een fout in een FIFO,
-dan kunnen eerdere items al verwerkt zijn: een bestand is geen transactie.
+Invalid regular JSON files are discovered while counting and rejected before the
+upload starts. If a file changes afterwards, or an error appears in a FIFO, then
+earlier items may already have been processed: a file is not a transaction.
 
 ```text
 [#########---------------------------] 25% (5000 out of 20000)
@@ -118,54 +122,54 @@ Skipped:   120   Failed:     3   Updated:    77   New:  4800
 8.2 items/s   ETA: ~1830s
 ```
 
-De balk telt afgehandelde items, inclusief fouten. Afgekeurde invoer telt mee
-onder `Failed`; een onleesbaar of ongeldig JSON-bestand telt als één fout.
-Losse itemregels verschijnen alleen met `--verbose`, boven de voortgang.
-Foutdetails staan ook aan het einde. Bij omgeleide output komen periodieke
-momentopnamen zonder terminalcodes; `--quiet` toont alleen het eindresultaat.
+The bar counts finished items, failures included. Rejected input counts under
+`Failed`; an unreadable or invalid JSON file counts as one failure. Individual
+item lines appear only with `--verbose`, above the progress. Failure details are
+also listed at the end. With redirected output you get periodic snapshots without
+terminal control codes; `--quiet` shows only the final result.
 
-De app bundelt embedding-input van meerdere items, begrensd op aantal en bytes.
-Bij een kleine wijziging blijven vectoren van identieke chunks binnen hetzelfde
-item en model bruikbaar. Titel en kopcontext tellen mee. Opslag blijft atomair
-per item, en gelijktijdige wijzigingen aan dezelfde `(source, id)` blijven
-achter elkaar uitgevoerd worden. SQLite-statements worden hergebruikt.
+The app bundles embedding input from several items, bounded by count and by bytes.
+On a small change, vectors of identical chunks stay usable within the same item
+and model. Title and heading context are part of that. Storage stays atomic per
+item, and concurrent changes to the same `(source, id)` keep being executed one
+after another. SQLite statements are reused.
 
-Bestaande databases krijgen automatisch een `input_hash`-kolom. De eerste
-herhaalde import vult die bij via gewone uploads, met behoud van bestaande
-embeddings voor gelijke inhoud; latere runs kunnen alleen fingerprints sturen.
+Existing databases automatically get an `input_hash` column. The first repeat
+import fills it in through ordinary uploads, preserving existing embeddings for
+unchanged content; later runs can send fingerprints only.
 
-Meet de uploadpipeline met tijdelijke data en een gesimuleerde modelserver:
+Measure the upload pipeline with temporary data and a simulated model server:
 
 ```bash
 npm run benchmark:upload -- 200
 ```
 
-Dit vergelijkt de huidige code met één item/verzoek en één gelijktijdig verzoek
-met de bulkdefaults en een herhaalde import. De stub wacht 25 ms per
-embedding-verzoek; elk upload-/checkverzoek krijgt 20 ms extra vertraging. Een
-meting met 200 één-chunk-items gaf 11,81 s serieel, 0,41 s voor de bulkimport
-(8 embedding-verzoeken in plaats van 200), en 0,12 s bij herhalen. Dit toont
-pipeline-overhead; de winst met een echt model hangt af van hardware, tekstlengte
-en batchcapaciteit. De benchmark opent nooit de eigen index.
+This compares the current code with one item per request and one concurrent
+request against the bulk defaults and a repeat import. The stub waits 25 ms per
+embedding request; every upload and check request gets an extra 20 ms of delay. A
+measurement with 200 single-chunk items gave 11.81 s serially, 0.41 s for the bulk
+import (8 embedding requests instead of 200), and 0.12 s on a repeat run. This
+shows pipeline overhead; the gain with a real model depends on hardware, text
+length and batch capacity. The benchmark never opens your own index.
 
-## Identiteit, bijwerken en verwijderen
+## Identity, updating and deleting
 
-**Een item wordt geïdentificeerd door `(source, id)`.** Die combinatie bij een
-volgende upload werkt hetzelfde item bij. Een andere bron of ID is een ander
-item, ook wanneer de URL hetzelfde is. URL is metadata en de bestemming van een
-bronverwijzing; hij bepaalt niet welk item overschreven wordt.
+**An item is identified by `(source, id)`.** That combination updates the same
+item on a following upload. A different source or ID is a different item, even
+when the URL is the same. URL is metadata and the destination of a citation; it
+does not determine which item gets overwritten.
 
-De app bewaart een hash van inhoud, titel en formaat. Gelijke inhoud wordt
-overgeslagen. Verandert alleen de URL of `lastUpdated`, dan wordt de metadata
-bijgewerkt met behoud van de bestaande embeddings. Andere inhoud of een ander
-embeddingmodel wordt opnieuw geïndexeerd. `--force` verwerkt ook gelijke inhoud.
-De API meldt dubbele ID's binnen hetzelfde verzoek; het uploadscript controleert
-ID's gedurende de hele import. Verschillende ID's mogen dezelfde URL hebben.
-Records zonder inhoudshash worden eenmalig verwerkt, ook bij een gelijke datum.
+The app keeps a hash of content, title and format. Identical content is skipped.
+If only the URL or `lastUpdated` changes, the metadata is updated while the
+existing embeddings are kept. Different content or a different embedding model is
+indexed again. `--force` processes identical content as well. The API reports
+duplicate IDs within the same request; the upload script checks IDs across the
+whole import. Different IDs may share the same URL. Records without a content hash
+are processed once, even when the date is unchanged.
 
-Een weggelaten item in een upload wordt niet verwijderd: de API weet niet of
-je een volledige export of één losse wijziging aanbiedt. Verwijder een verdwenen
-item daarom expliciet:
+An item left out of an upload is not deleted: the API cannot know whether you are
+offering a complete export or a single change. So delete a vanished item
+explicitly:
 
 ```bash
 curl -X DELETE \
@@ -173,35 +177,35 @@ curl -X DELETE \
   http://127.0.0.1:4173/api/upload/astro-docs/plugins
 ```
 
-De reactie bevat `status: "deleted"` of `"not_found"`. Herhalen is veilig; de
-andere bronnen en items blijven staan. URL-encodeer source en ID als padsegment.
-Een upload zonder bruikbare tekst meldt `failed` en bewaart de bestaande pagina.
-Verwijderen gebeurt expliciet via DELETE.
+The response contains `status: "deleted"` or `"not_found"`. Repeating is safe; the
+other sources and items stay in place. URL-encode source and ID as a path segment.
+An upload without usable text reports `failed` and keeps the existing page.
+Deleting is done explicitly through DELETE.
 
-Om ongecontroleerde expansie te voorkomen accepteert extractie maximaal 256
-kolommen, 10.000 rijen, 100.000 uitgeklapte cellen (inclusief de Markdown-
-scheidingsrij) en 2 miljoen tekens per tabel. Het hele document mag maximaal
-8 miljoen geëxtraheerde tekens bevatten. Een overschrijding meldt `failed` met
-de reden; splits het item dan op. Andere items in de batch worden wel verwerkt.
+To prevent uncontrolled expansion, extraction accepts at most 256 columns, 10,000
+rows, 100,000 expanded cells (including the Markdown separator row) and 2 million
+characters per table. The whole document may contain at most 8 million extracted
+characters. Exceeding that reports `failed` with the reason; split the item up in
+that case. Other items in the batch are still processed.
 
-Een hele bron uit `sources[]` verwijderen ruimt zijn inhoud bij de volgende
-serverstart op. Houd source-ID's daarom stabiel. Een titel mag wel veranderen.
+Removing a whole source from `sources[]` cleans up its content at the next server
+startup. So keep source IDs stable. A title may change.
 
-Bestaande databases met globaal unieke URL's worden bij het openen atomair
-omgezet. Pagina-ID's, fragmenten, embeddings en metadata blijven behouden. Een
-nog oudere database met de kolom `site` vraagt om opnieuw aanleveren onder de
-expliciete source-ID's.
+Existing databases with globally unique URLs are converted atomically when opened.
+Page IDs, chunks, embeddings and metadata are preserved. An even older database
+with the column `site` asks you to supply the content again under explicit source
+IDs.
 
-## Configuratie
+## Configuration
 
-`sitemind.config.json` bevat de configuratie. Een ander bestand kies je met
-`SITEMIND_CONFIG=./andere-config.json npm start`.
+`sitemind.config.json` holds the configuration. You pick a different file with
+`SITEMIND_CONFIG=./other-config.json npm start`.
 
 ```json
 {
   "title": "SiteMind",
-  "subtitle": "Je site denkt met je mee",
-  "sources": [{ "id": "astro-docs", "title": "Astro documentatie" }],
+  "subtitle": "Your site thinks along with you",
+  "sources": [{ "id": "astro-docs", "title": "Astro documentation" }],
   "chat": {
     "host": "http://127.0.0.1:11434",
     "model": "mistral-small:24b",
@@ -246,163 +250,176 @@ expliciete source-ID's.
 }
 ```
 
-- `protocol`: `auto`, `ollama` of `openai`. Een lege modelnaam wordt ontdekt.
-- `embed: null`: uploaden en zoeken zonder vectoren, uitsluitend via FTS5.
-  Zonder FTS5 én zonder embeddingprovider is zoeken niet beschikbaar.
-- `numCtx`: contextvenster. Voor een OpenAI-compatibele server moet dit
-  overeenkomen met zijn ingestelde venster. `maxTokens` wordt volledig
-  gereserveerd vóór contextselectie. De tokenschatting gebruikt UTF-8-bytes en
-  een veiligheidsmarge; de exacte tokenizer blijft modelafhankelijk.
-- `minVectorScore`: cosine-ondergrens vóór RRF, van 0 tot 1. De standaard 0.35
-  is een startwaarde, geen voor elk model gekalibreerde zekerheid. Trefwoordmatches
-  blijven zelfstandig geldig. Stel de grens af op eigen evaluatievragen.
-- `minScore`: ondergrens ná RRF, vóór leeftijdsweging; dit is geen cosine-score.
-  Bij gelijke gewichten is het maximum circa 0.033 voor twee zoekmethoden.
-- `recencyBoost`: invloed van ouderdom, van 0 tot 1; 0 schakelt deze uit.
-  Items zonder datum wegen neutraal.
-- `maxUploadBytes`: bovengrens voor het hele HTTP-uploadverzoek, standaard 8 MiB.
-- `questionConcurrency` en `uploadConcurrency`: maximaal actief werk per
-  categorie. Wijzigingen aan hetzelfde item worden altijd geserialiseerd.
-- `uploadItemConcurrency`: maximaal actieve items per uploadverzoek (standaard 8).
-  Met vier actieve verzoeken kunnen dus maximaal 32 items tegelijk verwerkt worden.
-- `embedBatchSize` en `embedBatchBytes`: maximaal 32 teksten en 128 KiB UTF-8-tekst
-  per documentembedding-verzoek. Eén grotere tekst gaat alleen; een model dat een
-  batch weigert met 400/413/422 wordt met kleinere batches opnieuw geprobeerd.
-- `embedConcurrency`: gedeelde capaciteit voor vraag- en documentembeddings.
-  Wachtende vragen krijgen voorrang op wachtende documentbatches.
-- `maxQueuedRequests`: maximaal wachtende verzoeken per wachtrij. Een volle
-  wachtrij geeft HTTP 429, of een fout-event bij een al geopende SSE-stream.
+- `protocol`: `auto`, `ollama` or `openai`. An empty model name is discovered.
+- `embed: null`: uploading and searching without vectors, through FTS5 only.
+  Without FTS5 *and* without an embedding provider, searching is unavailable.
+- `numCtx`: context window. For an OpenAI-compatible server this has to match its
+  configured window. `maxTokens` is reserved in full before context selection. The
+  token estimate uses UTF-8 bytes and a safety margin; the exact tokenizer stays
+  model-dependent.
+- `minVectorScore`: cosine lower bound before RRF, from 0 to 1. The default of 0.35
+  is a starting value, not a certainty calibrated for every model. Keyword matches
+  remain valid in their own right. Tune the bound against your own evaluation
+  questions.
+- `minScore`: lower bound after RRF, before recency weighting; this is not a cosine
+  score. With equal weights the maximum is roughly 0.033 for two search methods.
+- `recencyBoost`: influence of age, from 0 to 1; 0 disables it. Items without a
+  date weigh in neutrally.
+- `maxUploadBytes`: upper bound for the whole HTTP upload request, 8 MiB by
+  default.
+- `questionConcurrency` and `uploadConcurrency`: maximum active work per category.
+  Changes to the same item are always serialized.
+- `uploadItemConcurrency`: maximum active items per upload request (8 by default).
+  With four active requests that means at most 32 items being processed at once.
+- `embedBatchSize` and `embedBatchBytes`: at most 32 texts and 128 KiB of UTF-8
+  text per document embedding request. A single larger text goes on its own; a
+  model that rejects a batch with 400/413/422 is retried with smaller batches.
+- `embedConcurrency`: shared capacity for question and document embeddings.
+  Waiting questions take priority over waiting document batches.
+- `maxQueuedRequests`: maximum waiting requests per queue. A full queue yields
+  HTTP 429, or an error event on an SSE stream that is already open.
 
-Omgevingsvariabelen: `SITEMIND_CHAT_HOST`, `SITEMIND_CHAT_MODEL`,
+Environment variables: `SITEMIND_CHAT_HOST`, `SITEMIND_CHAT_MODEL`,
 `SITEMIND_EMBED_HOST`, `SITEMIND_EMBED_MODEL`, `SITEMIND_HOST`, `SITEMIND_PORT`,
-`SITEMIND_DB_PATH` (wint van `dbPath` in de config),
-`SITEMIND_ACCESS_TOKEN` en `SITEMIND_CONFIG`. De specifieke hostvariabelen winnen
-van de terugval op `OLLAMA_HOST`. Zie ook [.env.example](.env.example).
+`SITEMIND_DB_PATH` (beats `dbPath` in the config),
+`SITEMIND_ACCESS_TOKEN`, `SITEMIND_MCP_TOKEN`, `SITEMIND_MCP_PORT` and
+`SITEMIND_CONFIG`. The specific host variables beat the fallback on
+`OLLAMA_HOST`. See also [.env.example](.env.example).
 
-## Antwoorden en bronkeuze
+## Answers and source selection
 
-`?q=…` toont een gegenereerde HTML-pagina. `?q=…&refs=true` toont Markdown met
-bronverwijzingen. Beide modi behouden `?sources=a,b` en `?lang=nl`. De interface
-spreekt Nederlands, Engels, Duits, Frans en Spaans. De gekozen taal stuurt ook
-het antwoordmodel.
+`?q=…` shows a generated HTML page. `?q=…&refs=true` shows Markdown with
+citations. Both modes preserve `?sources=a,b` and `?lang=nl`. The interface speaks
+Dutch, English, German, French and Spanish. The chosen language also steers the
+answering model.
 
-De HTML wordt met een allowlist gesaneerd. De opmaaktaal staat in
+The HTML is sanitized against an allowlist. The formatting vocabulary lives in
 [skills/page-render.md](skills/page-render.md), [public/page.css](public/page.css)
-en [public/sanitize.js](public/sanitize.js). Houd die drie gelijk bij wijzigingen.
-De prompttekst wordt bij een gewijzigde bestandsdatum opnieuw ingelezen.
+and [public/sanitize.js](public/sanitize.js). Keep those three in step when you
+change something. The prompt text is re-read when the file's timestamp changes.
 
-Een stream zonder afsluitbericht of met een tokenlimiet wordt als onvolledig
-gemeld. Al ontvangen tekst blijft leesbaar; die wordt niet als geslaagd antwoord
-gepresenteerd. Het sluiten van een verbinding annuleert wachtend werk en
-modelverzoeken. Bij gedeelde vraag-embeddings stopt het modelverzoek zodra de
-laatste geïnteresseerde bezoeker vertrekt.
+A stream without a closing message, or one that hits a token limit, is reported as
+incomplete. Text already received stays readable; it is not presented as a
+successful answer. Closing a connection cancels waiting work and model requests.
+With shared question embeddings the model request stops as soon as the last
+interested visitor leaves.
 
-## Performance en zoekkwaliteit meten
+## Measuring performance and search quality
 
-Het antwoordmodel krijgt per passage de paginatitel, sectie, bron, URL en echte
-wijzigingsdatum uit `lastUpdated`. De uploaddatum telt niet als inhoudelijke
-wijziging. Ontbrekende datums blijven expliciet onbekend. Recentheid weegt al
-mee in de zoekranking via `recencyBoost` (standaard 0.15) en
-`recencyHalfLifeDays` (180); deze waarden zijn geen kalibratie voor elke dataset.
+For every passage the answering model gets the page title, section, source, URL and
+real modification date from `lastUpdated`. The upload date does not count as a
+change in content. Missing dates stay explicitly unknown. Recency already weighs
+into the search ranking through `recencyBoost` (0.15 by default) and
+`recencyHalfLifeDays` (180); these values are not a calibration for every dataset.
 
-Beide antwoordmodi krijgen dezelfde instructies voor inhoud en toon: de vraag
-gericht beantwoorden, bij vergelijkbare inhoud recentere informatie verkiezen,
-maar rekening houden met doelgroep, versie, status en ingangsdatum. Conflicten
-moeten zichtbaar blijven met verwijzingen naar beide pagina's. Een recente
-bewerking bewijst op zichzelf niet dat een oude regel vervallen is.
+Both answer modes get the same instructions for content and tone: answer the
+question directly, prefer more recent information when content is comparable, but
+take audience, version, status and effective date into account. Conflicts have to
+stay visible, with citations to both pages. A recent edit is not in itself proof
+that an old rule has lapsed.
 
-Identieke passages binnen dezelfde pagina en sectie nemen geen extra
-resultaatplek in. De bronmetadata telt volledig mee in het geschatte
-contextbudget. Alleen daadwerkelijk meegegeven passages verschijnen als bron.
-Algemene stijlinstructies sturen op een natuurlijke, menselijke en zakelijke
-toon. Titels en formuleringen volgen uit de vraag en inhoud; er zijn geen vaste
-titels of onderwerpgebonden antwoordformules. De opening maakt het onderwerp
-en antwoord duidelijk. Er is geen minimumlengte die opvultekst nodig maakt.
-Dit zijn modelinstructies; toets de daadwerkelijke antwoorden ook met eigen
-vragen en verwachte bronpagina's. De regressietests bewaken ranking,
-metadataoverdracht, ontdubbeling en contextbudget, niet vrije modeluitvoer.
+Identical passages within the same page and section do not take up an extra result
+slot. The source metadata counts in full toward the estimated context budget. Only
+passages actually handed to the model appear as sources. General style instructions
+steer toward a natural, human and businesslike tone. Titles and phrasing follow
+from the question and the content; there are no fixed titles or topic-bound answer
+formulas. The opening makes the topic and the answer clear. There is no minimum
+length that would require filler. These are model instructions; test the actual
+answers against your own questions and expected source pages as well. The
+regression tests guard ranking, metadata hand-off, deduplication and context
+budget, not free-form model output.
 
-SQLite-retrieval en vectorzoeken draaien in een aparte worker. Vectoren worden
-per pagina gecachet; een upload herlaadt alleen de gewijzigde pagina. Het
-bronfilter wordt vóór het laden toegepast. `search.vectorCacheMiB` begrenst de
-cache tot standaard 512 MiB; 0 schakelt caching uit. De minst recent gebruikte
-pagina's wijken wanneer de cache vol is. Pagina's groter dan 8 MiB aan vectoren
-worden in begrensde blokken gelezen. Annulering wordt ook tijdens laden getoetst.
-De cache reageert op wijzigingen van een ander app-proces via duurzame
-wijzigingsmarkeringen. Afstandsgrenzen slaan blokken over die de top-K zeker
-niet kunnen verbeteren; de zoekuitkomst blijft exact. Bij weinig onderscheid
-tussen blokken blijft een volledige scan nodig.
+SQLite retrieval and vector search run in a separate worker. Vectors are cached per
+page; an upload reloads only the changed page. The source filter is applied before
+loading. `search.vectorCacheMiB` bounds the cache to 512 MiB by default; 0 turns
+caching off. The least recently used pages give way when the cache is full. Pages
+with more than 8 MiB of vectors are read in bounded blocks. Cancellation is checked
+during loading as well. The cache reacts to changes made by another app process
+through durable change markers. Distance bounds skip blocks that certainly cannot
+improve the top-K; the search result stays exact. When there is little to
+distinguish blocks, a full scan is still needed.
 
-De ruwe vectormatrices gebruiken `fragmenten × dimensies × 4` bytes; de cachegrens
-telt ook chunk-ID-arrays mee. Tijdelijke leesbuffers, metadata en SQLite vallen
-buiten deze grens. Vraag-embeddings hebben een LRU-cache van maximaal
-256 vragen en vijf minuten; identieke gelijktijdige vragen delen dat werk.
-De browser tekent maximaal tien keer per seconde de groeiende tekst opnieuw.
+The raw vector matrices use `chunks × dimensions × 4` bytes; the cache bound also
+counts chunk-ID arrays. Temporary read buffers, metadata and SQLite fall outside
+that bound. Question embeddings have an LRU cache of at most 256 questions and
+five minutes; identical concurrent questions share that work. The browser redraws
+the growing text at most ten times per second.
 
 ```bash
 npm run benchmark
 npm run benchmark -- 100000
 ```
 
-De benchmark maakt uitsluitend tijdelijke synthetische databases. Hij meet
-koude/warme vectorzoekacties, zoeken na een upload en de vertraging van een timer
-op de hoofdthread terwijl de worker zoekt. Embedding- en generatietijd zijn
-niet inbegrepen.
+The benchmark only ever creates temporary synthetic databases. It measures
+cold/warm vector searches, searching after an upload, and the delay of a timer on
+the main thread while the worker searches. Embedding and generation time are not
+included.
 
-Maak voor echte zoekkwaliteit een eigen bestand met verwachte bron-URL's:
+For real search quality, create your own file with expected source URLs:
 
 ```json
 [
-  { "question": "Hoe configureer ik plugins?", "expectedUrls": ["https://example.test/plugins"] },
-  { "question": "Wat kost een vlucht naar Mars?", "expectedUrls": [] }
+  { "question": "How do I configure plugins?", "expectedUrls": ["https://example.test/plugins"] },
+  { "question": "What does a flight to Mars cost?", "expectedUrls": [] }
 ]
 ```
 
-Een lege lijst betekent dat er geen antwoord in de index staat. Met `sources`
-kun je de bronselectie per evaluatievraag vastleggen. Zie
-[tests/fixtures/relevance.json](tests/fixtures/relevance.json) voor een voorbeeld;
-pas de inhoud en verwachtingen aan je eigen index aan.
+An empty list means there is no answer in the index. With `sources` you can pin the
+source selection per evaluation question. See
+[tests/fixtures/relevance.json](tests/fixtures/relevance.json) for an example;
+adapt the content and the expectations to your own index.
 
 ```bash
-npm run evaluate -- ./vragen.json http://127.0.0.1:4173
+npm run evaluate -- ./questions.json http://127.0.0.1:4173
 ```
 
-De evaluator rapporteert recall binnen de ingestelde top-K, correct afwijzen
-van onbeantwoordbare vragen en gemiddelde retrievaltijd. Vergelijk verschillende
-`minVectorScore`-waarden op dezelfde vragen, inclusief parafrases en exacte codes.
-De scoregrens bewijst niet dat elke zin van het model door de bronnen wordt gedekt.
+The evaluator reports recall within the configured top-K, correct rejection of
+unanswerable questions, and average retrieval time. Compare different
+`minVectorScore` values against the same questions, including paraphrases and
+exact codes. The score bound does not prove that every sentence the model writes is
+covered by the sources.
 
 ## Endpoints
 
-| Endpoint | Functie |
+| Endpoint | Function |
 | --- | --- |
-| `GET /api/config` | Publieke configuratie en bronnen |
-| `GET /api/status` | Indexomvang en modelverbinding |
-| `GET /api/stats` | Statistieken per bron |
-| `GET /api/search?q=…` | Retrieval met bronnen en rankings |
-| `GET /api/ask?q=…` | SSE: `mode`, `sources`, `token`, gevolgd door `done` of `error` |
-| `POST /api/ollama/reconnect` | Modelverbinding opnieuw controleren |
-| `GET /api/upload` | Token controleren en bronnen opvragen; Bearer-token vereist |
-| `POST /api/upload/:source` | Eén item of een array ontvangen; Bearer-token vereist |
-| `POST /api/upload/:source/check` | Fingerprints vergelijken zonder documenten te uploaden; Bearer-token vereist |
-| `DELETE /api/upload/:source/:id` | Eén item expliciet verwijderen; Bearer-token vereist |
+| `GET /api/config` | Public configuration and sources |
+| `GET /api/status` | Index size and model connection |
+| `GET /api/stats` | Statistics per source |
+| `GET /api/search?q=…` | Retrieval with sources and rankings |
+| `GET /api/ask?q=…` | SSE: `mode`, `sources`, `token`, followed by `done` or `error` |
+| `POST /api/ollama/reconnect` | Check the model connection again |
+| `GET /api/upload` | Check the token and list the sources; Bearer token required |
+| `POST /api/upload/:source` | Receive a single item or an array; Bearer token required |
+| `POST /api/upload/:source/check` | Compare fingerprints without uploading documents; Bearer token required |
+| `DELETE /api/upload/:source/:id` | Delete a single item explicitly; Bearer token required |
+| `POST /mcp` | MCP over Streamable HTTP; exists only with `SITEMIND_MCP_TOKEN` |
 
-## Tests en bestanden
+## MCP
+
+The index can also be reached as a set of tools for an AI client:
+`sitemind_search_passages`, `sitemind_get_page` and `sitemind_list_sources`
+over the Model Context Protocol. Set
+`SITEMIND_MCP_TOKEN` and the route exists; with `SITEMIND_MCP_PORT`, `/mcp` and
+`/api/upload/*` move to a port of their own, so you can shield them separately.
+See [docs/MCP.md](docs/MCP.md).
+
+## Tests and files
 
 ```bash
 npm run typecheck
 npm test
 ```
 
-De tests gebruiken tijdelijke databases en lokale modelstubs. Er is geen draaiend
-Ollama-model nodig. De HTTP-integratietests controleren ook uploadbeslissingen,
-metadata-updates, verwijderingen, migratiebehoud en onvolledige antwoorden.
+The tests use temporary databases and local model stubs. No running Ollama model is
+needed. The HTTP integration tests also check upload decisions, metadata updates,
+deletions, migration preservation and incomplete answers.
 
-`src/server.ts` start het proces; `src/app.ts` bouwt de testbare Fastify-app.
-`src/ingest.ts` beslist over hergebruik en updates. `src/store.ts` beheert SQLite,
-`src/search-worker*` de worker en `src/search.ts` de ranking.
+`src/server.ts` starts the process; `src/app.ts` builds the testable Fastify app.
+`src/ingest.ts` decides about reuse and updates. `src/store.ts` manages SQLite,
+`src/search-worker*` the worker and `src/search.ts` the ranking.
 
-## Docker en back-ups
+## Docker and backups
 
 ```bash
 docker build -t sitemind .
@@ -412,12 +429,15 @@ docker run -p 4173:4173 -v sitemind-data:/data \
   -e SITEMIND_ACCESS_TOKEN sitemind
 ```
 
-De container luistert standaard op `0.0.0.0`. Gebruik een persistent volume voor
-`/data` (het image zet `SITEMIND_DB_PATH=/data/index.db`); de index zit niet in het image. In Kubernetes is dat één `volumeMount` op `/data` met `fsGroup: 10001`; `k8s/deployment.yaml` is een compleet voorbeeld (Secret, PVC, Deployment met `Recreate`, ClusterIP-Service) met de redenen erbij. De healthcheck controleert de
-HTTP-server, zodat een modelstoring geen container-restartlus veroorzaakt.
+The container listens on `0.0.0.0` by default. Use a persistent volume for `/data`
+(the image sets `SITEMIND_DB_PATH=/data/index.db`); the index is not in the image.
+In Kubernetes that is one `volumeMount` on `/data` with `fsGroup: 10001`;
+`k8s/deployment.yaml` is a complete example (Secret, PVC, Deployment with
+`Recreate`, ClusterIP Service) with the reasoning included. The healthcheck checks
+the HTTP server, so a model outage does not cause a container restart loop.
 
-SQLite gebruikt WAL. Voor een eenvoudige consistente back-up: stop de app en
-kopieer daarna de volledige datamap. Losse kopieën van een actieve database en
-zijn WAL-bestanden op verschillende tijdstippen zijn geen consistente snapshot.
-Gebruik voor online back-ups SQLite's backup-functionaliteit. Houd een back-up
-beschikbaar vóór een database-migratie of wijziging van source-ID's.
+SQLite uses WAL. For a simple consistent backup: stop the app and then copy the
+whole data directory. Separate copies of a live database and its WAL files taken at
+different moments are not a consistent snapshot. For online backups, use SQLite's
+backup functionality. Keep a backup available before a database migration or a
+change of source IDs.

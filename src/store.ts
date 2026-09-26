@@ -12,37 +12,37 @@ export interface StoredChunk {
   pageTitle: string;
   heading: string;
   text: string;
-  /** De `id` van de bron waar dit fragment vandaan komt. */
+  /** The `id` of the source this chunk comes from. */
   source: string;
-  /** Het label van die bron; valt terug op de id. Voor de verwijzingenlijst. */
+  /** The label of that source; falls back to the id. For the citation list. */
   sourceTitle: string;
   /**
-   * Wanneer de bron zegt dat deze pagina voor het laatst wijzigde, of `null`.
-   * Voedt de leeftijdsweging in `search.ts`; `null` is daar neutraal en niet
-   * "oud", want een gecrawlde pagina draagt nooit een datum.
+   * When the source says this page last changed, or `null`.
+   * Feeds the recency weighting in `search.ts`; `null` is neutral there and not
+   * "old", because a crawled page never carries a date.
    */
   sourceUpdated: number | null;
 }
 
-/** Eén regel op de statistiekpagina. */
+/** One row on the statistics page. */
 export interface SourceStats {
   id: string;
   title: string;
   /**
-   * `false` voor een bron die wél rijen heeft maar niet meer in `sources[]`
-   * staat. Dat is geen fout maar wel iets om te zien: bij de volgende start
-   * wordt hij opgeruimd.
+   * `false` for a source that does have rows but is no longer in `sources[]`.
+   * That is not an error but it is something to see: at the next start
+   * it gets cleaned up.
    */
   inConfig: boolean;
   pages: number;
   chunks: number;
   chunksPerPage: number;
-  /** Oudste en nieuwste `lastUpdated` die deze bron aanleverde. */
+  /** Oldest and newest `lastUpdated` this source supplied. */
   oldestUpdate: number | null;
   newestUpdate: number | null;
-  /** Pagina's zonder datum; die zijn neutraal in de leeftijdsweging. */
+  /** Pages without a date; those are neutral in the recency weighting. */
   withoutDate: number;
-  /** Wanneer er voor het laatst naar deze bron geüpload is. */
+  /** When this source was last uploaded to. */
   lastUpload: number | null;
 }
 
@@ -50,10 +50,10 @@ export interface IndexStats {
   pages: number;
   chunks: number;
   /**
-   * Elke bron uit de config, óók als er nog niets in staat. Bewust niet
-   * `SELECT DISTINCT source FROM pages`: dan ontbreekt precies de lege bron
-   * waar je voor het eerst naartoe wil pushen, en die staat dan noch in de
-   * bron-keuze van de UI noch in de lijst die `GET /api/upload` teruggeeft.
+   * Every source from the config, even when nothing is in it yet. Deliberately
+   * not `SELECT DISTINCT source FROM pages`: that misses exactly the empty
+   * source you want to push to first, and it then appears neither in the
+   * source picker of the UI nor in the list `GET /api/upload` returns.
    */
   sources: { id: string; title: string; pages: number }[];
   lastIndexedAt: number | null;
@@ -73,30 +73,30 @@ CREATE TABLE IF NOT EXISTS pages (
   description TEXT NOT NULL DEFAULT '',
   language    TEXT,
   fetched_at  INTEGER NOT NULL,
-  -- Wat de bron zelf zegt over de laatste wijziging (lastUpdated in een
-  -- upload-item), in ms sinds epoch. NULL als de bron geen datum meestuurt.
-  -- Twee gebruikers: de leeftijdsweging in het zoeken, en het overslaan van
-  -- een ongewijzigd item bij het pushen — zonder dat laatste embedt een
-  -- nachtelijke run alles opnieuw voor een handvol wijzigingen.
+  -- What the source itself says about the last change (lastUpdated in an
+  -- upload item), in ms since epoch. NULL when the source sends no date.
+  -- Two users: the recency weighting in search, and the skipping of an
+  -- unchanged item when pushing — without that last one a nightly run
+  -- embeds everything again for a handful of changes.
   source_updated INTEGER,
-  -- SHA-256 over precies datgene wat het resultaat bepaalt: de inhoud, de
-  -- vorm en de titel. Hiermee is "is dit al gedaan?" een feit in plaats van
-  -- een bewering van de bron. Dat is wat een afgebroken upload laat hervatten
-  -- zonder alles opnieuw te embedden, én wat een echte wijziging herkent ook
-  -- als de bron zijn lastUpdated niet bijwerkt.
+  -- SHA-256 over exactly what determines the result: the content, the
+  -- format and the title. This makes "has this already been done?" a fact
+  -- instead of a claim by the source. That is what lets an aborted upload
+  -- resume without embedding everything again, and what recognizes a real
+  -- change even when the source does not update its lastUpdated.
   content_hash TEXT,
   input_hash TEXT,
-  -- De id die de bron aan dit item geeft, uniek bínnen die bron. Hij is de
-  -- identiteit, niet de URL: een Confluence-pagina hernoemen verandert de URL
-  -- (de titel zit erin), en op de URL vergelijken gaf dan een tweede pagina met
-  -- dezelfde inhoud terwijl de oude bleef staan — allebei citeerbaar. NULL als
-  -- de bron geen id meestuurt; dan valt de vergelijking terug op de URL.
+  -- The id the source gives this item, unique within that source. It is the
+  -- identity, not the URL: renaming a Confluence page changes the URL (the
+  -- title is in it), and comparing on the URL then gave a second page with the
+  -- same content while the old one stayed — both citable. NULL when the
+  -- source sends no id; the comparison then falls back to the URL.
   external_id TEXT,
-  -- Met welk model de vectoren van deze pagina gemaakt zijn. Zonder dit veld
-  -- kon een halve modelwissel (run afgebroken, daarna ander embedmodel) oude en
-  -- nieuwe vectoren door elkaar laten staan: bij gelijke dimensie werden ze
-  -- gewoon met elkaar vergeleken, bij verschillende dimensie liet loadVectors
-  -- de minderheid stil weg. Beide keren zonder een melding.
+  -- Which model the vectors of this page were made with. Without this field a
+  -- half model switch (run aborted, then a different embed model) could leave
+  -- old and new vectors mixed together: with an equal dimension they were
+  -- simply compared with each other, with a different dimension loadVectors
+  -- silently dropped the minority. Both times without any notice.
   embed_model TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS chunks (
@@ -109,9 +109,9 @@ CREATE TABLE IF NOT EXISTS chunks (
   embedding  BLOB
 );
 CREATE INDEX IF NOT EXISTS chunks_page_idx ON chunks(page_id);
--- stats() groepeert op bron en wordt elke 15 seconden door elke open tab
--- opgevraagd. Zonder deze index is dat een volledige scan: op 800.000 pagina's
--- 95 ms per aanroep, en dat bij elke bezoeker.
+-- stats() groups by source and is requested every 15 seconds by every open
+-- tab. Without this index that is a full scan: on 800,000 pages 95 ms per
+-- call, and that for every visitor.
 CREATE INDEX IF NOT EXISTS pages_source_idx ON pages(source);
 CREATE INDEX IF NOT EXISTS pages_source_url_idx ON pages(source, url);
 CREATE INDEX IF NOT EXISTS pages_model_source_idx ON pages(embed_model, source);
@@ -124,20 +124,20 @@ CREATE INDEX IF NOT EXISTS vector_changes_revision_idx ON vector_changes(revisio
 `;
 
 /**
- * De BM25-helft van het zoeken. Niet elke Node-build heeft FTS5 in zijn
- * ingebouwde SQLite; daarom is dit een aparte stap die mag mislukken.
+ * The BM25 half of search. Not every Node build has FTS5 in its built-in
+ * SQLite; that is why this is a separate step that is allowed to fail.
  */
 const FTS_SCHEMA = `
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, heading, title, tokenize='unicode61');
 `;
 
 /**
- * Woorden waar BM25 niets aan heeft. In een docs-site zijn "ik", "wil" en
- * "weten" juist zéldzaam, dus IDF-zwaar: op de vraag "Ik wil iets weten over
- * plugins" won een FAQ-fragment ("Ik wil meer weten over…") met 10,83 tegen de
- * plugins-fragmenten op 3,70. De vraagwoorden verdrongen het onderwerp.
+ * Words BM25 has no use for. On a docs site "ik", "wil" and "weten" are in
+ * fact rare, and therefore IDF-heavy: on the question "Ik wil iets weten over
+ * plugins" an FAQ chunk ("Ik wil meer weten over…") won with 10.83 against the
+ * plugins chunks at 3.70. The question words crowded out the subject.
  */
-const STOPWOORDEN = new Set([
+const STOPWORDS = new Set([
   'de', 'het', 'een', 'ik', 'je', 'jij', 'we', 'wij', 'u', 'me', 'mij', 'mijn', 'zijn', 'is', 'was',
   'wil', 'wilt', 'kan', 'kun', 'kunt', 'moet', 'mag', 'heb', 'hebt', 'heeft', 'doe', 'doet',
   'iets', 'wat', 'hoe', 'waar', 'wanneer', 'waarom', 'welke', 'wie', 'weten', 'over', 'van', 'voor',
@@ -146,79 +146,298 @@ const STOPWOORDEN = new Set([
   'about', 'of', 'for', 'with', 'on', 'in', 'to', 'and', 'or', 'that', 'this', 'know', 'tell', 'me',
 ]);
 
-/** Woorden losweken en als OR-query aanbieden: recall telt zwaarder dan precisie in fase 1. */
+/** Break words loose and offer them as an OR query: recall counts for more than precision in phase 1. */
 export function toFtsQuery(question: string): string {
-  // Termen van één teken blijven: "C#", "C++" en "R" tokeniseert unicode61 tot
-  // één letter, en juist die exacte-termvragen zijn waar BM25 voor bedoeld is.
-  // Weg mogen alleen tekens zónder letter of cijfer.
-  const alle = question
+  // Single-character terms stay: unicode61 tokenizes "C#", "C++" and "R" to
+  // one letter, and those exact-term questions are exactly what BM25 is for.
+  // Only characters without a letter or digit may go.
+  const allTerms = question
     .toLowerCase()
     .split(/[^\p{L}\p{N}_-]+/u)
     .filter((t) => /[\p{L}\p{N}]/u.test(t));
 
-  // Stopwoorden er alleen uit als er daarna nog iets inhoudelijks overblijft;
-  // op "wat is dit" is een zwakke query beter dan helemaal geen query.
-  const inhoud = alle.filter((t) => !STOPWOORDEN.has(t));
-  const terms = (inhoud.length ? inhoud : alle).slice(0, 24);
+  // Drop stopwords only when something substantive remains afterwards;
+  // on "wat is dit" a weak query is better than no query at all.
+  const content = allTerms.filter((t) => !STOPWORDS.has(t));
+  const terms = (content.length ? content : allTerms).slice(0, 24);
   if (!terms.length) return '';
-  // Geen escaping nodig: de tokenizer hierboven splitst op alles wat geen
-  // letter, cijfer, `_` of `-` is, dus een aanhalingsteken kán niet in een term
-  // zitten. De `replace` die hier stond was onbereikbaar.
+  // No escaping needed: the tokenizer above splits on everything that is not a
+  // letter, digit, `_` or `-`, so a quotation mark cannot be inside a term.
+  // The `replace` that used to be here was unreachable.
   return terms.map((t) => `"${t}"`).join(' OR ');
 }
 
 /**
- * Blob naar vector en terug.
+ * Blob to vector and back.
  *
- * De `byteOffset`-slice is geen detail: een `Float32Array` kan een view op een
- * grotere buffer zijn, en die ene keer vergeten levert stil de verkeerde
- * dimensie op. Het stond drie keer woordelijk uitgeschreven — twee keer heen,
- * één keer terug — dus stond die val er ook drie keer.
+ * The `byteOffset` slice is not a detail: a `Float32Array` can be a view on a
+ * larger buffer, and forgetting it that one time silently yields the wrong
+ * dimension. It was written out verbatim three times — twice one way, once
+ * back — so that trap was in there three times as well.
  */
-const naarVector = (blob: Uint8Array): Float32Array =>
+const toVector = (blob: Uint8Array): Float32Array =>
   new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
 
-const naarBlob = (vec: Float32Array): Uint8Array =>
+const toBlob = (vec: Float32Array): Uint8Array =>
   new Uint8Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength));
 
 /**
- * Waarmee een pagina wordt teruggevonden. `externalId` wint als hij er is; dat
- * is wat de bron als identiteit bedoelt en het enige dat een hernoeming
- * overleeft. Zonder id is de URL de identiteit, zoals vroeger.
+ * What a page is found back by. `externalId` wins when it is there; that is
+ * what the source means as the identity and the only thing that survives a
+ * rename. Without an id the URL is the identity, as it used to be.
  */
-export interface PaginaSleutel {
+export interface PageKey {
   source: string;
   url?: string;
   externalId?: string | null;
 }
 
-type VectorBlock = { ids: Float64Array; matrix: Float32Array; dim: number; radius: number };
+export type VectorBlock = { ids: Float64Array; matrix: Float32Array; dim: number };
 type CachedVectors = { blocks: VectorBlock[]; bytes: number };
+
+/**
+ * How many pages `removeSource` deletes per transaction.
+ *
+ * Large enough that the per-transaction overhead disappears, small enough that
+ * the WAL and the time the write lock is held stay bounded. Measured against
+ * the one unbounded transaction it replaces, on pages of 4 chunks with 1024
+ * dimensions (peak WAL sampled every 2 ms from a second thread):
+ *
+ *   pages    one transaction        256 per transaction
+ *    5,000   154 ms, 14.5 MiB WAL   142 ms, 4.7 MiB WAL
+ *   10,000   305 ms, 26.7 MiB WAL   273 ms, 5.2 MiB WAL
+ *   20,000  1413 ms, 54.0 MiB WAL   605 ms, 5.4 MiB WAL
+ *
+ * The WAL of the single transaction is linear in the size of the source (2.7
+ * KiB per page) because nothing can be checkpointed before the commit; batched
+ * it stays flat. See `removeSource`.
+ */
+export const PAGES_PER_REMOVE_BATCH = 256;
+
+/**
+ * Does the keyword index have to be rebuilt?
+ *
+ * Two independent reasons. The `ftsDirty` flag is there when *we* stopped
+ * halfway through a write. The count difference catches the other side: a
+ * writer outside this app. The old version looked only at the counts and
+ * thereby missed every divergence with an equal number of rows.
+ */
+export function needsFtsRebuild(dirty: boolean, chunks: number, indexed: number): boolean {
+  return dirty || chunks !== indexed;
+}
+
+/**
+ * What should happen to the vector cache when a search opens.
+ *
+ * `reset` is for everything that makes the cache unusable: a different embed
+ * model, a revision that went backwards (a rebuilt database), or a writer
+ * outside this app — because then we do not know what changed.
+ *
+ * `invalidate` is the normal route: our own writes raise the revision and name
+ * in `vector_changes` which pages it concerns, so only that has to go. A write
+ * that touches only metadata should therefore use `bumpRevision` and not
+ * `recordChange` — when it did not, every question during a resumed run read
+ * the complete cache from disk again.
+ *
+ * A foreign writer is recognized in two places, and the second one was missing.
+ *
+ * The first is `data_version` moving while `vectorRevision` stands still: that
+ * is a commit nobody accounted for. But it only fires when our own revision did
+ * not move, and that turned out to be the weaker half of the test: measured,
+ * `PRAGMA data_version` does not count commits, it counts *observations* of a
+ * change — 20 commits by another connection with no read in between move it by
+ * 1, not by 20. So a foreign write that lands in the same window as one of our
+ * own is indistinguishable there, and the old predicate then said `invalidate`
+ * — which evicts only what `vector_changes` names, and a foreign writer names
+ * nothing. Those pages kept their stale vectors for as long as the process ran.
+ *
+ * Hence `foreignWrites`, the second place: a *writing* connection sees its own
+ * `data_version` stand still for its own commits (measured: 20 of our own
+ * commits, delta 0) and move for somebody else's, so it can count strangers
+ * where a reader cannot tell them apart. `Store.noteForeignWrites` publishes
+ * that count and a reader resets as soon as it moves.
+ *
+ * That closes the window as far as it can be closed: a foreign write that lands
+ * *after* our last write is caught by the first test only if our revision stood
+ * still, and otherwise not until the next write of our own marks it. The cache
+ * is then stale for one write cycle instead of indefinitely.
+ */
+export type CacheDecision = 'reset' | 'invalidate' | 'reuse';
+export function cacheDecision(
+  cache: { model: string; revision: number; dataVersion: number; foreignWrites?: number } | null,
+  model: string,
+  revision: number,
+  dataVersion: number,
+  foreignWrites = 0,
+): CacheDecision {
+  if (!cache || cache.model !== model || revision < cache.revision) return 'reset';
+  if ((cache.foreignWrites ?? 0) !== foreignWrites) return 'reset';
+  if (cache.dataVersion !== dataVersion && cache.revision === revision) return 'reset';
+  return revision === cache.revision ? 'reuse' : 'invalidate';
+}
+
+/**
+ * Does this page still fit? Full is full: nothing is evicted to make room.
+ * See the explanation at `loadVectors` — under a sequential scan LRU throws
+ * away exactly what is due again shortly.
+ */
+export function mayCache(used: number, pageBytes: number, maxBytes: number): boolean {
+  return pageBytes > 0 && used + pageBytes <= maxBytes;
+}
+
+/**
+ * The anchor URL of a chunk after the page has moved.
+ *
+ * If the stored anchor does not start with the old URL, there is no `#fragment`
+ * to carry over and the citation points at the top of the page from now on.
+ * That is the honest answer: gluing a fragment onto a different URL would give
+ * a link that goes nowhere.
+ */
+export function rewriteAnchor(oldUrl: string, newUrl: string, anchorUrl: string): string {
+  const suffix = anchorUrl.startsWith(oldUrl) ? anchorUrl.slice(oldUrl.length) : '';
+  return newUrl + suffix;
+}
+
+/** The columns `findPage` needs; one list, two queries. */
+const PAGE_COLUMNS = 'id, url, title, source_updated, content_hash, input_hash, embed_model, external_id';
+
+/**
+ * The queries a page is looked up with, in order of authority.
+ *
+ * First on `(source, external_id)`: that *is* the identity. Only when that
+ * gives nothing, on `(source, url)` — and then with `external_id IS NULL` as
+ * soon as the key itself carries an id, because only a legacy row without an
+ * id may trade in its URL identity. Without that addition one item hijacks the
+ * row of the other: two items with the same URL find each other, and the first
+ * one wins.
+ */
+export function pageQueries(key: PageKey): { sql: string; params: (string | number)[] }[] {
+  const out: { sql: string; params: (string | number)[] }[] = [];
+  if (key.externalId) {
+    out.push({
+      sql: `SELECT ${PAGE_COLUMNS} FROM pages WHERE source = ? AND external_id = ?`,
+      params: [key.source, key.externalId],
+    });
+  }
+  if (key.url) {
+    const legacy = key.externalId ? ' AND external_id IS NULL' : '';
+    out.push({
+      sql: `SELECT ${PAGE_COLUMNS} FROM pages WHERE source = ? AND url = ?${legacy} ORDER BY id LIMIT 1`,
+      params: [key.source, key.url],
+    });
+  }
+  return out;
+}
+
+/**
+ * A Map with an upper bound, which moves an entry on read.
+ *
+ * Real LRU then, and not FIFO: without that move the bound throws away exactly
+ * the statements of the startup path, and those are the hottest. The SQL
+ * variation is unbounded because `IN` lists carry their placeholders in the
+ * string; with the doubling candidate budget that runs up to 8192 variants,
+ * and compiling costs 0.8 ms each there.
+ */
+export class LruMap<K, V> {
+  private readonly items = new Map<K, V>();
+  constructor(private readonly max: number) {}
+  get size(): number { return this.items.size; }
+  keys(): Iterable<K> { return this.items.keys(); }
+  clear(): void { this.items.clear(); }
+  get(key: K): V | undefined {
+    const value = this.items.get(key);
+    if (value === undefined) return undefined;
+    this.items.delete(key);
+    this.items.set(key, value);
+    return value;
+  }
+  set(key: K, value: V): void {
+    this.items.delete(key);
+    if (this.items.size >= this.max) this.items.delete(this.items.keys().next().value!);
+    this.items.set(key, value);
+  }
+}
+
+/**
+ * The highest scoring `limit` vectors out of a series of blocks.
+ *
+ * No full sort: creating and sorting 800,000 objects to keep 60 of them cost
+ * more than the cosine itself. Two flat arrays with an insertion sort instead.
+ *
+ * There used to be a Cauchy-Schwarz bound in front of it as well: every vector
+ * of a block lies within `radius` of a centre, so a whole block could be
+ * skipped when `centreDot + radius * |q|` did not reach the K-th score. It is
+ * gone, because a block here is a *page* and the chunks of a page do not sit
+ * anywhere near each other. Measured on 20,000 blocks of 5 rows at 512
+ * dimensions, K = 60, five queries, share of blocks pruned and time per query:
+ *
+ *   mean cosine within a block   centre = first row      centre = centroid
+ *   0.00 .. 0.83 (real pages)    0.0% pruned, 39.4 ms    0.0% pruned, 40.5 ms
+ *   0.95                         0.0% pruned, 38.8 ms    5.0% pruned, 38.6 ms
+ *   0.99                        23.8% pruned, 46.7 ms   71.4% pruned, 25.5 ms
+ *   no bound at all                            33.4 ms
+ *
+ * So at every spread a real page has, both centres prune nothing and cost 18%
+ * (first row) or 21% (centroid); the same holds at K = 8, 500 and 4096. It only
+ * starts paying when the chunks of a page are near-duplicates of each other,
+ * which is the case in which the page should not have been cut up at all. On
+ * top of that the radius cost a second full pass over every vector at load
+ * time: 31.8 ms per cold load of 100,000 rows.
+ *
+ * On this function itself, 100,000 vectors at 1024 dimensions: 78.3 ms with the
+ * bound against 65.8 ms without at K = 60, and an identical top-K at K = 8, 60,
+ * 500 and 4096 — which is what `tests/audit-store.mts` keeps checking against a
+ * full sort, because a bound that comes out too low drops correct hits without
+ * any error: just a worse answer.
+ */
+export function topKFromBlocks(
+  query: Float32Array,
+  blocks: Iterable<VectorBlock>,
+  limit: number,
+  check: () => void = () => {},
+): { id: number; score: number }[] {
+  if (limit <= 0) return [];
+  const ids = new Float64Array(limit);
+  const scores = new Float64Array(limit).fill(-Infinity);
+  let filled = 0;
+  for (const page of blocks) {
+    check();
+    // A block from a different embed model has a different dimension; comparing
+    // those would give a number that means nothing.
+    if (page.dim !== query.length) continue;
+    for (let i = 0; i < page.ids.length; i++) {
+      let dot = 0;
+      const offset = i * page.dim;
+      for (let d = 0; d < page.dim; d++) dot += page.matrix[offset + d]! * query[d]!;
+      if (filled === limit && dot <= scores[filled - 1]!) continue;
+      let pos = Math.min(filled, limit - 1);
+      while (pos > 0 && scores[pos - 1]! < dot) {
+        scores[pos] = scores[pos - 1]!;
+        ids[pos] = ids[pos - 1]!;
+        pos--;
+      }
+      scores[pos] = dot;
+      ids[pos] = page.ids[i]!;
+      if (filled < limit) filled++;
+    }
+  }
+  return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
+}
 
 export class Store {
   private readonly db: DatabaseSync;
-  // Per pagina bewaren: één upload vervangt één matrix, ook bij een grote index.
-  private statements = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  // Keep it per page: one upload replaces one matrix, even with a large index.
+  private statements = new LruMap<string, ReturnType<DatabaseSync['prepare']>>(128);
   private prepare(sql: string) {
     const statement = this.statements.get(sql);
-    if (statement) {
-      // Echt LRU: zonder deze verplaatsing is het FIFO, en dan gooit de grens
-      // juist de statements van het startpad weg — die zijn het heetst. De
-      // SQL-variatie is onbegrensd doordat `IN`-lijsten hun placeholders in de
-      // string dragen; met het verdubbelende kandidaatbudget loopt dat tot
-      // 8192 varianten op, en compileren kost daar 0,8 ms per stuk.
-      this.statements.delete(sql);
-      this.statements.set(sql, statement);
-      return statement;
-    }
-    const nieuw = this.db.prepare(sql);
-    if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value!);
-    this.statements.set(sql, nieuw);
-    return nieuw;
+    if (statement) return statement;
+    const created = this.db.prepare(sql);
+    this.statements.set(sql, created);
+    return created;
   }
   private vectorCache: {
     pages: Map<number, CachedVectors>; bytes: number;
-    revision: number; dataVersion: number; model: string;
+    revision: number; dataVersion: number; foreignWrites: number; model: string;
   } | null = null;
   private readonly maxVectorCacheBytes: number;
   vectorCacheStats() {
@@ -226,7 +445,7 @@ export class Store {
   }
   private statsCache: { version: number; value: IndexStats } | null = null;
 
-  /** Of deze Node-build FTS5 heeft; zo niet, dan zoeken we vector-only. */
+  /** Whether this Node build has FTS5; if not, we search vector-only. */
   readonly hasFts: boolean;
 
   constructor(dbPath: string, options: { vectorCacheBytes?: number } = {}) {
@@ -234,72 +453,74 @@ export class Store {
     if (!Number.isFinite(this.maxVectorCacheBytes) || this.maxVectorCacheBytes < 0) throw new Error('Invalid vector cache size.');
     const abs = resolve(process.cwd(), dbPath);
     mkdirSync(dirname(abs), { recursive: true });
-    // Zonder busy-timeout gooit een schrijfactie meteen "database is locked"
-    // zodra de CLI en de server tegelijk op dezelfde index werken.
+    // Without a busy timeout a write immediately throws "database is locked"
+    // as soon as the CLI and the server work on the same index at once.
     this.db = new DatabaseSync(abs, { timeout: 5000 });
-    // De optie hierboven bestaat pas sinds Node 24.0 (en 22.16) en wordt
-    // daarvóór stíl genegeerd — de belofte gold dus precies niet op de versies
-    // waar hij het hardst nodig is. De PRAGMA werkt op elke build; hem twee
-    // keer zetten kan geen kwaad.
+    // The option above only exists since Node 24.0 (and 22.16) and is silently
+    // ignored before that — so the promise held exactly not on the versions
+    // where it is needed most. The PRAGMA works on every build; setting it
+    // twice can do no harm.
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA foreign_keys = ON');
-    // Vóór `SCHEMA`, want daarna bestaat `source` altijd en is dit niet meer te
-    // zien. Een index van vóór de bronnen-omzetting draagt `pages.site`: een
-    // sleutel die uit een URL of een pad werd afgeleid, en die dus niet
-    // één-op-één op een `sources[].id` te leggen is. Raden zou hier het ergste
-    // zijn — een verkeerde gok laat de app draaien met inhoud onder een bron
-    // waar hij niet hoort. Dus één duidelijke fout die de vervolgstap noemt.
+    // Before `SCHEMA`, because after that `source` always exists and this can
+    // no longer be seen. An index from before the conversion to sources carries
+    // `pages.site`: a key that was derived from a URL or a path, and which
+    // therefore cannot be mapped one-to-one onto a `sources[].id`. Guessing
+    // would be the worst thing here — a wrong guess leaves the app running with
+    // content under a source where it does not belong. So one clear error that
+    // names the next step.
     const oldColumns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
     if (oldColumns.some((c) => c.name === 'site') && !oldColumns.some((c) => c.name === 'source')) {
       this.db.close();
       throw new Error(
-        `De index in ${abs} is van vóór de omzetting naar bronnen: hij heeft nog een kolom "site" ` +
-          `met een afgeleide sleutel. Die is niet automatisch op een "sources[].id" te leggen. ` +
-          `Verwijder de index (index.db, index.db-wal en index.db-shm) en push de inhoud opnieuw.`,
+        `The index in ${abs} predates the conversion to sources: it still has a column "site" ` +
+          `with a derived key. That cannot be mapped onto a "sources[].id" automatically. ` +
+          `Remove the index (index.db, index.db-wal and index.db-shm) and push the content again.`,
       );
     }
     this.db.exec(SCHEMA);
-    // Bestaande database van vóór deze kolom: toevoegen kan niet in SCHEMA,
-    // want CREATE TABLE IF NOT EXISTS doet niets aan een tabel die er al is.
-    const kolommen = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
-    const heeft = (naam: string) => kolommen.some((k) => k.name === naam);
-    if (!heeft('embed_model')) {
+    // An existing database from before this column: adding it cannot happen in
+    // SCHEMA, because CREATE TABLE IF NOT EXISTS does nothing to a table that
+    // already exists.
+    const columns = this.prepare('PRAGMA table_info(pages)').all() as { name: string }[];
+    const has = (name: string) => columns.some((c) => c.name === name);
+    if (!has('embed_model')) {
       this.db.exec("ALTER TABLE pages ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''");
     }
-    if (!heeft('source_updated')) {
+    if (!has('source_updated')) {
       this.db.exec('ALTER TABLE pages ADD COLUMN source_updated INTEGER');
     }
-    if (!heeft('content_hash')) {
+    if (!has('content_hash')) {
       this.db.exec('ALTER TABLE pages ADD COLUMN content_hash TEXT');
     }
-    if (!heeft('input_hash')) this.db.exec('ALTER TABLE pages ADD COLUMN input_hash TEXT');
-    if (!heeft('external_id')) {
+    if (!has('input_hash')) this.db.exec('ALTER TABLE pages ADD COLUMN input_hash TEXT');
+    if (!has('external_id')) {
       this.db.exec('ALTER TABLE pages ADD COLUMN external_id TEXT');
     }
     this.migratePageIdentity();
-    this.ontdubbelIdentiteiten();
-    // Uniek per bron, niet globaal: "PROJ-123" in Jira en "PROJ-123" in een
-    // wiki zijn twee dingen. Een partiële index, want NULL betekent "deze bron
-    // stuurt geen id" en dat mag zo vaak voorkomen als het wil.
+    this.dedupeIdentities();
+    // Unique per source, not globally: "PROJ-123" in Jira and "PROJ-123" in a
+    // wiki are two things. A partial index, because NULL means "this source
+    // sends no id" and that may occur as often as it likes.
     try {
       this.db.exec(
         `CREATE UNIQUE INDEX IF NOT EXISTS pages_source_extid_idx
          ON pages(source, external_id) WHERE external_id IS NOT NULL`,
       );
     } catch (err) {
-      // Nooit een kale SQLite-regel laten ontsnappen: dit is het pad waar een
-      // bestaande index op omvalt, en dan hoort er een vervolgstap bij.
+      // Never let a bare SQLite line escape: this is the path an existing index
+      // falls over on, and then a next step belongs with it.
       this.db.close();
       throw new Error(
-        `De index in ${abs} bevat twee items met dezelfde id binnen één bron en kan niet worden ` +
-          `omgezet. Verwijder de index (index.db, index.db-wal en index.db-shm) en push de inhoud ` +
-          `opnieuw. (${(err as Error).message})`,
+        `The index in ${abs} contains two items with the same id within one source and cannot be ` +
+          `converted. Remove the index (index.db, index.db-wal and index.db-shm) and push the content ` +
+          `again. (${(err as Error).message})`,
       );
     }
 
-    // Een Node zonder FTS5 mag de app niet blokkeren: de semantische helft van
-    // het zoeken werkt gewoon, alleen exacte termen wegen dan minder mee.
+    // A Node without FTS5 must not block the app: the semantic half of search
+    // simply works, only exact terms then count for less.
     try {
       this.db.exec(FTS_SCHEMA);
       this.hasFts = true;
@@ -309,41 +530,45 @@ export class Store {
     }
 
     if (this.hasFts) this.repairFtsIfStale();
+    // The baseline for `noteForeignWrites`: from here on every movement of our
+    // own `data_version` is somebody else's commit. A read, deliberately — the
+    // whole point of the branch above is that opening writes nothing.
+    this.lastSeenDataVersion = this.dataVersion();
   }
 
-  /** SQLite kan de oude UNIQUE(url) niet laten vallen zonder de tabel te herbouwen. */
+  /** SQLite cannot drop the old UNIQUE(url) without rebuilding the table. */
   /**
-   * Ruimt het spookdubbel op dat de oude `UNIQUE(url)` kon maken.
+   * Cleans up the phantom duplicate that the old `UNIQUE(url)` could create.
    *
-   * Onder die index leverde een hernoemde pagina een tweede rij op: zelfde
-   * `external_id`, andere URL. Dat is precies waarom de identiteit naar
-   * `(source, external_id)` is verhuisd — maar de unieke index die dat
-   * afdwingt faalde dán op die dubbelen. Gemeten: de tabelherbouw committeerde,
-   * de index-aanmaak gooide, en bij de vólgende start zag `migratePageIdentity`
-   * geen `UNIQUE(url)` meer, sloeg over, en faalde identiek. De database was
-   * daarmee permanent onstartbaar.
+   * Under that index a renamed page produced a second row: same `external_id`,
+   * different URL. That is exactly why the identity moved to
+   * `(source, external_id)` — but the unique index that enforces it then failed
+   * on those duplicates. Measured: the table rebuild committed, the index
+   * creation threw, and at the *next* start `migratePageIdentity` saw no
+   * `UNIQUE(url)` any more, skipped, and failed identically. The database was
+   * thereby permanently unstartable.
    *
-   * De nieuwste rij wint: dat is de versie die de bron het laatst leverde.
+   * The newest row wins: that is the version the source delivered last.
    */
-  private ontdubbelIdentiteiten(): void {
-    const dubbel = this.prepare(
+  private dedupeIdentities(): void {
+    const duplicates = this.prepare(
       `SELECT source, external_id FROM pages WHERE external_id IS NOT NULL
        GROUP BY source, external_id HAVING COUNT(*) > 1`,
     ).all() as { source: string; external_id: string }[];
-    if (!dubbel.length) return;
-    let weg = 0;
+    if (!duplicates.length) return;
+    let removed = 0;
     this.transaction(() => {
-      const zelfdeId = this.prepare(
+      const sameId = this.prepare(
         `SELECT id FROM pages WHERE source=? AND external_id=? ORDER BY fetched_at DESC, id DESC`,
       );
-      for (const rij of dubbel) {
-        const ids = zelfdeId.all(rij.source, rij.external_id) as { id: number }[];
-        for (const { id } of ids.slice(1)) { this.deletePage(id); weg++; }
+      for (const row of duplicates) {
+        const ids = sameId.all(row.source, row.external_id) as { id: number }[];
+        for (const { id } of ids.slice(1)) { this.deletePage(id); removed++; }
       }
     });
     console.warn(
-      `  ℹ️  ${weg} dubbele pagina('s) opgeruimd: ${dubbel.length} item-id('s) stonden er meer dan\n` +
-        `      één keer in, een restant van de oude URL-identiteit. De nieuwste versie is behouden.`,
+      `  ℹ️  ${removed} duplicate page(s) cleaned up: ${duplicates.length} item id(s) were in there more\n` +
+        `      than once, a remnant of the old URL identity. The newest version has been kept.`,
     );
   }
 
@@ -366,7 +591,7 @@ export class Store {
           ALTER TABLE pages_new RENAME TO pages;`);
         this.db.exec(SCHEMA);
         if (this.prepare('PRAGMA foreign_key_check').all().length) {
-          throw new Error('Migratie van pagina-identiteit brak een verwijzing; wijzigingen teruggedraaid.');
+          throw new Error('Page identity migration broke a reference; changes rolled back.');
         }
       });
     } finally {
@@ -375,16 +600,16 @@ export class Store {
   }
 
   /**
-   * Er is geschreven, maar geen vector veranderd.
+   * Something was written, but no vector changed.
    *
-   * De zoekworker valt terug op een vólledige cachereset als `PRAGMA
-   * data_version` opschuift terwijl `vectorRevision` gelijk blijft — dat is het
-   * vangnet voor schrijvers buiten de app. Een schrijfactie van ónze kant die
-   * alleen metadata raakt zag er precies zo uit: de tak in
-   * `updatePageMetadata` die enkel `input_hash` bijwerkt committeerde wél maar
-   * markeerde niets, waarna elke vraag tijdens een hervat-run de complete
-   * vectorcache opnieuw van schijf las. Deze bump zegt "ik was het, en er is
-   * niets aan de vectoren veranderd".
+   * The search worker falls back to a *full* cache reset when `PRAGMA
+   * data_version` moves up while `vectorRevision` stays the same — that is the
+   * safety net for writers outside the app. A write on *our* side that touches
+   * only metadata looked exactly like that: the branch in `updatePageMetadata`
+   * that updates only `input_hash` did commit but marked nothing, after which
+   * every question during a resumed run read the complete vector cache from
+   * disk again. This bump says "it was me, and nothing about the vectors has
+   * changed".
    */
   private bumpRevision(): number {
     const revision = Number(this.getMeta('vectorRevision') ?? 0) + 1;
@@ -393,72 +618,89 @@ export class Store {
     return revision;
   }
 
-  /** Eén duurzame wijzigingsmarkering per pagina; ook de zoekworker ziet die. */
+  /** One durable change marker per page; the search worker sees it too. */
   private recordChange(pageId: number): void {
-    const revision = this.bumpRevision();
+    this.markChanged(pageId, this.bumpRevision());
+  }
+
+  /**
+   * The marker without the bump, for a batch that shares one revision.
+   *
+   * The marker itself may never be skipped, not even when a whole source goes:
+   * `loadVectors` evicts exactly what `vector_changes` names, so a page that is
+   * gone but not named keeps its vectors in the search worker's cache — and
+   * those then score in a top-K that `getChunks` can no longer resolve.
+   */
+  private markChanged(pageId: number, revision: number): void {
     this.prepare(`INSERT INTO vector_changes(page_id, revision) VALUES(?, ?)
       ON CONFLICT(page_id) DO UPDATE SET revision = excluded.revision`).run(pageId, revision);
   }
 
   /**
-   * Fragmenten die zijn geschreven door een Node zónder FTS5 hebben geen
-   * trefwoordrijen, en verwijderingen zonder FTS5 laten juist wezen achter.
-   * Wie tussen Node-builds wisselt zou dan blijvend halve zoekresultaten
-   * krijgen, zonder dat iets dat meldt. Loopt het uiteen: opnieuw opbouwen.
+   * Chunks that were written by a Node without FTS5 have no keyword rows, and
+   * deletions without FTS5 leave orphans behind instead. Anyone who switches
+   * between Node builds would then permanently get half search results, without
+   * anything reporting it. If they diverge: rebuild.
    */
   /**
-   * Markeren in plaats van tellen.
+   * Marking instead of counting.
    *
-   * De oude toets vergeleek `COUNT(chunks)` met `COUNT(chunks_fts)` en miste
-   * daarmee elke divergentie met gelijk aantal — precies wat het gedocumenteerde
-   * scenario oplevert. Op een Node zónder FTS5 laat `removeChunksOfPage` de
-   * FTS-rijen staan en schrijft `upsertPage` er geen nieuwe: het aantal blijft
-   * gelijk, maar `chunks.id` wordt nooit hergebruikt, dus `chunks_fts` wijst
-   * naar dode rowids. BM25 levert dan een spook-id waar `getChunks` niets mee
-   * kan, nieuwe inhoud is blijvend onvindbaar op trefwoord, en mét bronfilter
-   * filtert de join de hele BM25-helft weg.
+   * The old test compared `COUNT(chunks)` with `COUNT(chunks_fts)` and thereby
+   * missed every divergence with an equal count — exactly what the documented
+   * scenario produces. On a Node without FTS5 `removeChunksOfPage` leaves the
+   * FTS rows standing and `upsertPage` writes no new ones: the count stays the
+   * same, but `chunks.id` is never reused, so `chunks_fts` points at dead
+   * rowids. BM25 then yields a phantom id that `getChunks` can do nothing with,
+   * new content is permanently unfindable by keyword, and with a source filter
+   * the join filters the whole BM25 half away.
    *
-   * De schrijver die deze vlag zet heeft `hasFts === false` en raakt
-   * `chunks_fts` dus nooit; de lezer die hem wist heeft FTS5. Exact in plaats
-   * van heuristisch — en het scheelt bij élke open een `BEGIN IMMEDIATE` plus
-   * twee tellingen over de volledige tabel.
+   * The writer that sets this flag has `hasFts === false` and therefore never
+   * touches `chunks_fts`; the reader that clears it has FTS5. Exact instead of
+   * heuristic — and it saves a `BEGIN IMMEDIATE` plus two counts over the full
+   * table on *every* open.
    */
-  private markeerFtsVuil(): void {
+  private markFtsDirty(): void {
     if (!this.hasFts) this.setMeta('ftsDirty', '1');
   }
 
   private repairFtsIfStale(): void {
-    // Twee signalen, want ze dekken verschillende gevallen. De markering vangt
-    // onze eigen schrijfacties op een Node zónder FTS5: die laten het aantal
-    // gelijk maar leveren dode rowids op, en een telling ziet dat niet. De
-    // telling vangt wat buiten de app gebeurde — een ander proces, een
-    // handmatige ingreep — want daar weet geen enkele markering van.
+    // Two signals, because they cover different cases. The marker catches our
+    // own writes on a Node without FTS5: those leave the count the same but
+    // produce dead rowids, and a count does not see that. The count catches
+    // what happened outside the app — another process, a manual intervention —
+    // because no marker knows about that.
     //
-    // Tellen gebeurt búiten een transactie. Het stond in `BEGIN IMMEDIATE`, dus
-    // élke open pakte de schrijflock, ook als er niets te herstellen viel:
-    // gemeten 5183 ms voordat de constructor opgaf terwijl een bulk-upload de
-    // lock vasthield. Een herstart van de server of van de zoekworker viel
-    // daarmee om op iets dat verder in orde was. Verschillen de tellingen, dan
-    // worden ze binnen de transactie opnieuw vastgesteld.
-    const vuil = this.getMeta('ftsDirty') === '1';
-    const tel = () => ({
+    // Counting happens outside a transaction. It used to be inside `BEGIN
+    // IMMEDIATE`, so every open grabbed the write lock, even when there was
+    // nothing to repair: measured 5183 ms before the constructor gave up while
+    // a bulk upload held the lock. A restart of the server or of the search
+    // worker thereby fell over on something that was otherwise fine. If the
+    // counts differ, they are established again inside the transaction.
+    const dirty = this.getMeta('ftsDirty') === '1';
+    const count = () => ({
       chunks: (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n,
       indexed: (this.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n,
     });
-    if (!vuil) {
-      const eerste = tel();
-      if (eerste.chunks === eerste.indexed) { this.setMeta('ftsDirty', '0'); return; }
+    // And nothing is written on the clean path. Clearing a flag that is already
+    // clear still takes the write lock, because `setMeta` runs in autocommit:
+    // measured with another connection holding `BEGIN IMMEDIATE`, the
+    // constructor gave up after 5233 ms with "database is locked" while a plain
+    // read on the same file took 0 ms throughout. The search worker is supposed
+    // to restart after an OOM, and an OOM is most likely *during* a bulk
+    // upload — exactly when that lock is held.
+    if (!dirty) {
+      const first = count();
+      if (!needsFtsRebuild(dirty, first.chunks, first.indexed)) return;
     }
 
-    let hersteld: { chunks: number; indexed: number } | null = null;
+    let repaired: { chunks: number; indexed: number } | null = null;
     this.transaction(() => {
-      // Binnen de lock opnieuw tellen: een gelijktijdige indexrun kan tussen de
-      // controle hierboven en dit punt door gecommit hebben, en dan zou de
-      // server een volledige herbouw doen op grond van een verschil dat niet
-      // meer bestaat.
-      const { chunks, indexed } = tel();
+      // Count again inside the lock: a concurrent index run may have committed
+      // between the check above and this point, and then the server would do a
+      // full rebuild on the basis of a difference that no longer exists.
+      const { chunks, indexed } = count();
       this.setMeta('ftsDirty', '0');
-      if (!vuil && chunks === indexed) return;
+      if (!needsFtsRebuild(dirty, chunks, indexed)) return;
 
       this.db.exec('DELETE FROM chunks_fts');
       this.db.exec(
@@ -466,34 +708,59 @@ export class Store {
          SELECT c.id, c.text, c.heading, p.title
          FROM chunks c JOIN pages p ON p.id = c.page_id`,
       );
-      hersteld = { chunks, indexed };
+      repaired = { chunks, indexed };
     });
 
-    // Buiten de transactie melden: schrijven naar de console terwijl je de
-    // schrijflock vasthoudt houdt een gelijktijdige indexrun onnodig op.
-    const h = hersteld as { chunks: number; indexed: number } | null;
+    // Report outside the transaction: writing to the console while you hold the
+    // write lock holds up a concurrent index run unnecessarily.
+    const h = repaired as { chunks: number; indexed: number } | null;
     if (h) {
       console.warn(
-        `  ℹ️  Trefwoordindex liep uit de pas (${h.indexed} van ${h.chunks} fragmenten); opnieuw opgebouwd.`,
+        `  ℹ️  Keyword index was out of step (${h.indexed} of ${h.chunks} chunks); rebuilt.`,
       );
     }
   }
 
   /**
-   * Telt op bij elke wijziging door welk proces dan ook — de enige manier om te
-   * merken dat een ánder proces (bv. een gelijktijdige push) de index heeft aangepast.
+   * Counts up on every change by whatever process — the only way to notice that
+   * *another* process (e.g. a concurrent push) has modified the index.
    */
   private dataVersion(): number {
     const row = this.prepare('PRAGMA data_version').get() as { data_version: number };
     return row.data_version;
   }
 
-  /** Voert `work` uit in één transactie, zodat half werk nooit blijft staan. */
+  /**
+   * Did anyone outside this connection write since we last looked?
+   *
+   * Measured: `PRAGMA data_version` stands still for our *own* commits (20 of
+   * them: delta 0) and moves for another connection's. On a connection that
+   * writes, every movement is therefore a stranger — the search worker only
+   * reads — and this is the only place in the app where one can be recognized
+   * at all. A reader cannot: its own `data_version` moves for our commits too,
+   * and it coalesces (20 commits with no read in between move it by 1), so a
+   * foreign write that lands in the same window as one of ours is invisible
+   * there. See `cacheDecision`, which resets on this count.
+   *
+   * Called inside the write transaction, so the count and the change it warns
+   * about become visible together.
+   */
+  private lastSeenDataVersion: number | null = null;
+  private noteForeignWrites(): void {
+    const now = this.dataVersion();
+    if (this.lastSeenDataVersion !== null && this.lastSeenDataVersion !== now) {
+      this.setMeta('foreignWrites', String(Number(this.getMeta('foreignWrites') ?? 0) + 1));
+    }
+    this.lastSeenDataVersion = now;
+  }
+
+  /** Runs `work` in one transaction, so half-finished work never stays behind. */
   private transaction<T>(work: () => T): T {
-    // IMMEDIATE pakt de schrijflock meteen: anders ontdekt SQLite het conflict
-    // pas bij de eerste schrijfactie en is upgraden niet meer mogelijk.
+    // IMMEDIATE grabs the write lock right away: otherwise SQLite only discovers
+    // the conflict at the first write and upgrading is no longer possible.
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.noteForeignWrites();
       const result = work();
       this.db.exec('COMMIT');
       return result;
@@ -526,15 +793,15 @@ export class Store {
   }
 
   /**
-   * Wat er over deze pagina is opgeslagen, voor de vraag "moet dit opnieuw?".
-   * `null` = onbekende pagina.
+   * What is stored about this page, for the question "does this have to be done
+   * again?". `null` = unknown page.
    *
-   * `embedModel` hoort erbij en niet alleen de hash: wissel je van embedmodel,
-   * dan zijn de bestaande vectoren onbruikbaar (`loadVectors` filtert ze eruit)
-   * en moet dezelfde inhoud alsnog opnieuw. Zonder dat veld zou een
-   * modelwissel stilzwijgend een index opleveren waarin niets meer te vinden is.
+   * `embedModel` belongs with it and not just the hash: if you switch embed
+   * model, the existing vectors are unusable (`loadVectors` filters them out)
+   * and the same content has to be done again after all. Without that field a
+   * model switch would silently produce an index in which nothing can be found.
    */
-  pageState(sleutel: PaginaSleutel): {
+  pageState(key: PageKey): {
     sourceUpdated: number | null;
     hash: string | null;
     inputHash: string | null;
@@ -543,7 +810,7 @@ export class Store {
     title: string;
     externalId: string | null;
   } | null {
-    const row = this.vindPagina(sleutel);
+    const row = this.findPage(key);
     if (!row) return null;
     return {
       sourceUpdated: row.source_updated,
@@ -557,11 +824,11 @@ export class Store {
   }
 
   /**
-   * De rij die bij deze identiteit hoort. `externalId` gaat vóór: dát is wat de
-   * bron als identiteit bedoelt, en het is het enige dat een hernoeming
-   * overleeft. Zonder id blijft de URL over.
+   * The row belonging to this identity. `externalId` comes first: *that* is
+   * what the source means as the identity, and it is the only thing that
+   * survives a rename. Without an id the URL remains.
    */
-  private vindPagina(sleutel: PaginaSleutel):
+  private findPage(key: PageKey):
     | {
         id: number;
         url: string;
@@ -573,21 +840,14 @@ export class Store {
         external_id: string | null;
       }
     | undefined {
-    const kolommen = 'id, url, title, source_updated, content_hash, input_hash, embed_model, external_id';
-    if (sleutel.externalId) {
-      const opId = this
-        .prepare(`SELECT ${kolommen} FROM pages WHERE source = ? AND external_id = ?`)
-        .get(sleutel.source, sleutel.externalId) as never;
-      if (opId) return opId;
+    for (const { sql, params } of pageQueries(key)) {
+      const row = this.prepare(sql).get(...params) as never;
+      if (row) return row;
     }
-    if (!sleutel.url) return undefined;
-    // Alleen een rij zonder id mag bij een eerste upload de oude URL-identiteit inruilen.
-    const legacy = sleutel.externalId ? ' AND external_id IS NULL' : '';
-    return this.prepare(`SELECT ${kolommen} FROM pages WHERE source = ? AND url = ?${legacy} ORDER BY id LIMIT 1`)
-      .get(sleutel.source, sleutel.url) as never;
+    return undefined;
   }
 
-  /** Vervangt pagina + al haar fragmenten atomair. */
+  /** Replaces a page plus all of its chunks atomically. */
   upsertPage(
     page: {
       url: string;
@@ -595,21 +855,21 @@ export class Store {
       title: string;
       description: string;
       language: string | null;
-      /** Met welk embedmodel `embeddings` gemaakt is; zie de kolomtoelichting. */
+      /** Which embed model `embeddings` was made with; see the column comment. */
       embedModel?: string;
-      /** Wat de bron zegt over de laatste wijziging; `null` als hij niets zegt. */
+      /** What the source says about the last change; `null` when it says nothing. */
       sourceUpdated?: number | null;
-      /** Zie de kolomtoelichting: hiermee wordt hervatten en vervangen beslist. */
+      /** See the column comment: this decides resuming and replacing. */
       contentHash?: string | null;
       inputHash?: string | null;
-      /** De id die de bron aan dit item geeft; de identiteit binnen die bron. */
+      /** The id the source gives this item; the identity within that source. */
       externalId?: string | null;
     },
     chunks: Chunk[],
     embeddings: Float32Array[],
   ): void {
     this.transaction(() => {
-      const existing = this.vindPagina({
+      const existing = this.findPage({
         source: page.source,
         url: page.url,
         externalId: page.externalId ?? null,
@@ -634,15 +894,15 @@ export class Store {
       const insertFts = this.hasFts
         ? this.prepare('INSERT INTO chunks_fts(rowid, text, heading, title) VALUES(?, ?, ?, ?)')
         : null;
-      // Zonder FTS5 schrijven we geen trefwoordrijen, dus de index loopt achter.
-      this.markeerFtsVuil();
+      // Without FTS5 we write no keyword rows, so the index lags behind.
+      this.markFtsDirty();
 
       chunks.forEach((chunk, i) => {
         const vec = embeddings[i];
-        // Alleen het eigen deel van de buffer: een Float32Array kan een view op
-        // een groter geheel zijn, en dan zou hier de verkeerde dimensie landen.
+        // Only its own part of the buffer: a Float32Array can be a view on a
+        // larger whole, and then the wrong dimension would land here.
         const blob = vec
-          ? naarBlob(vec)
+          ? toBlob(vec)
           : null;
         const info = insertChunk.run(
           pageId,
@@ -659,9 +919,9 @@ export class Store {
   }
 
   private removeChunksOfPage(pageId: number): void {
-    // Zonder FTS5 blijven de trefwoordrijen staan en wijzen ze straks naar
-    // rowids die niet meer bestaan.
-    this.markeerFtsVuil();
+    // Without FTS5 the keyword rows stay behind and will soon point at rowids
+    // that no longer exist.
+    this.markFtsDirty();
     if (this.hasFts) {
       const ids = this.prepare('SELECT id FROM chunks WHERE page_id = ?').all(pageId) as {
         id: number;
@@ -672,20 +932,55 @@ export class Store {
     this.prepare('DELETE FROM chunks WHERE page_id = ?').run(pageId);
   }
 
-  /** Hoeveel pagina's er onder deze bron in de index staan. */
+  /** How many pages this source has in the index. */
   countPages(source: string): number {
     return (
       this.prepare('SELECT COUNT(*) n FROM pages WHERE source = ?').get(source) as { n: number }
     ).n;
   }
 
-  /** Verwijdert expliciet een hele bron; een onvolledige upload is nooit een verwijderopdracht. */
+  /**
+   * Explicitly removes a whole source; an incomplete upload is never a delete
+   * instruction.
+   *
+   * In batches, and that is not tidiness. It used to be one transaction over
+   * every page of the source, with a `meta` rewrite per page through
+   * `recordChange`. Measured on 20,000 pages / 80,000 chunks: 1413 ms with the
+   * write lock held from beginning to end and 54 MiB of WAL that could not be
+   * checkpointed before the commit, against 605 ms and 5.4 MiB in batches of
+   * 256 — with the lock handed back 78 times, so a question or an upload waits
+   * one batch and not a whole source. Both figures grow with the source; only
+   * the first one does so in the WAL. See `PAGES_PER_REMOVE_BATCH`.
+   *
+   * The revision bump per page went with it: 20,000 `meta` rewrites became 78,
+   * because the revision only has to move forward.
+   *
+   * The price is that removing is no longer one atomic act: a crash halfway
+   * leaves the rest of the source behind. That is recoverable and invisible —
+   * the next start prunes it again — whereas a write lock held for the length
+   * of a whole source is neither.
+   */
   removeSource(source: string): number {
-    return this.transaction(() => {
-      const rows = this.prepare('SELECT id FROM pages WHERE source = ?').all(source) as { id: number }[];
-      for (const { id } of rows) this.deletePage(id);
-      return rows.length;
-    });
+    // The list is taken once, like it used to be, so the returned count is the
+    // number of pages this source had when the removal started. `src/app.ts`
+    // prints that per source.
+    const ids = (this.prepare('SELECT id FROM pages WHERE source = ?').all(source) as { id: number }[])
+      .map((row) => row.id);
+    for (let from = 0; from < ids.length; from += PAGES_PER_REMOVE_BATCH) {
+      const batch = ids.slice(from, from + PAGES_PER_REMOVE_BATCH);
+      this.transaction(() => {
+        // One bump for the whole batch: the revision only has to move forward,
+        // and rewriting the `meta` row per page was the second half of the
+        // cost. Every page does get its own `vector_changes` row.
+        const revision = this.bumpRevision();
+        for (const id of batch) {
+          this.removeChunksOfPage(id);
+          this.prepare('DELETE FROM pages WHERE id = ?').run(id);
+          this.markChanged(id, revision);
+        }
+      });
+    }
+    return ids.length;
   }
 
   private deletePage(id: number): void {
@@ -694,29 +989,29 @@ export class Store {
     this.recordChange(id);
   }
 
-  removePage(key: PaginaSleutel): boolean {
+  removePage(key: PageKey): boolean {
     return this.transaction(() => {
-      const row = this.vindPagina(key);
+      const row = this.findPage(key);
       if (!row) return false;
       this.deletePage(row.id);
       return true;
     });
   }
 
-  /** Een verhuizing of nieuwe datum verandert geen embedding. */
-  updatePageMetadata(key: PaginaSleutel, url: string, updated: number | null, inputHash?: string): boolean {
+  /** A move or a new date changes no embedding. */
+  updatePageMetadata(key: PageKey, url: string, updated: number | null, inputHash?: string): boolean {
     return this.transaction(() => {
-      const row = this.vindPagina(key);
+      const row = this.findPage(key);
       if (!row) return false;
       const changed = row.url !== url || row.source_updated !== updated || row.external_id !== key.externalId;
       if (!changed) {
         if (inputHash && row.input_hash !== inputHash) {
           this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
-          // Wél markeren, ook al verandert er geen vector: zonder deze bump
-          // schuift `data_version` op terwijl `vectorRevision` gelijk blijft,
-          // en dát leest de zoekworker als "een vreemde schreef" — waarop hij
-          // de héle vectorcache weggooit. Bij een hervat-run over duizenden
-          // ongewijzigde items gebeurt dat per commit.
+          // Do mark it, even though no vector changes: without this bump
+          // `data_version` moves up while `vectorRevision` stays the same, and
+          // the search worker reads *that* as "a stranger wrote" — upon which it
+          // throws away the whole vector cache. On a resumed run over thousands
+          // of unchanged items that happens per commit.
           this.bumpRevision();
         }
         return false;
@@ -724,42 +1019,39 @@ export class Store {
       if (row.url !== url) {
         const chunks = this.prepare('SELECT id, anchor_url FROM chunks WHERE page_id=?').all(row.id) as { id: number; anchor_url: string }[];
         const update = this.prepare('UPDATE chunks SET anchor_url=? WHERE id=?');
-        for (const chunk of chunks) {
-          const suffix = chunk.anchor_url.startsWith(row.url) ? chunk.anchor_url.slice(row.url.length) : '';
-          update.run(url + suffix, chunk.id);
-        }
+        for (const chunk of chunks) update.run(rewriteAnchor(row.url, url, chunk.anchor_url), chunk.id);
       }
       this.prepare('UPDATE pages SET url=?, source_updated=?, external_id=?, fetched_at=? WHERE id=?')
         .run(url, updated, key.externalId ?? row.external_id, Date.now(), row.id);
       if (inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
-      // Alleen de anchor-URL's van de fragmenten kunnen hier veranderd zijn; de
-      // vectoren niet. `recordChange` zou die pagina uit de cache gooien, en dat
-      // is precies wat deze functie goedkoop wil houden.
+      // Only the anchor URLs of the chunks can have changed here; the vectors
+      // cannot. `recordChange` would throw that page out of the cache, and that
+      // is exactly what this function wants to keep cheap.
       if (row.url !== url) this.recordChange(row.id);
       else this.bumpRevision();
       return true;
     });
   }
 
-  /** Alleen vectoren van dit item en dit model; een gewijzigde titel verandert de sleutel. */
-  reusableEmbeddings(key: PaginaSleutel, model: string): Map<string, Float32Array> {
-    const page = this.vindPagina(key);
+  /** Only vectors from this item and this model; a changed title changes the key. */
+  reusableEmbeddings(key: PageKey, model: string): Map<string, Float32Array> {
+    const page = this.findPage(key);
     if (!page || page.embed_model !== model) return new Map();
     const rows = this.prepare('SELECT heading,text,embedding FROM chunks WHERE page_id=? AND embedding IS NOT NULL')
       .all(page.id) as { heading: string; text: string; embedding: Uint8Array }[];
     return new Map(rows.map((row) => [embeddableText({ pageTitle: page.title, heading: row.heading, text: row.text }),
-      naarVector(row.embedding)]));
+      toVector(row.embedding)]));
   }
 
   /**
-   * De bronnen zoals ze in de config staan, in configvolgorde. Alles wat een
-   * bronnaam toont hoort hier langs.
+   * The sources as they are in the config, in config order. Everything that
+   * shows a source name should pass through here.
    *
-   * Er is geen laag meer onder deze: de app crawlt niet, dus er bestaat geen
-   * "titel die de crawl zag" om overheen te leggen. Dat hele mechanisme
-   * (`meta`-sleutel `siteTitle:`, de override-map, de voorrangsregeling) is
-   * verdwenen met het crawlen. Een titel bijstellen in de config werkt daarmee
-   * meteen bij de eerstvolgende start.
+   * There is no layer underneath this any more: the app does not crawl, so
+   * there is no "title the crawl saw" to lay over it. That whole mechanism (the
+   * `meta` key `siteTitle:`, the override map, the precedence rules) has
+   * disappeared along with crawling. Adjusting a title in the config therefore
+   * takes effect right at the next start.
    */
   private declared: { id: string; title: string }[] = [];
 
@@ -768,12 +1060,12 @@ export class Store {
     this.statsCache = null;
   }
 
-  /** Wat de bezoeker leest. Een onbekende id valt terug op de id zelf. */
+  /** What the visitor reads. An unknown id falls back to the id itself. */
   sourceTitle(id: string): string {
     return this.declared.find((s) => s.id === id)?.title ?? id;
   }
 
-  /** Welke bron-id's er daadwerkelijk pagina's in de index hebben. */
+  /** Which source ids actually have pages in the index. */
   sourceIds(): string[] {
     return (
       this.prepare('SELECT DISTINCT source FROM pages ORDER BY source').all() as {
@@ -783,34 +1075,34 @@ export class Store {
   }
 
   /**
-   * Gooit alles weg van bronnen die niet meer in de config staan. Dit is de
-   * enige plek die een hele bron wist, dus hij geeft terug wát er weg is en
-   * niet alleen hoeveel — het aantal alleen is niet te onderscheiden van een
-   * bron die je zelf net hebt weggehaald.
+   * Throws away everything of sources that are no longer in the config. This is
+   * the only place that erases a whole source, so it returns *what* is gone and
+   * not just how much — the count alone is indistinguishable from a source you
+   * just removed yourself.
    */
   pruneSourcesExcept(sources: Set<string>): { source: string; pages: number }[] {
-    const onbekend = this.sourceIds().filter((id) => !sources.has(id));
-    return onbekend.map((source) => ({ source, pages: this.removeSource(source) }));
+    const unknown = this.sourceIds().filter((id) => !sources.has(id));
+    return unknown.map((source) => ({ source, pages: this.removeSource(source) }));
   }
 
   /**
-   * Wat er in de index zit, per bron uitgesplitst. Voor de statistiekpagina.
+   * What is in the index, broken down per source. For the statistics page.
    *
-   * Bewust géén onderdeel van `stats()`: die wordt elke 15 seconden door elke
-   * open tab opgevraagd, en deze telling loopt over de fragmenten. Op 800.000
-   * fragmenten is dat honderden milliseconden — prima als iemand er expliciet
-   * om vraagt, niet als achtergrondgeruis.
+   * Deliberately not part of `stats()`: that is requested every 15 seconds by
+   * every open tab, and this count runs over the chunks. On 800,000 chunks that
+   * is hundreds of milliseconds — fine when someone explicitly asks for it, not
+   * as background noise.
    */
   detailedStats(): SourceStats[] {
-    const rijen = this
+    const rows = this
       .prepare(
         `SELECT p.source,
                 COUNT(DISTINCT p.id)   AS pages,
                 COUNT(c.id)            AS chunks,
-                MIN(p.source_updated)  AS oudste,
-                MAX(p.source_updated)  AS nieuwste,
-                COUNT(DISTINCT CASE WHEN p.source_updated IS NULL THEN p.id END) AS zonderDatum,
-                MAX(p.fetched_at)      AS laatstGeupload
+                MIN(p.source_updated)  AS oldest,
+                MAX(p.source_updated)  AS newest,
+                COUNT(DISTINCT CASE WHEN p.source_updated IS NULL THEN p.id END) AS withoutDate,
+                MAX(p.fetched_at)      AS lastUploaded
          FROM pages p LEFT JOIN chunks c ON c.page_id = p.id
          GROUP BY p.source`,
       )
@@ -818,24 +1110,24 @@ export class Store {
       source: string;
       pages: number;
       chunks: number;
-      oudste: number | null;
-      nieuwste: number | null;
-      zonderDatum: number;
-      laatstGeupload: number | null;
+      oldest: number | null;
+      newest: number | null;
+      withoutDate: number;
+      lastUploaded: number | null;
     }[];
 
-    const perBron = new Map(rijen.map((r) => [r.source, r]));
-    // Uit de config, zodat een bron die nog leeg is ook op de pagina staat —
-    // dezelfde reden als bij `stats()`. Een bron die wél rijen heeft maar niet
-    // meer in de config staat zou onzichtbaar zijn, en dat is precies het geval
-    // dat je wilt zien: hij verdwijnt bij de volgende start.
-    // Eén vorm voor beide gevallen; de deling stond er anders twee keer, en dat
-    // is precies het soort regel dat bij de volgende wijziging uiteenloopt.
-    const rij = (
+    const perSource = new Map(rows.map((r) => [r.source, r]));
+    // From the config, so that a source that is still empty is on the page too
+    // — the same reason as with `stats()`. A source that does have rows but is
+    // no longer in the config would be invisible, and that is exactly the case
+    // you want to see: it disappears at the next start.
+    // One shape for both cases; otherwise the division was in there twice, and
+    // that is exactly the kind of line that diverges at the next change.
+    const toRow = (
       id: string,
       title: string,
       inConfig: boolean,
-      r: (typeof rijen)[number] | undefined,
+      r: (typeof rows)[number] | undefined,
     ): SourceStats => ({
       id,
       title,
@@ -843,19 +1135,19 @@ export class Store {
       pages: r?.pages ?? 0,
       chunks: r?.chunks ?? 0,
       chunksPerPage: r && r.pages ? r.chunks / r.pages : 0,
-      oldestUpdate: r?.oudste ?? null,
-      newestUpdate: r?.nieuwste ?? null,
-      withoutDate: r?.zonderDatum ?? 0,
-      lastUpload: r?.laatstGeupload ?? null,
+      oldestUpdate: r?.oldest ?? null,
+      newestUpdate: r?.newest ?? null,
+      withoutDate: r?.withoutDate ?? 0,
+      lastUpload: r?.lastUploaded ?? null,
     });
 
-    const uit: SourceStats[] = this.declared.map((d) => {
-      const r = perBron.get(d.id);
-      perBron.delete(d.id);
-      return rij(d.id, d.title, true, r);
+    const out: SourceStats[] = this.declared.map((d) => {
+      const r = perSource.get(d.id);
+      perSource.delete(d.id);
+      return toRow(d.id, d.title, true, r);
     });
-    for (const r of perBron.values()) uit.push(rij(r.source, r.source, false, r));
-    return uit;
+    for (const r of perSource.values()) out.push(toRow(r.source, r.source, false, r));
+    return out;
   }
 
   stats(): IndexStats {
@@ -863,7 +1155,7 @@ export class Store {
     if (this.statsCache?.version === version) return this.statsCache.value;
     const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
     const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
-    const perBron = new Map(
+    const perSource = new Map(
       (
         this.prepare('SELECT source, COUNT(*) n FROM pages GROUP BY source').all() as {
           source: string;
@@ -871,13 +1163,13 @@ export class Store {
         }[]
       ).map((r) => [r.source, r.n]),
     );
-    // Uit de config en niet uit `pages`: een bron waar nog niets in staat moet
-    // zichtbaar zijn, want dat is precies de bron waar je als eerste naartoe
-    // pusht. Stond hij niet in deze lijst, dan koos je hem nergens.
+    // From the config and not from `pages`: a source with nothing in it yet must
+    // be visible, because that is exactly the source you push to first. If it
+    // were not in this list, you could not pick it anywhere.
     const sources = this.declared.map((s) => ({
       id: s.id,
       title: s.title,
-      pages: perBron.get(s.id) ?? 0,
+      pages: perSource.get(s.id) ?? 0,
     }));
     const last = this.prepare('SELECT MAX(fetched_at) AS last FROM pages').get()!.last;
     const models = this.prepare("SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != ''").all() as { model: string }[];
@@ -892,7 +1184,7 @@ export class Store {
     return value;
   }
 
-  /** BM25-kandidaten; lagere score = betere match, dus we draaien het teken om. */
+  /** BM25 candidates; a lower score = a better match, so we flip the sign. */
   keywordSearch(
     question: string,
     limit: number,
@@ -902,13 +1194,14 @@ export class Store {
     const query = toFtsQuery(question);
     if (!query) return [];
     try {
-      // De twee joins zijn er alléén om op bron te kunnen filteren, en kosten
-      // per treffer twee indexopzoekingen. Zonder filter waren ze pure
-      // overhead: op 800.000 fragmenten duurde één zoekopdracht daarmee 6,3
-      // seconden, waarvan het overgrote deel joins die niets deden.
+      // The two joins are there only to be able to filter on source, and cost
+      // two index lookups per hit. Without a filter they were pure overhead: on
+      // 800,000 chunks one search took 6.3 seconds because of them, the vast
+      // majority of which was joins that did nothing.
       //
-      // Het filter blijft ín de query en niet erachter, om dezelfde reden als
-      // bij `vectorSearch`: `LIMIT` zou anders op de ongefilterde lijst slaan.
+      // The filter stays inside the query and not behind it, for the same reason
+      // as with `vectorSearch`: `LIMIT` would otherwise apply to the unfiltered
+      // list.
       const sql = sources
         ? `SELECT f.rowid AS id, bm25(chunks_fts, 1.0, 2.0, 1.5) AS score
            FROM chunks_fts f
@@ -925,25 +1218,31 @@ export class Store {
       }[];
       return rows.map((r) => ({ id: r.id, score: -r.score }));
     } catch (err) {
-      // Een onparseerbare FTS-query is gebruikersinvoer, geen storing. Alles
-      // anders (lock, corruptie, I/O) mag niet stil naar vector-only degraderen.
+      // An unparseable FTS query is user input, not a failure. Everything else
+      // (lock, corruption, I/O) must not silently degrade to vector-only.
       if (/fts5|syntax error/i.test((err as Error).message)) return [];
       throw err;
     }
   }
 
-  /** Bronfilter vóór vector-I/O; LRU begrenst de matrices, grote pagina's streamen. */
+  /** Source filter before vector I/O; LRU bounds the matrices, large pages stream. */
   private *loadVectors(model: string, sources: Set<string> | null, cancelled: () => boolean): Generator<VectorBlock> {
     const check = () => { if (cancelled()) throw new DOMException('Search cancelled', 'AbortError'); };
     check();
     if (sources && !sources.size) return;
     const dataVersion = this.dataVersion();
     const revision = Number(this.getMeta('vectorRevision') ?? 0);
+    // Published by whichever connection writes; see `noteForeignWrites`. A
+    // reader cannot see a stranger by itself once one of our own writes lands
+    // in the same window.
+    const foreignWrites = Number(this.getMeta('foreignWrites') ?? 0);
     let cache = this.vectorCache;
-    if (!cache || cache.model !== model || revision < cache.revision ||
-      (cache.dataVersion !== dataVersion && cache.revision === revision)) {
-      cache = this.vectorCache = { model, revision, dataVersion, pages: new Map(), bytes: 0 };
-    } else if (revision !== cache.revision) {
+    const decision = cacheDecision(cache, model, revision, dataVersion, foreignWrites);
+    // `|| !cache` is there for the type check: with an empty cache
+    // `cacheDecision` always returns 'reset', but `tsc` does not know that.
+    if (decision === 'reset' || !cache) {
+      cache = this.vectorCache = { model, revision, dataVersion, foreignWrites, pages: new Map(), bytes: 0 };
+    } else if (decision === 'invalidate') {
       for (const row of this.prepare('SELECT page_id FROM vector_changes WHERE revision > ?').iterate(cache.revision)) {
         check();
         const id = Number(row.page_id);
@@ -953,23 +1252,23 @@ export class Store {
       cache.revision = revision;
       cache.dataVersion = dataVersion;
     }
-    // Vol is klaar: níét evicteren om ruimte te maken.
+    // Full is full: do *not* evict to make room.
     //
-    // De scan hieronder loopt élke zoekactie in `ORDER BY id`, en dat is het
-    // pessimale geval voor LRU. Gemeten met een cache die precies de helft van
-    // de pagina's kon houden: 5% hitrate in plaats van 50%, omdat elke miss
-    // precies de pagina wegwierp die een paar stappen later weer aan de beurt
-    // was. Op schaal (3,3 GB vectoren tegen `vectorCacheMiB: 512`) betekende
-    // dat elke vraag een volledige koude scan, plús de retentie en GC-druk van
-    // een halve gigabyte die niets opleverde.
+    // The scan below runs on every search in `ORDER BY id`, and that is the
+    // worst case for LRU. Measured with a cache that could hold exactly half of
+    // the pages: a 5% hit rate instead of 50%, because every miss threw away
+    // exactly the page that was due again a few steps later. At scale (3.3 GB
+    // of vectors against `vectorCacheMiB: 512`) that meant a full cold scan for
+    // every question, plus the retention and GC pressure of half a gigabyte
+    // that yielded nothing.
     //
-    // Door te behouden wat er staat blijft de kop van de scan permanent
-    // resident en scoort die élke vraag. Ruimte komt vrij via de
-    // revisie-invalidatie hierboven; dát is het enige dat inhoudelijk hoort te
-    // evicteren.
+    // By keeping what is there, the head of the scan stays permanently resident
+    // and scores on *every* question. Room comes free via the revision
+    // invalidation above; that is the only thing that should evict on
+    // substantive grounds.
     const save = (id: number, blocks: VectorBlock[], bytes: number) => {
-      if (bytes && cache!.bytes + bytes <= this.maxVectorCacheBytes) {
-        cache!.pages.set(id, { blocks, bytes }); cache!.bytes += bytes;
+      if (mayCache(cache.bytes, bytes, this.maxVectorCacheBytes)) {
+        cache.pages.set(id, { blocks, bytes }); cache.bytes += bytes;
       }
     };
     const read = function* (this: Store, ids: number[]): Generator<VectorBlock> {
@@ -981,16 +1280,15 @@ export class Store {
       const block = (): VectorBlock => {
         const matrix = new Float32Array(rows.length * dim);
         const chunkIds = new Float64Array(rows.length);
-        let radiusSquared = 0;
+        // No radius any more: it fed the block bound in `topKFromBlocks`, which
+        // pruned nothing, and computing it was a second full pass over every
+        // vector — 31.8 ms per cold load of 100,000 rows at 512 dimensions.
         rows.forEach((row, i) => {
           check();
-          const vec = naarVector(row.embedding);
-          matrix.set(vec, i * dim); chunkIds[i] = row.id;
-          let distance = 0;
-          for (let d = 0; d < dim; d++) distance += (vec[d]! - matrix[d]!) ** 2;
-          radiusSquared = Math.max(radiusSquared, distance);
+          matrix.set(toVector(row.embedding), i * dim);
+          chunkIds[i] = row.id;
         });
-        const value = { ids: chunkIds, matrix, dim, radius: Math.sqrt(radiusSquared) };
+        const value = { ids: chunkIds, matrix, dim };
         bytes += matrix.byteLength + chunkIds.byteLength;
         if (bytes > pageBudget) { retain = false; blocks = []; }
         if (retain) blocks.push(value);
@@ -1020,11 +1318,11 @@ export class Store {
       const id = Number(row.id);
       const hit = cache.pages.get(id);
       if (hit) {
-        // Eerst eerdere ID's afhandelen: gelijke scores houden een stabiele volgorde.
+        // Handle earlier ids first: equal scores keep a stable order.
         if (pending.length) { yield* read(pending); pending.length = 0; }
-        // Niet herordenen: de volgorde ís de scanvolgorde, en bij een
-        // sequentiële scan maakt LRU-herordening de cache waardeloos (zie
-        // `save`). De Map blijft dus staan zoals hij gevuld is.
+        // Do not reorder: the order *is* the scan order, and on a sequential
+        // scan LRU reordering makes the cache worthless (see `save`). The Map
+        // therefore stays as it was filled.
         yield* hit.blocks;
       } else {
         pending.push(id);
@@ -1034,49 +1332,16 @@ export class Store {
     if (pending.length) yield* read(pending);
   }
 
-  /** Top-K zonder volledige sortering. De server voert dit in zijn zoekworker uit. */
+  /** Top-K without a full sort. The server runs this in its search worker. */
   vectorSearch(query: Float32Array, limit: number, model = '', sources: Set<string> | null = null,
     cancelled: () => boolean = () => false): { id: number; score: number }[] {
     if (limit <= 0) return [];
-    const pages = this.loadVectors(model, sources, cancelled);
-    let queryNormSquared = 0;
-    for (const value of query) queryNormSquared += value * value;
-    const queryNorm = Math.sqrt(queryNormSquared);
-    const ids = new Float64Array(limit);
-    const scores = new Float64Array(limit).fill(-Infinity);
-    let filled = 0;
-    for (const page of pages) {
+    return topKFromBlocks(query, this.loadVectors(model, sources, cancelled), limit, () => {
       if (cancelled()) throw new DOMException('Search cancelled', 'AbortError');
-      if (page.dim !== query.length) continue;
-      if (filled === limit) {
-        let centerDot = 0;
-        for (let d = 0; d < page.dim; d++) centerDot += page.matrix[d]! * query[d]!;
-        const reach = page.radius * queryNorm;
-        // Cauchy-Schwarz geeft een bovengrens op iedere vector in dit blok.
-        // Marge voor afronding, behalve bij exact identieke vectoren (radius=0).
-        const upper = centerDot + reach + (page.radius === 0 ? 0 : 1e-6 * (1 + Math.abs(centerDot) + reach));
-        if (upper <= scores[filled - 1]!) continue;
-      }
-      for (let i = 0; i < page.ids.length; i++) {
-        let dot = 0;
-        const offset = i * page.dim;
-        for (let d = 0; d < page.dim; d++) dot += page.matrix[offset + d]! * query[d]!;
-        if (filled === limit && dot <= scores[filled - 1]!) continue;
-        let pos = Math.min(filled, limit - 1);
-        while (pos > 0 && scores[pos - 1]! < dot) {
-          scores[pos] = scores[pos - 1]!;
-          ids[pos] = ids[pos - 1]!;
-          pos--;
-        }
-        scores[pos] = dot;
-        ids[pos] = page.ids[i]!;
-        if (filled < limit) filled++;
-      }
-    }
-    return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
+    });
   }
 
-  /** Eén SQLite-snapshot voorkomt dat een upload kandidaat-id's tussendoor vervangt. */
+  /** One SQLite snapshot prevents an upload from replacing candidate ids in between. */
   searchCandidates(question: string, vector: Float32Array | null, limit: number, model: string,
     sources: Set<string> | null, signal?: AbortSignal, cancelled?: () => boolean) {
     this.db.exec('BEGIN');
@@ -1088,6 +1353,49 @@ export class Store {
     } finally {
       this.db.exec('COMMIT');
     }
+  }
+
+  /**
+   * One page as a whole: all chunks in order, plus the metadata.
+   *
+   * For `get_page` in the MCP server. Search yields chunks, and an agent that
+   * has found the right page sometimes wants to read *all* of it — a procedure
+   * whose steps run across a chunk boundary, a table of which it saw only a
+   * part.
+   *
+   * The chunks overlap (`chunk.overlapChars`), so gluing them together repeats
+   * sentences. The deduplication deliberately does *not* happen here: this
+   * delivers the rows as they are, and whoever joins them decides what happens
+   * to the overlap. That keeps this method usable for something other than text
+   * as well.
+   */
+  pageWithChunks(pageId: number): {
+    pageId: number;
+    url: string;
+    title: string;
+    source: string;
+    sourceTitle: string;
+    sourceUpdated: number | null;
+    chunks: { heading: string; text: string }[];
+  } | null {
+    const page = this.prepare(
+      'SELECT id, url, title, source, source_updated FROM pages WHERE id = ?',
+    ).get(pageId) as
+      | { id: number; url: string; title: string; source: string; source_updated: number | null }
+      | undefined;
+    if (!page) return null;
+    const chunks = this.prepare(
+      'SELECT heading, text FROM chunks WHERE page_id = ? ORDER BY ordinal, id',
+    ).all(pageId) as { heading: string; text: string }[];
+    return {
+      pageId: page.id,
+      url: page.url,
+      title: page.title,
+      source: page.source,
+      sourceTitle: this.sourceTitle(page.source),
+      sourceUpdated: page.source_updated,
+      chunks,
+    };
   }
 
   getChunks(ids: number[]): Map<number, StoredChunk> {

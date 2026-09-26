@@ -1,16 +1,16 @@
 /**
- * Wat elke testsuite nodig heeft. Stond in vijf kopieën (`run`), drie (`listen`
- * en `close`) en drie (de nagemaakte modelserver), en dan lopen ze uiteen: de
- * ene suite kreeg een annuleerbare stub, de andere niet.
+ * What every test suite needs. This lived in five copies (`run`), three
+ * (`listen` and `close`) and three (the fake model server), and copies drift:
+ * one suite got a cancellable stub, another did not.
  *
- * De databases blijven bewust per suite: testdata hoort in tmp en gescheiden.
- * Alleen het gereedschap eromheen is gedeeld.
+ * The databases deliberately stay per suite: test data belongs in tmp and
+ * belongs apart. Only the tooling around it is shared.
  */
 import http from 'node:http';
 
 export type Check = (name: string, ok: boolean, detail?: string) => void;
 
-/** Eén test: gooit hij, dan is dat een gefaalde check en geen gevallen suite. */
+/** One test: if it throws, that is a failed check and not a fallen suite. */
 export function runner(check: Check) {
   return async (name: string, fn: () => void | Promise<void>): Promise<void> => {
     try { await fn(); check(name, true); }
@@ -28,19 +28,19 @@ export async function close(server: http.Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-export interface FakeModelOpties {
-  /** Vertraging per antwoord, voor annulerings- en deadlinetests. */
-  traagMs?: number;
-  /** Levert deze tekst een HTTP 400 op? Voor het splitsen van embed-batches. */
-  giftig?: (text: string) => boolean;
+export interface FakeModelOptions {
+  /** Delay per response, for cancellation and deadline tests. */
+  slowMs?: number;
+  /** Does this text produce an HTTP 400? For splitting embed batches. */
+  poisonous?: (text: string) => boolean;
 }
 
 /**
- * Een OpenAI-compatibele modelserver die genoeg doet om de app te laten
- * draaien: `/v1/models` en `/v1/embeddings` met vectoren die op index
- * sorteerbaar zijn, zodat een test kan controleren dat de koppeling klopt.
+ * An OpenAI-compatible model server that does just enough to run the app:
+ * `/v1/models` and `/v1/embeddings` with vectors that sort by index, so a test
+ * can verify that the wiring is right.
  */
-export function fakeModel(opties: FakeModelOpties = {}): http.Server {
+export function fakeModel(options: FakeModelOptions = {}): http.Server {
   return http.createServer((req, res) => {
     const url = req.url ?? '';
     res.setHeader('content-type', 'application/json');
@@ -52,15 +52,15 @@ export function fakeModel(opties: FakeModelOpties = {}): http.Server {
     req.on('end', () => {
       const parsed = JSON.parse(body || '{}') as { input?: string[] };
       const input = parsed.input ?? [];
-      if (opties.giftig && input.some(opties.giftig)) {
+      if (options.poisonous && input.some(options.poisonous)) {
         res.statusCode = 400;
         return void res.end(JSON.stringify({ error: { message: 'input too long' } }));
       }
-      const antwoord = () => res.end(JSON.stringify({
+      const respond = () => res.end(JSON.stringify({
         data: input.map((text, index) => ({ index, embedding: [text.length % 7, 1, 0] })),
       }));
-      if (opties.traagMs) setTimeout(antwoord, opties.traagMs);
-      else antwoord();
+      if (options.slowMs) setTimeout(respond, options.slowMs);
+      else respond();
     });
   });
 }

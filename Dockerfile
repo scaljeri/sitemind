@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 #
-# SiteMind ontvangt inhoud, hij haalt hem niet op.
+# SiteMind receives content, it does not fetch it.
 #
-# De app haalt zelf geen inhoud op. Wat erin staat komt binnen via
-# `POST /api/upload/<bron>`, van een script op je laptop of uit een cronjob:
+# The app fetches no content itself. What is in it arrives through
+# `POST /api/upload/<source>`, from a script on your laptop or from a cron job:
 #
 #   docker build -t sitemind .
 #   docker run -p 4173:4173 \
@@ -13,88 +13,95 @@
 #     -e SITEMIND_ACCESS_TOKEN=… \
 #     sitemind
 #
-# Drie dingen die je moet weten voordat je dit draait.
+# If you want the MCP side as well (the index as a tool for an AI client), add
+# `-e SITEMIND_MCP_TOKEN=…`; with `-e SITEMIND_MCP_PORT=8000 -p 8000:8000`,
+# `/mcp` and `/api/upload/*` both move to that second port, so you can shield
+# them separately. See docs/MCP.md.
 #
-# 1. `/data` MOET een volume zijn. Er wordt geen index meer in het image
-#    gebakken — dat kán ook niet, want de app kan zelf niets ophalen.
-#    Zonder volume gooit elke herstart je index weg en moet alles opnieuw
-#    gepusht worden. Het zijn drie bestanden: index.db, index.db-wal en
-#    index.db-shm. Het pad staat bewust búiten /app en komt via
-#    `SITEMIND_DB_PATH` binnen, niet via de config: in Kubernetes is dat één
-#    volumeMount op /data in de deployment, zonder een eigen configbestand
-#    de container in te hoeven brengen.
+# Three things you need to know before you run this.
 #
-# 2. Zonder `SITEMIND_ACCESS_TOKEN` bestáán de upload-routes niet. Dat is met
-#    opzet: dit is het enige schrijfpad, en het schrijft in de index die alle
-#    bezoekers lezen. Er staat hier daarom géén lege standaardwaarde — dan zou
-#    "vergeten te zetten" niet te onderscheiden zijn van "bewust uit".
+# 1. `/data` MUST be a volume. No index is baked into the image any more — and it
+#    could not be, because the app cannot fetch anything itself. Without a volume
+#    every restart throws your index away and everything has to be pushed again.
+#    It is three files: index.db, index.db-wal and index.db-shm. The path sits
+#    deliberately outside /app and arrives through `SITEMIND_DB_PATH`, not
+#    through the config: in Kubernetes that is one volumeMount on /data in the
+#    deployment, without having to get a config file of your own into the
+#    container.
 #
-# 3. Ook met een gevulde index moet *de vraag zelf* geëmbed worden voordat er
-#    gezocht kan worden; die moet immers in dezelfde vectorruimte belanden als
-#    de fragmenten. Wijs `SITEMIND_EMBED_HOST` dus naar een embed-endpoint.
-#    Doe je dat niet, dan kan het nog steeds ("embed": null in de config), maar
-#    dan valt zoeken terug op alleen trefwoorden en verlies je precies het
-#    vermogen om een pagina te vinden waarvan de woorden niet in de vraag staan.
-#    De app zegt dat bij het opstarten hardop.
+# 2. Without `SITEMIND_ACCESS_TOKEN` the upload routes do not exist. That is
+#    deliberate: this is the only write path, and it writes into the index that
+#    every visitor reads. So there is no empty default value here — that would
+#    make "forgot to set it" indistinguishable from "deliberately off".
 #
-# In Kubernetes: één replica op een ReadWriteOnce-PVC (SQLite met WAL verdraagt
-# precies één schrijver; twee pods op één volume is geen schaalvergroting maar
-# corruptie), en `fsGroup: 10001` zodat de sitemind-gebruiker in het volume mag
-# schrijven.
+# 3. Even with a populated index, *the question itself* has to be embedded before
+#    anything can be searched; after all it has to land in the same vector space
+#    as the chunks. So point `SITEMIND_EMBED_HOST` at an embedding endpoint. If
+#    you do not, it still works ("embed": null in the config), but then searching
+#    falls back to keywords only and you lose exactly the ability to find a page
+#    whose words are not in the question. The app says so out loud at startup.
+#
+# In Kubernetes: one replica on a ReadWriteOnce PVC (SQLite with WAL tolerates
+# exactly one writer; two pods on one volume is not scaling up but corruption),
+# and `fsGroup: 10001` so the sitemind user may write in the volume.
 
-# ---- 1. afhankelijkheden ----
-# Inclusief devDependencies: `tsx` is nodig om te draaien, niet alleen om te
-# bouwen. De code gebruikt TypeScript parameter properties, en Nodes eigen
-# type-stripping ondersteunt die niet.
+# ---- 1. dependencies ----
+# Including devDependencies: `tsx` is needed to run, not only to build. The code
+# uses TypeScript parameter properties, and Node's own type stripping does not
+# support those.
 FROM node:26-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-# ---- 2. het draaiende image ----
+# ---- 2. the runtime image ----
 FROM node:26-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
-# Niet als root draaien: het image bevat een complete Node-toolchain, en de app
-# voert modeluitvoer aan een browser.
+# Do not run as root: the image contains a complete Node toolchain, and the app
+# feeds model output to a browser.
 RUN useradd --system --create-home --uid 10001 sitemind
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json ./
 COPY src ./src
-# Ook in het image: een cronjob in Kubernetes kan hiermee uploaden zonder een
-# tweede image.
+# In the image as well: a cron job in Kubernetes can upload with this without a
+# second image.
 COPY scripts ./scripts
 COPY public ./public
 COPY skills ./skills
 COPY sitemind.config.json ./
 
-# Leeg, en van de sitemind-gebruiker. Mount hier je volume overheen; zonder
-# volume leeft de index alleen zolang de container leeft.
+# Empty, and owned by the sitemind user. Mount your volume over it; without a
+# volume the index lives only as long as the container.
 RUN mkdir -p /data && chown -R sitemind:sitemind /app /data
 VOLUME /data
 ENV SITEMIND_DB_PATH=/data/index.db
 USER sitemind
 
-# Standaard naar buiten luisteren; 127.0.0.1 zou in een container alleen door de
-# container zelf bereikbaar zijn en dat leest als "de app start niet".
+# Listen outward by default; 127.0.0.1 inside a container would be reachable only
+# by the container itself, and that reads as "the app does not start".
 ENV SITEMIND_HOST=0.0.0.0
 EXPOSE 4173
+# Only in use if you set SITEMIND_MCP_PORT to 8000; without that variable nothing
+# listens here and the machine side shares the port above.
+EXPOSE 8000
 
-# Toetst of de HTTP-server antwoordt, en bewust niet of de modelserver staat:
-# `/api/status` geeft altijd HTTP 200 en zet `ollama.ok` in de *body*. Dat is
-# hier het gewenste gedrag — een vLLM die even weg is mag geen restartlus
-# veroorzaken.
-# De poort uit de omgeving, niet hardgecodeerd: met `-e SITEMIND_PORT=8080`
-# draaide de app prima terwijl de container permanent "unhealthy" bleef, en een
-# compose-service met `depends_on: service_healthy` startte dan nooit op.
+# Checks whether the HTTP server answers, and deliberately not whether the model
+# server is up: `/api/status` always returns HTTP 200 and puts `ollama.ok` in the
+# *body*. That is the desired behavior here — a vLLM that is briefly away must not
+# cause a restart loop.
+# The port comes from the environment, not hardcoded: with `-e SITEMIND_PORT=8080`
+# the app ran fine while the container stayed permanently "unhealthy", and a
+# compose service with `depends_on: service_healthy` then never started.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
   CMD node -e "const p=process.env.SITEMIND_PORT||4173;fetch('http://127.0.0.1:'+p+'/api/status').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
 
-# Níét `npm start`. Gemeten met `docker stop`: npm eindigt op SIGTERM vóórdat het
-# kindproces klaar is met afsluiten, waarna de container de rest doodt — de
-# WAL bleef staan (index.db 4 KB, index.db-wal 119 KB, exit 1), en `--init`
-# verandert daar niets aan (exit 143, zelfde WAL). Met tsx als PID 1 draait de
-# SIGTERM-handler in server.ts wél af: één index.db, geen -wal/-shm, exit 0.
+# NOT `npm start`. Measured with `docker stop`: npm exits on SIGTERM before the
+# child process has finished shutting down, after which the container kills the
+# rest — the WAL stayed behind (index.db 4 KB, index.db-wal 119 KB, exit 1), and
+# `--init` changes nothing about that (exit 143, same WAL). With tsx as PID 1 the
+# SIGTERM handler in server.ts does run to completion: one index.db, no -wal/-shm,
+# exit 0.
 CMD ["node_modules/.bin/tsx", "src/server.ts"]

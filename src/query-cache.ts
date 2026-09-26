@@ -1,4 +1,4 @@
-/** Korte LRU-cache met gedeeld werk; een vertrekkende bezoeker annuleert andere lezers niet. */
+/** Short LRU cache with shared work; a departing visitor does not cancel other readers. */
 export class QueryCache<T> {
   private values = new Map<string, { expires: number; value: T }>();
   private pending = new Map<string, { controller: AbortController; users: number; done: boolean; promise: Promise<T> }>();

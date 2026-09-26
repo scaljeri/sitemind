@@ -1,44 +1,44 @@
 /**
- * De verwijzingenlijst onder een antwoord groepeert per pagina.
+ * The citation list under an answer groups by page.
  *
- * Het zoeken levert fragmenten op, niet pagina's: vier passages uit dezelfde
- * handleiding zijn vier treffers. Ongegroepeerd staat die pagina dan vier keer
- * in de lijst en beantwoordt hij de enige vraag die de lijst moet beantwoorden
- * — waar komt dit vandaan? — juist niet.
+ * Search returns chunks, not pages: four passages from the same manual are four
+ * hits. Ungrouped, that page then appears four times in the list, and it fails
+ * to answer the only question the list is meant to answer — where does this come
+ * from?
  *
- * Heet `citations` en niet `sources`: `source` is sinds de bronnen-omzetting de
- * herkomst die in `sources[]` van de config staat. Twee betekenissen voor één
- * woord in dezelfde codebase is hoe je later het verkeerde ding aanpast.
+ * Called `citations` and not `sources`: since the sources conversion, `source`
+ * is the origin listed in `sources[]` in the config. Two meanings for one word
+ * in the same codebase is how you end up changing the wrong thing later.
  *
- * Aparte module omdat `app.js` bij het importeren meteen de DOM aanspreekt en
- * dus niet in een test te laden is; dit stukje is pure logica. Zie ook
- * `markdown.js`, dat om dezelfde reden losstaat.
+ * A separate module because `app.js` touches the DOM the moment it is imported
+ * and so cannot be loaded in a test; this bit is pure logic. See also
+ * `markdown.js`, which stands apart for the same reason.
  */
 export function groupByPage(citations) {
   const pages = new Map();
   for (const citation of citations) {
-    // `pageUrl` ontbreekt bij een antwoord van vóór deze wijziging; dan is de
-    // ankerurl het beste dat er is.
+    // `pageUrl` is missing on an answer from before this change; then the anchor
+    // url is the best there is.
     const url = citation.pageUrl || citation.url;
     const key = citation.pageId !== undefined ? `id:${citation.pageId}`
       : JSON.stringify([citation.sourceId ?? citation.source ?? '', url]);
     const found = pages.get(key);
     if (found) {
       found.numbers.push(citation.n);
-      // Eén fragment zonder paginatitel mag de titel niet wegnemen die een
-      // ander fragment van dezelfde pagina wél heeft.
+      // One chunk without a page title must not take away the title that another
+      // chunk of the same page does have.
       if (!found.title && citation.title) found.title = citation.title;
       if (!found.source && citation.source) found.source = citation.source;
     } else {
       pages.set(key, {
         url,
         title: citation.title ?? '',
-        // Alle fragmenten van één pagina komen per definitie uit dezelfde bron.
+        // All chunks of one page come from the same source by definition.
         source: citation.source ?? '',
         numbers: [citation.n],
       });
     }
   }
-  // Volgorde = eerste verwijzing, zodat [1] bovenaan staat.
+  // Order = first citation, so that [1] is at the top.
   return [...pages.values()];
 }

@@ -1,10 +1,10 @@
-/** Een volle wachtrij is tijdelijke drukte, geen storing van de modelserver. */
+/** A full queue is temporary busyness, not an outage of the model server. */
 export class QueueFullError extends Error {
-  readonly code = 'fout.druk';
+  readonly code = 'error.busy';
   constructor() { super('The server is busy. Please try again shortly.'); }
 }
 
-/** Begrens ook wachtend werk; anders verplaatst een limiet alleen het geheugenprobleem. */
+/** Bound waiting work too; otherwise a limit only moves the memory problem around. */
 export class WorkQueue {
   private active = 0;
   private waiting: { start: () => void; cancel: () => void; priority: number }[] = [];
@@ -12,15 +12,15 @@ export class WorkQueue {
   constructor(private readonly concurrency: number, private readonly capacity: number) {}
 
   /**
-   * De capaciteitsgrens kijkt bewust naar het áántal wachtenden en niet naar
-   * hun prioriteit: de grens is er om geheugen te begrenzen, en verdringen zou
-   * een wachtende alsnog laten falen ná de toezegging.
+   * The capacity limit deliberately looks at the number of waiters and not at
+   * their priority: the limit is there to bound memory, and displacing someone
+   * would still let a waiter fail after it had been promised a slot.
    *
-   * Dat is geen uitholling van de voorrang. De embed-batcher begrenst zichzelf
-   * al op `embedConcurrency` gelijktijdige `embed()`-aanroepen, en dat is exact
-   * de `concurrency` van deze wachtrij — documentbatches komen dus nooit in de
-   * wachtrij terecht, hoeveel uploads er ook gelijktijdig lopen. De sortering
-   * hieronder regelt de voorrang voor de gevallen die er wél in staan.
+   * That does not hollow out the priority. The embed batcher already bounds
+   * itself at `embedConcurrency` concurrent `embed()` calls, and that is
+   * exactly the `concurrency` of this queue — document batches therefore never
+   * end up in the queue, however many uploads run concurrently. The sort below
+   * arranges the priority for the cases that do end up in it.
    */
   run<T>(work: () => Promise<T>, signal?: AbortSignal, priority = 0): Promise<T> {
     signal?.throwIfAborted();
@@ -50,7 +50,7 @@ export class WorkQueue {
       if (this.active < this.concurrency) entry.start();
       else {
         this.waiting.push(entry);
-        // Stabiele sortering: vragen mogen vóór wachtende embed-batches van uploads.
+        // Stable sort: questions may go before waiting embed batches from uploads.
         this.waiting.sort((a, b) => a.priority - b.priority);
         signal?.addEventListener('abort', entry.cancel, { once: true });
       }

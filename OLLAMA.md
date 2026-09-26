@@ -1,132 +1,131 @@
 # Ollama
 
-Deze app doet zelf geen AI-werk. Alles wat "slim" is gaat naar een lokale
-Ollama-server, en die moet dus draaien voordat SiteMind iets nuttigs kan doen.
+This app does no AI work itself. Everything "smart" goes to a local Ollama server,
+so that server has to be running before SiteMind can do anything useful.
 
-## Waar Ollama voor gebruikt wordt
+## What Ollama is used for
 
-De app praat met twee modellen, elk in een eigen fase:
+The app talks to two models, each in its own phase:
 
-| Fase | Model | Endpoint | Wat er gebeurt |
+| Phase | Model | Endpoint | What happens |
 | --- | --- | --- | --- |
-| **Indexeren** | `embedModel` (`bge-m3`) | `POST /api/embed` | Elk tekstfragment van elke gecrawlde pagina wordt omgezet naar een vector. Dit is het zware werk bij het opstarten: bij 60 pagina's zijn dat al gauw een paar honderd embed-aanroepen. |
-| **Zoeken** | `embedModel` | `POST /api/embed` | De vraag van de gebruiker wordt naar dezelfde vectorruimte vertaald, zodat we hem met de fragmenten kunnen vergelijken. Eén aanroep per vraag. |
-| **Antwoorden** | `chatModel` (`mistral-small:24b`) | `POST /api/chat` (streaming) | De best passende fragmenten gaan genummerd de prompt in; het model schrijft er een complete pagina van (standaard) of één antwoord met bronverwijzingen (`?refs=true`). |
+| **Indexing** | `embedModel` (`bge-m3`) | `POST /api/embed` | Every text chunk of every crawled page is turned into a vector. This is the heavy work at startup: with 60 pages that is easily a few hundred embed calls. |
+| **Searching** | `embedModel` | `POST /api/embed` | The user's question is translated into the same vector space, so we can compare it with the chunks. One call per question. |
+| **Answering** | `chatModel` (`mistral-small:24b`) | `POST /api/chat` (streaming) | The best-matching chunks go into the prompt, numbered; the model writes a complete page out of them (the default) or a single answer with citations (`?refs=true`). |
 
-Het crawlen en parsen van de HTML doet de app zelf, zonder model — Ollama komt
-er pas aan te pas zodra er tekst is om te embedden.
+Crawling and parsing the HTML is done by the app itself, without a model — Ollama
+only comes into play once there is text to embed.
 
-## Installeren
+## Installing
 
 ```bash
-brew install ollama          # of: https://ollama.com/download
+brew install ollama          # or: https://ollama.com/download
 ```
 
-Op macOS installeert de download `Ollama.app`; Homebrew geeft je alleen de CLI.
-Beide leveren dezelfde server op poort `11434`.
+On macOS the download installs `Ollama.app`; Homebrew gives you only the CLI. Both
+provide the same server on port `11434`.
 
-## Starten
+## Starting
 
-Kies één manier — twee servers tegelijk botsen op de poort.
+Pick one way — two servers at once collide on the port.
 
-**1. De desktop-app (macOS/Windows)**
+**1. The desktop app (macOS/Windows)**
 
-Start `Ollama.app`. De server draait dan in de menubalk en start voortaan mee
-met je gebruikerssessie. Dit is de makkelijkste optie op een werkmachine, en de
-manier waarop deze machine het nu doet.
+Start `Ollama.app`. The server then runs in the menu bar and from then on starts
+with your user session. This is the easiest option on a work machine, and the way
+this machine does it right now.
 
-**2. In een terminal — handig bij ontwikkelen, want je ziet de logs**
+**2. In a terminal — handy while developing, because you see the logs**
 
 ```bash
 ollama serve
 ```
 
-Laat dit venster openstaan; `Ctrl+C` stopt de server.
+Leave this window open; `Ctrl+C` stops the server.
 
-**3. Als achtergrondservice (Homebrew)**
+**3. As a background service (Homebrew)**
 
 ```bash
-brew services start ollama    # start nu én bij elke login
+brew services start ollama    # starts now and at every login
 brew services stop ollama
 brew services list            # status
 ```
 
-**Controleren of het werkt:**
+**Checking that it works:**
 
 ```bash
 curl http://127.0.0.1:11434/api/version
 # {"version":"0.33.2"}
 ```
 
-## Modellen ophalen
+## Pulling models
 
-Zonder de modellen start de app wel, maar weigert hij te indexeren en te
-antwoorden — met een melding die vertelt welke `ollama pull` je mist.
+Without the models the app does start, but it refuses to index and to answer —
+with a message telling you which `ollama pull` you are missing.
 
 ```bash
-ollama pull bge-m3              # embeddings, ~1,2 GB, 1024 dimensies, meertalig
-ollama pull mistral-small:24b   # antwoordgeneratie, ~14 GB
-ollama list                     # wat je al hebt
+ollama pull bge-m3              # embeddings, ~1.2 GB, 1024 dimensions, multilingual
+ollama pull mistral-small:24b   # answer generation, ~14 GB
+ollama list                     # what you already have
 ```
 
-Let op het **geheugenbudget**: de app houdt beide modellen tegelijk warm, dus je
-hebt ruimte nodig voor embed- én chatmodel. Op een 32 GB-machine met
-`qwen2.5:32b` (20,7 GB resident) plus `bge-m3` bleef er in de praktijk 64 MB
-vrij; het systeem ging swappen en de generatie zakte in tot een paar tekens per
-seconde. Dezelfde vraag met `mistral-small:24b`: 99 seconden voor een volledige
-pagina, 29 seconden in referentiemodus. Reken op ongeveer twee keer de grootte
-van het chatmodel aan vrij geheugen, en meet zelf met `ps -Ao rss,comm | grep
-llama-server` als het traag aanvoelt.
+Mind the **memory budget**: the app keeps both models warm at the same time, so
+you need room for the embedding model *and* the chat model. On a 32 GB machine
+with `qwen2.5:32b` (20.7 GB resident) plus `bge-m3` there was 64 MB free in
+practice; the system started swapping and generation dropped to a few characters
+per second. The same question with `mistral-small:24b`: 99 seconds for a complete
+page, 29 seconds in reference mode. Count on roughly twice the size of the chat
+model in free memory, and measure it yourself with `ps -Ao rss,comm | grep
+llama-server` when it feels slow.
 
-| Model | Grootte | Geschikt voor |
+| Model | Size | Suitable for |
 | --- | --- | --- |
-| `mistral-small:24b` | ~14 GB | Standaard. Goede opmaak, past op 32 GB. |
-| `qwen2.5:32b` | ~19 GB | Iets netter in citaties, maar alleen met ruim geheugen. |
-| `gemma3` | ~3,3 GB | Werkt op een lichte machine; citaties worden slordiger. |
-| `llama3.1:8b` | ~4,9 GB | Snelste optie; laat regelmatig een verwijzing weg. |
+| `mistral-small:24b` | ~14 GB | The default. Good formatting, fits in 32 GB. |
+| `qwen2.5:32b` | ~19 GB | Slightly tidier citations, but only with ample memory. |
+| `gemma3` | ~3.3 GB | Works on a light machine; citations get sloppier. |
+| `llama3.1:8b` | ~4.9 GB | Fastest option; regularly drops a citation. |
 
-Pagina-modus vraagt meer van het model dan referentiemodus: het moet niet alleen
-kloppen, maar ook een vaste vocabulaire aan HTML-klassen correct toepassen. Op
-een klein model levert dat vlakkere pagina's op — het valt terug op alleen
-kopjes en alinea's. Wat er buiten de vocabulaire valt, wordt er bij het renderen
-uitgefilterd, dus fout gaat het nooit; saai wel. Voor `?refs=true` volstaat een
-kleiner model prima.
+Page mode asks more of the model than reference mode: it not only has to be
+correct, it also has to apply a fixed vocabulary of HTML classes correctly. On a
+small model that produces flatter pages — it falls back to headings and paragraphs
+only. Anything outside the vocabulary is filtered out while rendering, so it never
+goes wrong; it just gets boring. For `?refs=true` a smaller model is perfectly
+sufficient.
 
-Voor `embedModel` is `nomic-embed-text` (~274 MB) het lichte alternatief. Het is
-sneller maar Engelstalig — voor een Nederlandse site is `bge-m3` duidelijk beter.
+For `embedModel`, `nomic-embed-text` (~274 MB) is the lightweight alternative. It
+is faster but English-only — for a Dutch site `bge-m3` is clearly better.
 
-> Wissel je van embedding-model, dan herindexeert de app automatisch volledig.
-> Vectoren van verschillende modellen zijn niet met elkaar te vergelijken, dus
-> een halve index zou stilletjes onzin opleveren.
+> If you switch embedding models, the app automatically reindexes everything.
+> Vectors from different models cannot be compared with one another, so half an
+> index would quietly produce nonsense.
 
-## Hoe de app zich koppelt
+## How the app connects
 
-`npm start` doorloopt bij het opstarten deze volgorde:
+At startup, `npm start` goes through this sequence:
 
-1. **Wachten op de server** — de app pollt `/api/version` tot Ollama antwoordt,
-   maximaal `chat.startupTimeoutMs` (standaard 30 s). Zo mogen SiteMind en
-   `ollama serve` tegelijk starten zonder race.
-2. **Modellen controleren** — `/api/tags` moet zowel `embedModel` als
-   `chatModel` kennen. Ontbreekt er één, dan noemt de foutmelding het juiste
-   `ollama pull`-commando.
-3. **Warmdraaien** — beide modellen worden met een minimaal verzoek ingeladen
-   (`chat.warmup`, standaard `true`). Zonder dit betaalt de eerste pagina van
-   de index — en de eerste vraag van de gebruiker — de laadtijd van het model,
-   wat bij een 32B-model tientallen seconden kan zijn.
-4. **Pas dán indexeren** — het crawlen start nooit vóór stap 3 slaagt, want
-   zonder embeddings valt er niets te indexeren.
+1. **Wait for the server** — the app polls `/api/version` until Ollama answers,
+   for at most `chat.startupTimeoutMs` (30 s by default). That way SiteMind and
+   `ollama serve` may start at the same time without a race.
+2. **Check the models** — `/api/tags` has to know both `embedModel` and
+   `chatModel`. If one is missing, the error message names the right
+   `ollama pull` command.
+3. **Warm up** — both models are loaded with a minimal request (`chat.warmup`,
+   `true` by default). Without this, the first page of the index — and the user's
+   first question — pays the model's load time, which with a 32B model can be
+   tens of seconds.
+4. **Only then index** — crawling never starts before step 3 succeeds, because
+   without embeddings there is nothing to index.
 
-Lukt de koppeling niet, dan **stopt de app niet**. De site blijft bereikbaar, de
-UI toont onderin een rode balk met de reden, en de server probeert het elke 15
-seconden opnieuw. Zodra Ollama opkomt, verdwijnt de balk en begint het
-indexeren alsnog. De knop "Opnieuw verbinden" in die balk forceert een poging;
-hetzelfde doet:
+If the connection fails, **the app does not stop**. The site stays reachable, the
+UI shows a red bar at the bottom with the reason, and the server tries again every
+15 seconds. As soon as Ollama comes up, the bar disappears and indexing starts
+after all. The "Reconnect" button in that bar forces an attempt; so does:
 
 ```bash
 curl -X POST http://127.0.0.1:4173/api/ollama/reconnect
 ```
 
-De actuele status staat altijd in `GET /api/status` onder `ollama`:
+The current status is always in `GET /api/status` under `ollama`:
 
 ```json
 {
@@ -135,11 +134,11 @@ De actuele status staat altijd in `GET /api/status` onder `ollama`:
   "version": "0.33.2",
   "chatModel": "mistral-small:24b",
   "embedModel": "bge-m3",
-  "message": "Verbonden met Ollama 0.33.2"
+  "message": "Connected to Ollama 0.33.2"
 }
 ```
 
-## Instellingen
+## Settings
 
 In `sitemind.config.json`:
 
@@ -148,65 +147,65 @@ In `sitemind.config.json`:
   "host": "http://127.0.0.1:11434",
   "embedModel": "bge-m3",
   "chatModel": "mistral-small:24b",
-  "temperature": 0.2,      // laag houden: we willen citeren, niet fantaseren
-  "numCtx": 8192,          // contextvenster; bepaalt hoeveel fragmenten passen
+  "temperature": 0.2,      // keep it low: we want citation, not invention
+  "numCtx": 8192,          // context window; determines how many chunks fit
   "startupTimeoutMs": 30000,
-  "keepAlive": "10m",      // hoe lang Ollama de modellen ingeladen houdt
+  "keepAlive": "10m",      // how long Ollama keeps the models loaded
   "warmup": true
 }
 ```
 
-`keepAlive` gaat mee met élk verzoek, dus de modellen blijven ook tussen vragen
-door warm. Een string moet een duur mét eenheid zijn (`"10m"`, `"30s"`); een
-getal telt als seconden. Wil je de modellen onbeperkt geladen houden, gebruik
-dan `-1` **zonder aanhalingstekens** — snel, maar het houdt geheugen bezet.
-`"0"` lost ze meteen weer op.
+`keepAlive` is sent with *every* request, so the models stay warm between
+questions too. A string has to be a duration *with* a unit (`"10m"`, `"30s"`); a
+number counts as seconds. If you want to keep the models loaded indefinitely, use
+`-1` **without quotes** — fast, but it holds on to memory. `"0"` unloads them
+again right away.
 
-Let op: `"-1"` mét aanhalingstekens is géén geldige duur. Ollama antwoordt dan
-op élk verzoek met `HTTP 400: missing unit in duration "-1"`. De app controleert
-dit sinds kort bij het laden van de config, want de melding die je anders kreeg
-("Start de server met `ollama serve`") wees de verkeerde kant op terwijl Ollama
-gewoon draaide.
+Watch out: `"-1"` *with* quotes is not a valid duration. Ollama then answers
+*every* request with `HTTP 400: missing unit in duration "-1"`. The app has
+recently started checking this while loading the config, because the message you
+used to get ("Start the server with `ollama serve`") pointed the wrong way while
+Ollama was running just fine.
 
-Draait Ollama ergens anders, dan hoef je de config niet aan te raken: de app
-volgt dezelfde env-var als de Ollama-CLI.
+If Ollama runs somewhere else, you do not have to touch the config: the app
+follows the same env var as the Ollama CLI.
 
 ```bash
 OLLAMA_HOST=192.168.1.20:11434 npm start
 ```
 
-Een waarde zonder schema (`host:poort`) wordt aangevuld tot `http://…`.
+A value without a scheme (`host:port`) is completed to `http://…`.
 
-## Problemen oplossen
+## Troubleshooting
 
-| Symptoom | Oorzaak en oplossing |
+| Symptom | Cause and fix |
 | --- | --- |
-| `Kan Ollama niet bereiken op http://127.0.0.1:11434` | Server draait niet. Start `Ollama.app` of `ollama serve`, of controleer met `curl http://127.0.0.1:11434/api/version`. |
-| `Ontbrekende Ollama-modellen: …` | Doe de genoemde `ollama pull`. Let op de tag: `qwen2.5` en `qwen2.5:32b` zijn verschillende downloads. |
-| `listen tcp 127.0.0.1:11434: bind: address already in use` | Er draait al een server — meestal `Ollama.app` naast je `ollama serve`. Kies er één. |
-| Eerste vraag duurt heel lang, daarna snel | Het model werd alsnog ingeladen. Zet `warmup` op `true` en verhoog `keepAlive`. |
-| Antwoorden missen `[n]`-verwijzingen | Het chatmodel is te klein voor de instructie. Neem `qwen2.5:32b` of `mistral-small:24b`. |
-| Indexeren gaat traag | Normaal: elke pagina levert meerdere embed-aanroepen op. Verlaag `maxPages` om te beginnen, of neem `nomic-embed-text`. |
-| Antwoord slaat de helft van de bronnen over | `numCtx` is te klein voor `search.topK` fragmenten; de app kapt de context af. Verhoog `numCtx` of verlaag `topK`. |
-| Ollama laadt steeds één model uit | Deze app houdt er twee tegelijk warm. Op een krappe machine helpt een kleiner chatmodel meer dan sleutelen aan `OLLAMA_MAX_LOADED_MODELS`. |
+| `Cannot reach Ollama at http://127.0.0.1:11434` | The server is not running. Start `Ollama.app` or `ollama serve`, or check with `curl http://127.0.0.1:11434/api/version`. |
+| `Missing Ollama models: …` | Do the `ollama pull` it names. Mind the tag: `qwen2.5` and `qwen2.5:32b` are different downloads. |
+| `listen tcp 127.0.0.1:11434: bind: address already in use` | A server is already running — usually `Ollama.app` alongside your `ollama serve`. Pick one. |
+| The first question takes very long, then it is fast | The model was loaded after all. Set `warmup` to `true` and raise `keepAlive`. |
+| Answers are missing `[n]` citations | The chat model is too small for the instruction. Take `qwen2.5:32b` or `mistral-small:24b`. |
+| Indexing is slow | Normal: every page produces several embed calls. Lower `maxPages` to start with, or take `nomic-embed-text`. |
+| The answer skips half the sources | `numCtx` is too small for `search.topK` chunks; the app truncates the context. Raise `numCtx` or lower `topK`. |
+| Ollama keeps unloading one model | This app keeps two of them warm at once. On a tight machine a smaller chat model helps more than fiddling with `OLLAMA_MAX_LOADED_MODELS`. |
 
-## Nuttige env-vars van Ollama zelf
+## Useful env vars of Ollama itself
 
-Deze zet je op de server (dus vóór `ollama serve`), niet in onze config:
+You set these on the server (so before `ollama serve`), not in our config:
 
-| Variabele | Waarvoor |
+| Variable | What for |
 | --- | --- |
-| `OLLAMA_HOST` | Adres waarop de server luistert, bv. `0.0.0.0:11434` om hem op het netwerk beschikbaar te maken. Onze app leest dezelfde variabele om te weten waar hij moet zijn. |
-| `OLLAMA_MODELS` | Map waar modellen worden bewaard — handig als je systeemschijf vol loopt. |
-| `OLLAMA_KEEP_ALIVE` | Standaardwaarde voor het warm houden van modellen. Onze app stuurt zijn eigen `keepAlive` per verzoek mee en overschrijft dit dus. |
-| `OLLAMA_MAX_LOADED_MODELS` | Hoeveel modellen tegelijk in het geheugen mogen. Wij gebruiken er twee. |
-| `OLLAMA_NUM_PARALLEL` | Aantal gelijktijdige verzoeken per model. Hoger kan het indexeren versnellen, maar kost geheugen. |
+| `OLLAMA_HOST` | Address the server listens on, e.g. `0.0.0.0:11434` to make it available on the network. Our app reads the same variable to know where to go. |
+| `OLLAMA_MODELS` | Directory where models are kept — handy when your system disk fills up. |
+| `OLLAMA_KEEP_ALIVE` | Default value for keeping models warm. Our app sends its own `keepAlive` with every request and therefore overrides this. |
+| `OLLAMA_MAX_LOADED_MODELS` | How many models may be in memory at once. We use two. |
+| `OLLAMA_NUM_PARALLEL` | Number of concurrent requests per model. Higher can speed up indexing, but costs memory. |
 
-Voorbeeld: Ollama op het netwerk zetten en modellen op een externe schijf.
+Example: putting Ollama on the network and models on an external disk.
 
 ```bash
 OLLAMA_HOST=0.0.0.0:11434 OLLAMA_MODELS=/Volumes/data/ollama ollama serve
 ```
 
-Zet je Ollama zo open, beperk hem dan tot een vertrouwd netwerk: de API kent
-geen authenticatie.
+If you open Ollama up like that, restrict it to a trusted network: the API has no
+authentication.

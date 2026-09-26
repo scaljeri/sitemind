@@ -2,12 +2,12 @@ import * as cheerio from 'cheerio';
 import type { AnyNode, Element } from 'domhandler';
 
 export interface Block {
-  /** Volledig kopjespad tot aan dit blok, bv. ['Installatie', 'Vereisten']. */
+  /** Full heading path up to this block, e.g. ['Installation', 'Requirements']. */
   headingPath: string[];
-  /** Dichtstbijzijnde kop-id, voor een deeplink naar #anchor. */
+  /** Nearest heading id, for a deeplink to #anchor. */
   anchor: string | null;
   text: string;
-  /** Code behoudt alle witruimte, ook wanneer het over fragmenten wordt verdeeld. */
+  /** Code keeps all whitespace, also when it is spread across chunks. */
   code?: boolean;
 }
 
@@ -19,57 +19,87 @@ export interface ExtractedPage {
   blocks: Block[];
 }
 
-/** Nooit inhoud: scripts, styling en decoratie. */
+/** Never content: scripts, styling and decoration. */
 const NOISE = [
   'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'form',
   '[aria-hidden="true"]', '.skip-link', '.cookie', '.cookie-banner', '.advertisement',
 ].join(',');
 
 /**
- * Sitebrede omlijsting. Wordt alleen weggegooid buiten `article`/`main`: een
- * `<header>` binnen een artikel bevat juist de titel en de intro.
+ * Site-wide framing. Only thrown away outside `article`/`main`: a `<header>`
+ * inside an article contains exactly the title and the intro.
  */
 /**
- * Sitemeubilair dat áltijd weg mag, ook binnen `<main>`. Dat onderscheid is
- * niet cosmetisch: zit het linkermenu ín `main` — en `main` is dan de root —
- * dan verwijderde de oude filter niets, en kreeg élke pagina een fragment dat
- * alleen uit menulabels bestond. Op een site met "Plugins" in het menu levert
- * dat zestig fragmenten op die het woord bevatten zonder er iets over te
- * zeggen; die verdringen in de top-K het ene fragment dat het antwoord heeft.
+ * Site furniture that may always go, also inside `<main>`. That distinction is
+ * not cosmetic: if the left-hand menu sits inside `main` — and `main` is then
+ * the root — the old filter removed nothing, and every page got a chunk that
+ * consisted only of menu labels. On a site with "Plugins" in the menu that
+ * yields sixty chunks containing the word without saying anything about it;
+ * in the top-K those crowd out the one chunk that has the answer.
  */
-const CHROME_ALTIJD = [
+const CHROME_ALWAYS = [
   'nav', 'footer',
   '[role="navigation"]', '[role="contentinfo"]', '[role="search"]',
   '.sidebar', '.toc', '.breadcrumb', '.breadcrumbs',
 ].join(',');
 
 /**
- * Deze twee zijn dubbelzinnig: buiten de inhoud is het meubilair, binnen de
- * inhoud is het vaak juist tekst — een `<aside>` is op documentatiesites een
- * waarschuwing of tip, en die hoort mee de index in.
+ * These two are ambiguous: outside the content it is furniture, inside the
+ * content it is often text instead — an `<aside>` on documentation sites is a
+ * warning or a tip, and that belongs in the index.
  */
-const CHROME_BUITEN_INHOUD = ['header', 'aside', '[role="banner"]'].join(',');
+const CHROME_OUTSIDE_CONTENT = ['header', 'aside', '[role="banner"]'].join(',');
+
+/**
+ * A content container that sits *inside* the root marks "deeper than the
+ * content root", and that is what makes a `<header>` or an `<aside>` text
+ * instead of furniture.
+ *
+ * The old test was `parents('article,main').length === 0`, and on the upload
+ * path that is never true: `itemAsDocument` wraps every body in `<main>`, and
+ * that same `<main>` becomes the root. So `header`, `aside` and
+ * `[role="banner"]` were never removed while uploading is the only way content
+ * enters this app. Measured with one Jira-shaped item (a `<div role="banner">`
+ * menu bar plus an `<aside class="related">` link list above the real section):
+ * three chunks, two of them pure furniture.
+ */
+const CONTENT_CONTAINERS = new Set(['article', 'main']);
+
+/**
+ * Which descendant of a heading may donate its id as the deeplink target.
+ *
+ * `$el.find('[id]')` took any descendant at all. Measured with
+ * `<h2><a href="/elsewhere" id="nav-link-42">Requirements</a></h2>`: the
+ * citation of that whole section pointed at the navigation link. An anchor is
+ * an element that exists only to carry the id — a link with an `href` goes
+ * somewhere and is therefore not one. Confluence's `<span id="…">` around the
+ * heading text is, and has to keep working.
+ */
+const HEADING_ANCHOR_SHAPED = 'a[id]:not([href]), span[id]';
+
+/** Inside a heading no link is rewritten; see the explanation at the rewriting. */
+const HEADINGS = 'h1,h2,h3,h4,h5,h6';
 
 const MAIN_CANDIDATES = ['main', 'article', '[role="main"]', '#content', '.content', '.markdown-body'];
 
 /**
- * Elementen waar een regelovergang hoort; zie de toelichting in `extractPage`.
+ * Elements where a line break belongs; see the explanation in `extractPage`.
  *
- * `th` en `td` staan er bewust bij. Zonder die twee plakte de celtekst van een
- * tabel binnen een `li` of `blockquote` aaneen tot "NaamStatus" — dezelfde bug
- * als bij cheerio's `.text()` op blokkinderen, en daarmee bestonden de
- * BM25-tokens van die cellen niet meer.
+ * `th` and `td` are deliberately included. Without those two the cell text of
+ * a table inside an `li` or `blockquote` stuck together into "NameStatus" —
+ * the same bug as with cheerio's `.text()` on block children, and with that
+ * the BM25 tokens of those cells no longer existed.
  */
-const BLOKELEMENTEN =
+const BLOCK_ELEMENTS =
   'p,div,li,tr,th,td,dd,dt,h1,h2,h3,h4,h5,h6,pre,blockquote,figcaption,summary,section,article';
 
-/** Containers waarvan we de tekst als geheel pakken; kinderen niet nog eens. */
+/** Containers whose text we take as a whole; not their children a second time. */
 const CONTAINERS = 'pre,table,blockquote,dd,dt,figcaption';
 
 export class ExtractionError extends Error {}
 
-// Grenzen gelden vóór het uitklappen/padden: een kleine HTML-body kan anders
-// via colspan vele gigabytes uitvoer produceren. Geen stil afgekapt document.
+// Limits apply before the expanding/padding: a small HTML body could otherwise
+// produce many gigabytes of output via colspan. No silently truncated document.
 const MAX_TABLE_COLUMNS = 256;
 const MAX_TABLE_ROWS = 10_000;
 const MAX_TABLE_CELLS = 100_000;
@@ -77,18 +107,36 @@ const MAX_TABLE_CHARS = 2_000_000;
 const MAX_EXTRACTED_CHARS = 8_000_000;
 
 function squash(text: string): string {
-  return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+  return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
 }
 
-/** Een fence die ook code met letterlijke backticks veilig omsluit. */
+/**
+ * The longest fence we are willing to write.
+ *
+ * The fence is not free: `splitOversized` subtracts it twice from the chunk
+ * limit to work out how much code fits in a piece. Measured with a run of 700
+ * backticks (a Jira comment in which someone held the key down) at
+ * `targetChars: 1400`: the fence became 701 long, `size` fell back to its floor
+ * of 2, and one page produced 25,351 pieces and 200 chunks. A run that long is
+ * not code anyway, so it gets shortened instead of fenced around.
+ */
+const MAX_FENCE_CHARS = 16;
+/** Built from the constant, so the two cannot drift apart. */
+const OVERLONG_RUN = new RegExp('`{' + MAX_FENCE_CHARS + ',}', 'g');
+
+/** A fence that also safely encloses code with literal backticks in it. */
 export function fenceCode(text: string): string {
   let longest = 2;
   for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  if (longest >= MAX_FENCE_CHARS) {
+    text = text.replace(OVERLONG_RUN, '`'.repeat(MAX_FENCE_CHARS - 1));
+    longest = MAX_FENCE_CHARS - 1;
+  }
   const fence = '`'.repeat(longest + 1);
   return `${fence}\n${text}\n${fence}`;
 }
 
-/** Zet een <table> om naar Markdown zodat de LLM de kolomrelaties nog ziet. */
+/** Converts a <table> to Markdown so the LLM can still see the column relations. */
 function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
   const rows: string[][] = [];
   const sourceRows = $(table).find('tr').filter((_, tr) => $(tr).closest('table')[0] === table).toArray();
@@ -121,7 +169,7 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
       if (!Number.isSafeInteger(rawRows) || rawRows < 0 || rawRows > MAX_TABLE_ROWS) {
         throw new ExtractionError('Invalid rowspan or table exceeds 10000 rows. Split or simplify the table.');
       }
-      // rowspan=0 geldt tot het einde van de rijgroep, nooit over tbody/thead heen.
+      // rowspan=0 applies until the end of the row group, never across tbody/thead.
       const remaining = groupEnd.get(groups[rowIndex])! - rowIndex + 1;
       const rowSpan = rawRows === 0 ? remaining : Math.min(rawRows, remaining);
       const text = squash($(cell).text()).replace(/\|/g, '\\|').replace(/\n/g, ' ');
@@ -150,6 +198,36 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
   return [line(head), `| ${Array(width).fill('---').join(' | ')} |`, ...body.map(line)].join('\n');
 }
 
+export interface HeadingState {
+  /** Updated in place; the heading context is a path, not a copy. */
+  headingPath: string[];
+  anchor: string | null;
+  anchorLevel: number;
+}
+
+/**
+ * Processing one heading: where are we in the document, and where does a
+ * citation point to?
+ *
+ * The heading path is truncated to `level - 1` and padded with empty levels, so
+ * that a jump from h2 to h4 does not take over a heading from another branch.
+ *
+ * The anchor is the subtle half. Without an id of its own we keep the one of
+ * the enclosing section: that brings the reader closer to the right spot than
+ * the bare URL. But only from an enclosing section — a heading at the same or
+ * a higher level starts something new, and used to inherit the anchor of its
+ * sibling: a "Contact" chunk then linked to `#faq`.
+ */
+export function applyHeading(state: HeadingState, level: number, text: string, ownId: string | undefined): HeadingState {
+  const { headingPath } = state;
+  headingPath.length = Math.min(headingPath.length, level - 1);
+  while (headingPath.length < level - 1) headingPath.push('');
+  headingPath[level - 1] = text;
+  if (ownId) return { headingPath, anchor: ownId, anchorLevel: level };
+  if (level <= state.anchorLevel) return { headingPath, anchor: null, anchorLevel: 0 };
+  return state;
+}
+
 export function extractPage(url: string, html: string): ExtractedPage {
   const $ = cheerio.load(html);
   const language = $('html').attr('lang')?.split('-')[0] ?? null;
@@ -160,34 +238,35 @@ export function extractPage(url: string, html: string): ExtractedPage {
       '',
   );
 
-  // Eerst de hoofdcontainer kiezen, dan pas strippen: op sommige sites staat de
-  // inhoud in een element dat anders al weggegooid zou zijn. Bij meerdere
-  // kandidaten (bv. een overzicht met tien <article>s) is <body> veiliger.
-  // Kandidaat op inhoud kiezen, niet alleen op "er is er precies één". Een
-  // `<article class="teaser">` onderaan een pagina is óók één article: die
-  // kaapte de root, en dan bleef van een hele handleiding alleen "Lees ook:
-  // nieuwsbrief" over. De helft van de body-tekst is de ondergrens.
-  const bodyLengte = squash($('body').text()).length;
+  // First choose the main container, only then strip: on some sites the
+  // content sits in an element that would otherwise already have been thrown
+  // away. With several candidates (e.g. an overview with ten <article>s)
+  // <body> is safer. Choose the candidate on content, not only on "there is
+  // exactly one". An `<article class="teaser">` at the bottom of a page is
+  // also one article: it hijacked the root, and then all that was left of a
+  // whole manual was "See also: newsletter". Half of the body text is the
+  // lower bound.
+  const bodyLength = squash($('body').text()).length;
   const root =
     MAIN_CANDIDATES.map((sel) => $(sel)).find(
-      (el) => el.length === 1 && (bodyLengte === 0 || squash(el.text()).length >= bodyLengte / 2),
+      (el) => el.length === 1 && (bodyLength === 0 || squash(el.text()).length >= bodyLength / 2),
     ) ?? $('body');
 
   /**
-   * `find()` mét context sorteert het resultaat met `compareDocumentPosition`,
-   * en dat zoekt per knoop zijn index op in de kinderlijst van de ouder:
-   * kwadratisch zodra één element duizenden directe kinderen heeft. Gemeten op
-   * een vlakke pagina met 8000 alinea's: 542 ms voor `extractPage`, tegen 77 ms
-   * met dezelfde tekst in `<section>`-groepen. Per aanroep geïsoleerd was het
-   * 67 ms tegen 1 ms — ook voor een selector met nul treffers, want de kosten
-   * zitten in het sorteren en niet in het matchen. Deze functie deed dat zes
-   * keer per pagina.
+   * `find()` with a context sorts the result with `compareDocumentPosition`,
+   * and that looks up, per node, its index in the parent's child list:
+   * quadratic as soon as one element has thousands of direct children. Measured
+   * on a flat page with 8000 paragraphs: 542 ms for `extractPage`, against
+   * 77 ms with the same text in `<section>` groups. Isolated per call it was
+   * 67 ms against 1 ms — also for a selector with zero matches, because the
+   * cost sits in the sorting and not in the matching. This function did that
+   * six times per page.
    *
-   * `$(sel)` zoekt documentbreed en sorteert niet; de filter houdt alleen wat
-   * binnen de root valt.
+   * `$(sel)` searches document-wide and does not sort; the filter keeps only
+   * what falls inside the root.
    */
   const rootEl = root[0];
-  const zoek = (sel: string): cheerio.Cheerio<Element> =>
+  const scopedFind = (sel: string): cheerio.Cheerio<Element> =>
     (rootEl
       ? $(sel).filter((_, el) => {
           for (let n: AnyNode | null = el; n; n = n.parent) if (n === rootEl) return true;
@@ -195,46 +274,66 @@ export function extractPage(url: string, html: string): ExtractedPage {
         })
       : root.find(sel)) as cheerio.Cheerio<Element>;
 
-  zoek(NOISE).remove();
-  zoek(CHROME_ALTIJD).remove();
-  zoek(CHROME_BUITEN_INHOUD)
-    .filter((_, el) => $(el).parents('article,main').length === 0)
-    .remove();
+  scopedFind(NOISE).remove();
+  scopedFind(CHROME_ALWAYS).remove();
+  // The root *is* the content root; only a content container below it means
+  // "inside the content". See the explanation at CONTENT_CONTAINERS for why the
+  // old `parents('article,main')` test was dead on the upload path.
+  const insideContent = (el: Element): boolean => {
+    for (let n: AnyNode | null = el.parent; n && n !== rootEl; n = n.parent) {
+      if (n.type !== 'tag') continue;
+      if (CONTENT_CONTAINERS.has(n.tagName.toLowerCase()) || n.attribs?.role === 'main') return true;
+    }
+    return false;
+  };
+  scopedFind(CHROME_OUTSIDE_CONTENT).filter((_, el) => !insideContent(el)).remove();
 
-  // Blokgrenzen als regeleinde markeren vóór het wandelen. `.text()` van
-  // cheerio plakt blokkinderen aan elkaar: `<li><div>Plugins</div><div>Beheer
-  // de plugins</div></li>` werd "PluginsBeheer de plugins", en het trefwoord
-  // waarop BM25 moet matchen bestond dan niet meer. `squash` ruimt de extra
-  // regeleinden weer op, en `tableToMarkdown` maakt er in cellen spaties van.
-  zoek('br').replaceWith('\n');
-  zoek(BLOKELEMENTEN).each((_, el) => {
+  // Mark block boundaries as line breaks before walking. Cheerio's `.text()`
+  // sticks block children together: `<li><div>Plugins</div><div>Manage the
+  // plugins</div></li>` became "PluginsManage the plugins", and the keyword
+  // that BM25 has to match on no longer existed. `squash` cleans the extra
+  // line breaks up again, and `tableToMarkdown` turns them into spaces in cells.
+  scopedFind('br').replaceWith('\n');
+  scopedFind(BLOCK_ELEMENTS).each((_, el) => {
     if (el.tagName !== 'pre' && $(el).parents('pre').length === 0) $(el).prepend('\n').append('\n');
   });
 
-  const title = metaTitle || squash(root.find('h1').first().text()) || squash($('title').text()) || url;
+  // `<title>` before the body's own `<h1>`. `itemAsDocument` puts the declared
+  // title of the item there, and a declaration beats a guess: with the `<h1>`
+  // first, a Jira export whose body opens with `<h1>Description</h1>` gave every
+  // single ticket the page title "Description" — in the citation list, in the
+  // FTS title column and in the embedding prefix. Without a declared title the
+  // `<h1>` still wins, because then `<title>` is empty.
+  const title = metaTitle || squash($('title').text()) || squash(root.find('h1').first().text()) || url;
 
-  // Bewaar de bestemming vóór `.text()` de HTML stript, zodat het model de
-  // verwijzing kan overnemen. Het downloadscript maakt relatieve hrefs al
-  // absoluut; `new URL(..., url)` is hier een vangnet voor aanbieders die dat
-  // niet doen. Absolute URL's worden inhoudelijk ongemoeid gelaten.
-  zoek('a[href]').each((_, el) => {
+  // Keep the destination before `.text()` strips the HTML, so that the model
+  // can carry the link over. The download script already makes relative hrefs
+  // absolute; `new URL(..., url)` is a safety net here for providers that do
+  // not. Absolute URLs are left untouched in substance.
+  scopedFind('a[href]').each((_, el) => {
     const link = $(el);
-    if (link.parents('pre,code').length) return;
-    // De blokmarkeringen zijn hierboven al gezet, dus `link.text()` kan
-    // regeleinden bevatten. Een markdown-link mag niet over regels lopen; dan
-    // staat de haakjesnotatie letterlijk in het antwoord. Komt voor bij
-    // Confluence-"card"-links en teaserblokken.
+    // Headings too, and not only code. The heading text is taken with
+    // `squash($el.text())` *after* this rewriting, so
+    // `<h2><a href="/elsewhere">Requirements</a></h2>` became the heading
+    // "[Requirements](https://x.test/elsewhere)": the URL tokens landed in the
+    // FTS heading column at weight 2.0 and in the embedding prefix, and the
+    // citation showed them to the reader.
+    if (link.parents(`pre,code,${HEADINGS}`).length) return;
+    // The block markers have already been set above, so `link.text()` can
+    // contain line breaks. A markdown link must not run across lines; then the
+    // bracket notation appears literally in the answer. Happens with
+    // Confluence "card" links and teaser blocks.
     const label = squash(link.text()).replace(/\s+/g, ' ');
     if (!label) return;
     const rawHref = link.attr('href')!;
-    // Een kale fragmentlink verwijst naar een anker op dezelfde pagina; die
-    // voegt voor de inhoud geen externe bestemming toe.
+    // A bare fragment link points at an anchor on the same page; for the
+    // content that adds no external destination.
     if (rawHref.startsWith('#')) return;
     let target: URL;
     try { target = new URL(rawHref, url); } catch { return; }
     if (target.protocol !== 'http:' && target.protocol !== 'https:') return;
-    // Haakjes mogen de Markdown-link niet vroegtijdig afsluiten. Pipes
-    // moeten ook binnen een tabel deel van de URL blijven.
+    // Parentheses must not close the Markdown link prematurely. Pipes
+    // must also stay part of the URL inside a table.
     const href = (/^[a-z][a-z\d+.-]*:/i.test(rawHref) ? rawHref : target.href)
       .replace(/[()|]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     link.text(`[${label.replace(/[\\[\]]/g, '\\$&')}](${href})`);
@@ -243,7 +342,7 @@ export function extractPage(url: string, html: string): ExtractedPage {
   const blocks: Block[] = [];
   const headingPath: string[] = [];
   let anchor: string | null = null;
-  /** Op welk kopniveau `anchor` is gezet; zie de toelichting bij de koppen. */
+  /** At which heading level `anchor` was set; see the explanation at the headings. */
   let anchorLevel = 0;
   let extractedChars = 0;
 
@@ -254,10 +353,10 @@ export function extractPage(url: string, html: string): ExtractedPage {
     if (clean) blocks.push({ headingPath: [...headingPath], anchor, text: clean, ...(code ? { code: true } : {}) });
   };
 
-  // Wandel in documentvolgorde, inclusief root-tekst en inline-elementen.
-  // Een tekstbuffer verbindt inline siblings zonder woorden of kopcontext te
-  // verliezen. De expliciete stack voorkomt recursie bij diep geneste exports.
-  const boundaries = new Set((BLOKELEMENTEN + ',main,body,aside,header,ul,ol,dl,figure').split(','));
+  // Walk in document order, including root text and inline elements.
+  // A text buffer connects inline siblings without losing words or heading
+  // context. The explicit stack prevents recursion on deeply nested exports.
+  const boundaries = new Set((BLOCK_ELEMENTS + ',main,body,aside,header,ul,ol,dl,figure').split(','));
   const atomic = new Set((CONTAINERS + ',p,li').split(','));
   const stack: (AnyNode | null)[] = [...root.contents().toArray()].reverse();
   let inline = '';
@@ -276,35 +375,24 @@ export function extractPage(url: string, html: string): ExtractedPage {
       const level = Number(tag[1]);
       const text = squash($el.text());
       if (!text) continue;
-      headingPath.length = Math.min(headingPath.length, level - 1);
-      while (headingPath.length < level - 1) headingPath.push('');
-      headingPath[level - 1] = text;
-      // Zonder eigen id houden we de anchor van de omváttende sectie aan: die
-      // brengt de lezer dichter bij de juiste plek dan de kale URL. Maar alleen
-      // van een omvattende sectie — een kop op hetzelfde of een hoger niveau
-      // begint iets nieuws, en erfde eerder de anchor van zijn bróer: een
-      // "Contact"-fragment linkte dan naar `#faq`.
-      const eigen = $el.attr('id') ?? $el.find('[id]').first().attr('id');
-      if (eigen) {
-        anchor = eigen;
-        anchorLevel = level;
-      } else if (level <= anchorLevel) {
-        anchor = null;
-        anchorLevel = 0;
-      }
+      const ownId = $el.attr('id') ?? $el.find(HEADING_ANCHOR_SHAPED).first().attr('id');
+      const next = applyHeading({ headingPath, anchor, anchorLevel }, level, text, ownId);
+      anchor = next.anchor;
+      anchorLevel = next.anchorLevel;
       continue;
     }
 
-    // Een quote of lijstitem met code, een tabel of een kop mag niet als één
-    // gewone tekst worden samengevouwen: bezoek de kinderen afzonderlijk.
+    // A quote or list item with code, a table or a heading must not be
+    // collapsed into one ordinary text: visit the children separately.
     //
-    // Alleen `pre` stond hier. Een tabel binnen een `li` of `blockquote` ging
-    // daardoor via `$el.text()` in plaats van via `tableToMarkdown`: cellen
-    // plakten aaneen en de kolomrelatie verdween. En een kop binnen zo'n
-    // container bereikte `headingPath` nooit, want de kopafhandeling hierboven
-    // kwam er niet aan te pas — Confluence-panels renderen regelmatig als
-    // `blockquote`, dus dan miste het fragment zijn kopcontext én zijn
-    // deeplink, en gold de kop-uitzondering op de ruisgrens niet.
+    // Only `pre` used to be here. A table inside an `li` or `blockquote`
+    // therefore went through `$el.text()` instead of through
+    // `tableToMarkdown`: cells stuck together and the column relation
+    // disappeared. And a heading inside such a container never reached
+    // `headingPath`, because the heading handling above never got a chance —
+    // Confluence panels regularly render as `blockquote`, so then the chunk
+    // missed its heading context and its deeplink, and the heading exception
+    // to the noise floor did not apply.
     if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && $el.find('pre,table,h1,h2,h3,h4,h5,h6').length) {
       stack.push(null);
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
@@ -312,13 +400,13 @@ export function extractPage(url: string, html: string): ExtractedPage {
     }
     if (tag === 'table') push(tableToMarkdown($, el));
     else if (tag === 'pre') {
-      // Een lege `<pre>` gaf ```\n\n``` — zeven tekens die zowel de
-      // `if (clean)`-controle als de lengtefilter passeerden en zo in het
-      // fragment, de prompt en de embedding belandden.
-      const ruw = $el.text();
-      if (ruw.trim()) push(fenceCode(ruw), true);
+      // An empty `<pre>` gave ```\n\n``` — seven characters that passed both
+      // the `if (clean)` check and the length filter and thus ended up in the
+      // chunk, the prompt and the embedding.
+      const raw = $el.text();
+      if (raw.trim()) push(fenceCode(raw), true);
     }
-    // Geneste lijsten komen als eigen <li> langs; hier alleen de eigen tekst.
+    // Nested lists come by as their own <li>; here only the element's own text.
     else if (tag === 'li') {
       push(`- ${squash($el.clone().find('ul,ol').remove().end().text())}`);
       const nested = $el.find('ul,ol').filter((_, list) => $(list).parents('li').first()[0] === el).toArray();

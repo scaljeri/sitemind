@@ -8,8 +8,17 @@ parentPort!.on('message', ({ id, method, args, cancellation }) => {
     const flag = new Int32Array(cancellation);
     const cancelled = () => Atomics.load(flag, 0) !== 0;
     if (cancelled()) return;
-    const value = method === 'stats' ? store.detailedStats()
-      : store.searchCandidates(args.question, args.vector, args.limit, args.model, args.sources, undefined, cancelled);
+    // Search and nothing else. There used to be a `stats` branch here that
+    // called `store.detailedStats()` — a LEFT JOIN with GROUP BY over every
+    // chunk, hundreds of milliseconds on 800,000 rows. This thread handles
+    // messages strictly serially, so for as long as that ran *every* question
+    // stood still. `src/app.ts` asks its own main-thread store for those
+    // numbers, so the branch was dead as well; an unknown method must say so
+    // rather than quietly answer something else.
+    if (method !== 'search') throw new Error(`Unknown search worker method "${method}".`);
+    const value = store.searchCandidates(
+      args.question, args.vector, args.limit, args.model, args.sources, undefined, cancelled,
+    );
     parentPort!.postMessage({ id, value });
   } catch (err) {
     parentPort!.postMessage({ id, error: { message: (err as Error).message, name: (err as Error).name } });

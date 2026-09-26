@@ -1,0 +1,197 @@
+/**
+ * What has to be shown, without showing anything.
+ *
+ * These decisions used to live in event listeners and render functions in
+ * `app.js`, and that file touches the DOM the moment it is imported — so there
+ * was no way to run them. Three of them also worked out the same rule three
+ * times independently ("everything selected is the same as no filter"); that one
+ * now lives in a single place.
+ */
+
+/**
+ * Is this the same as "no filter"?
+ *
+ * `null`, nothing selected and everything selected all three mean the same
+ * thing. That is not laziness: it keeps a shared link from freezing today's
+ * source list, and a source added tomorrow counts along by itself.
+ */
+export function allSelected(selected, sourceCount) {
+  return !selected || selected.size === 0 || selected.size === sourceCount;
+}
+
+/**
+ * The new source choice after a single checkbox has been toggled.
+ *
+ * Unchecking "All sources" would mean zero sources, and then there is nothing
+ * left to search; that is not a usable state, so it falls back to everything.
+ * The same goes for the last checkbox in the list.
+ */
+export function nextSources(allIds, current, id, checked) {
+  if (id === '*') return null;
+  const next = new Set(current ?? allIds);
+  if (checked) next.add(id);
+  else next.delete(id);
+  return allSelected(next, allIds.length) ? null : next;
+}
+
+/** Which checkboxes should be on, per row of the menu. */
+export function checkedState(selected, allIds) {
+  const all = allSelected(selected, allIds.length);
+  const out = new Map([['*', all]]);
+  for (const id of allIds) out.set(id, all || Boolean(selected?.has(id)));
+  return out;
+}
+
+/**
+ * The label on the button. Three cases, and the middle one is the reason this is
+ * not an ordinary `<select multiple>`: with exactly one source you want to see
+ * which one, with more a count is enough and a list would make the bar expand.
+ */
+export function sourcePickLabel(selected, sources, translate) {
+  if (allSelected(selected, sources.length)) return translate('sources.all');
+  if (selected.size === 1) {
+    const id = [...selected][0];
+    return sources.find((s) => s.id === id)?.title ?? id;
+  }
+  return translate('sources.count', { n: selected.size });
+}
+
+/**
+ * The language, in order of authority: what is in the URL (so that a shared link
+ * gives the same answer), then what this visitor chose earlier, then the
+ * language of their browser if we speak it, and otherwise Dutch.
+ *
+ * The three sources come in as values and are not read here: the `localStorage`
+ * of a private window throws, and it is up to the caller to catch that, not to
+ * this choice.
+ */
+export function pickLanguage({ fromUrl, stored, browserLanguages }, { isLanguage, browserLanguage, fallback }) {
+  if (fromUrl && isLanguage(fromUrl)) return fromUrl;
+  if (stored && isLanguage(stored)) return stored;
+  return browserLanguage(browserLanguages ?? []) ?? fallback;
+}
+
+/**
+ * What goes under the answer once the stream is finished.
+ *
+ * Keys out of four questions: did the stream end cleanly, if not did the server
+ * say why, did any text come out, and how many sources are there. The copy
+ * buttons should stay away on an empty answer — there is nothing to copy — and
+ * so should the footer of page mode if there are no sources.
+ *
+ * `failed` is the difference between "the server told us what went wrong" and
+ * "the connection went away". Without it every failure landed on
+ * `stream.interrupted`, so a 3000-character question made the status region say
+ * "The connection dropped" while the error box right next to it correctly said
+ * the question was too long — two different causes for the same event, and the
+ * one a screen reader hears was the invented one. It defaults to `false`, so a
+ * caller that does not know keeps the old reading: a stream that stops without
+ * a word is a dropped connection.
+ *
+ * `citationCount` is the number of *pages*, not of chunks. Four passages out of
+ * one manual are one row in the list underneath, and the status used to say
+ * "assembled from 8 sources" above three rows.
+ */
+export function finishState({ complete, failed = false, hasText, citationCount, mode }) {
+  const base = mode === 'page' ? 'page' : 'answer';
+  const stopped = failed ? 'stream.failed' : 'stream.interrupted';
+  return {
+    statusKey: !complete ? stopped : hasText ? `${base}.done` : `${base}.none`,
+    n: citationCount,
+    showActions: hasText,
+    showFoot: hasText && citationCount > 0,
+  };
+}
+
+/**
+ * The text of an error message for this visitor.
+ *
+ * The server speaks English — that is the language of the API — but the visitor
+ * reads the site in their own language. If the error carries a `code`, we look
+ * that up; if `i18n.js` does not know it, the English text from the server
+ * stays.
+ *
+ * That fallback is deliberately not a bare key on screen: a new error code from
+ * a newer server should give a readable sentence, not "error.toolong".
+ */
+export function errorText(error, { knows, translate }) {
+  if (typeof error === 'string') return error;
+  if (error?.code && knows(error.code)) return translate(error.code, error.values);
+  return error?.message ?? '';
+}
+
+/**
+ * The schemes a browser executes or embeds. The same set as `DANGEROUS_SCHEMES`
+ * in `src/upload.ts` and the list in `scripts/upload.js`; CLAUDE.md says all
+ * three copies have to match.
+ */
+const DANGEROUS_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:', 'blob:']);
+
+/**
+ * The `href` of a citation.
+ *
+ * The URL comes from outside and becomes an `href` here. A scheme of its own is
+ * allowed — a second brain links with `obsidian://` — but anything a browser
+ * executes or embeds is not. The server's check is the real boundary, this one
+ * is the second line.
+ *
+ * It has to ask the URL parser, not the raw string. A regex on the text was
+ * bypassable in every direction, measured in Chrome: `" javascript:alert(1)"`,
+ * `"java\tscript:alert(1)"`, `"java\nscript:alert(1)"` and a leading `\u0001`
+ * all failed the regex and yet came out of `new URL(...)` with
+ * `protocol === "javascript:"` — because the parser strips leading control
+ * characters and spaces and removes tabs and newlines from anywhere in the
+ * string. The other two copies of this denylist already used `new URL()` and
+ * caught all four.
+ *
+ * Something that will not parse cannot be judged, so it becomes `'#'` rather
+ * than an `href` nobody has looked at. A missing url does not come from here —
+ * `groupByPage` always delivers one — and is handed back untouched.
+ */
+export function safeSourceHref(url) {
+  if (!url) return url;
+  let protocol;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return '#';
+  }
+  return DANGEROUS_SCHEMES.has(protocol) ? '#' : url;
+}
+
+/** Some models wrap their HTML in ```html ... ``` anyway, despite the prompt. */
+export function stripCodeFence(text) {
+  return text.replace(/^\s*```(?:html)?\s*\n?/i, '').replace(/```\s*$/, '');
+}
+
+/**
+ * Takes `data-i18n-attr="placeholder:key,aria-label:key"` apart.
+ *
+ * Split on the first colon, not on every one: a key may contain one itself, and
+ * with `split(':')` it silently fell away — the attribute then stayed
+ * untranslated, and an untranslated placeholder is exactly what does not stand
+ * out.
+ */
+export function parseI18nAttrs(spec) {
+  const out = [];
+  for (const pair of (spec ?? '').split(',')) {
+    const colon = pair.indexOf(':');
+    if (colon === -1) continue;
+    const attr = pair.slice(0, colon).trim();
+    const key = pair.slice(colon + 1).trim();
+    if (attr && key) out.push([attr, key]);
+  }
+  return out;
+}
+
+/**
+ * The source number behind a clicked citation.
+ *
+ * Two renderers, two shapes: `markdown.js` sets `data-cite`, and what comes out
+ * of `sanitize.js` carries only `href="#source-N"`. Both have to be clickable.
+ */
+export function citeNumber({ dataCite, href }) {
+  if (dataCite) return dataCite;
+  const match = /^#source-(\d+)$/.exec(href ?? '');
+  return match ? match[1] : null;
+}

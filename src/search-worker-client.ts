@@ -1,22 +1,48 @@
 import { Worker } from 'node:worker_threads';
 import type { AppConfig } from './config.js';
-import type { Store, SourceStats } from './store.js';
+import type { Store } from './store.js';
 import { QueueFullError } from './work-queue.js';
 
 type Candidates = ReturnType<Store['searchCandidates']>;
 
-/** Eén worker bezit de vectorkopie; geen grote matrices over de HTTP-thread versturen. */
-/** Hoe vaak we een gestorven worker opnieuw opstarten voordat we het opgeven. */
-const MAX_HERSTARTS = 5;
+/** One worker owns the vector copy; do not send large matrices over the HTTP thread. */
+/** How often we restart a dead worker before we give up. */
+const MAX_RESTARTS = 5;
+
+/**
+ * What has to happen when the search worker stops.
+ *
+ * `stop` when the app is shutting down: then stopping is the intention and
+ * restarting would produce a loop. `giveUp` after too many attempts in a row,
+ * because then it is not an incident but an error that keeps coming back.
+ * Otherwise `restart`: the worker carries the vector matrices, so OOM is the
+ * most likely ending here and that is exactly what is recoverable — starting
+ * over yields an empty cache.
+ */
+export function restartDecision(
+  shuttingDown: boolean,
+  restarts: number,
+  max: number,
+  reason: string,
+): { action: 'stop' } | { action: 'giveUp' | 'restart'; message: string } {
+  if (shuttingDown) return { action: 'stop' };
+  if (restarts >= max) {
+    return {
+      action: 'giveUp',
+      message: `The search worker has stopped ${restarts}× in a row (${reason}) and will not be started again.`,
+    };
+  }
+  return { action: 'restart', message: `Search worker stopped (${reason}); restart ${restarts + 1}/${max}.` };
+}
 
 export class SearchWorker {
   private worker!: Worker;
   private sequence = 0;
   private stopped: Error | null = null;
   private closing = false;
-  private herstarts = 0;
-  /** De laatste crash, ook als de herstart lukte; `/api/status` toont hem. */
-  private laatsteCrash: string | null = null;
+  private restarts = 0;
+  /** The last crash, even if the restart succeeded; `/api/status` shows it. */
+  private lastCrash: string | null = null;
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
   constructor(private readonly cfg: AppConfig) {
     this.spawn();
@@ -36,25 +62,35 @@ export class SearchWorker {
       if (error) call.reject(Object.assign(new Error(error.message), { name: error.name }));
       else call.resolve(value);
     });
-    // Een dode worker was permanent dood: `stopped` werd gezet en nooit gewist,
-    // dus elke vraag faalde de rest van de procesduur — terwijl `/api/status`
-    // groen bleef, want die leest de store op de hoofdthread. De worker draagt
-    // de vectormatrices, dus OOM is hier het waarschijnlijkste einde en juist
-    // dát is herstelbaar: opnieuw beginnen levert een lege cache op.
+    // A dead worker was permanently dead: `stopped` was set and never cleared,
+    // so every question failed for the rest of the process lifetime — while
+    // `/api/status` stayed green, because that reads the store on the main
+    // thread. The worker carries the vector matrices, so OOM is the most likely
+    // ending here and that is exactly what is recoverable: starting over yields
+    // an empty cache.
+    // One crash, one restart. Node emits `'error'` *and* `'exit'` for the same
+    // crash, so without this latch every crash spawned two replacements: memory
+    // doubled at the exact moment the worker had just run out of it, the old
+    // worker stayed alive as an orphan, and the restart budget of five was
+    // spent after two and a half real crashes.
+    const worker = this.worker;
+    let handled = false;
     const stop = (err: Error) => {
+      if (handled) return;
+      handled = true;
+      void worker.terminate();
       for (const call of this.pending.values()) call.reject(err);
       this.pending.clear();
-      if (this.closing) { this.stopped = err; return; }
-      this.laatsteCrash = err.message;
-      if (this.herstarts >= MAX_HERSTARTS) {
-        this.stopped = new Error(
-          `De zoekworker is ${this.herstarts}× achter elkaar gestopt (${err.message}) en wordt niet opnieuw gestart.`,
-        );
-        console.error(`  ⚠️  ${this.stopped.message}`);
+      const decision = restartDecision(this.closing, this.restarts, MAX_RESTARTS, err.message);
+      if (decision.action === 'stop') { this.stopped = err; return; }
+      this.lastCrash = err.message;
+      if (decision.action === 'giveUp') {
+        this.stopped = new Error(decision.message);
+        console.error(`  ⚠️  ${decision.message}`);
         return;
       }
-      this.herstarts++;
-      console.error(`  ⚠️  Zoekworker gestopt (${err.message}); herstart ${this.herstarts}/${MAX_HERSTARTS}.`);
+      this.restarts++;
+      console.error(`  ⚠️  ${decision.message}`);
       this.spawn();
     };
     this.worker.on('error', stop);
@@ -63,9 +99,9 @@ export class SearchWorker {
     });
   }
 
-  /** Wat `/api/status` moet tonen: zoeken kan stuk zijn terwijl de index klopt. */
+  /** What `/api/status` has to show: search can be broken while the index is fine. */
   health(): { ok: boolean; lastCrash: string | null; restarts: number } {
-    return { ok: this.stopped === null, lastCrash: this.laatsteCrash, restarts: this.herstarts };
+    return { ok: this.stopped === null, lastCrash: this.lastCrash, restarts: this.restarts };
   }
 
   private request<T>(method: string, args: unknown, signal?: AbortSignal): Promise<T> {
@@ -85,7 +121,11 @@ export class SearchWorker {
         reject(signal?.reason);
       };
       this.pending.set(id, {
-        resolve: (value) => { finish(); resolve(value as T); },
+        // A restart that goes on to serve a request has recovered, so the
+        // budget starts over. Without this reset "five times in a row" quietly
+        // means "five times ever": a worker that OOMs once a week and recovers
+        // every time still gives up after a few weeks of uptime.
+        resolve: (value) => { this.restarts = 0; finish(); resolve(value as T); },
         reject: (err) => { finish(); reject(err); },
       });
       signal?.addEventListener('abort', abort, { once: true });
@@ -98,7 +138,6 @@ export class SearchWorker {
     return this.request('search', { question, vector, limit, model, sources }, signal);
   }
 
-  detailedStats(signal?: AbortSignal): Promise<SourceStats[]> { return this.request('stats', {}, signal); }
   async close(): Promise<void> {
     this.closing = true;
     await this.worker.terminate();

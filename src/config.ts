@@ -2,59 +2,59 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 /**
- * Een gedeclareerde bron. Meer is het niet: de app haalt zelf niets meer op, hij
- * ontvángt. Wat er in een bron terechtkomt bepaalt het script dat naar
- * `POST /api/upload/:source` uploadt — een export uit Jira, uit Confluence,
- * of waar dan ook vandaan.
+ * A declared source. That is all it is: the app no longer fetches anything
+ * itself, it receives. What ends up in a source is decided by the script that
+ * uploads to `POST /api/upload/:source` — an export from Jira, from Confluence,
+ * or from wherever else.
  *
- * Dat is de reden dat `url`, `path`, `scope`, `maxPages`, `include` en
- * `exclude` hier niet meer staan: dat zijn instructies voor wie ophaalt, en die
- * woont buiten de app.
+ * That is the reason `url`, `path`, `scope`, `maxPages`, `include` and
+ * `exclude` are no longer here: those are instructions for whoever fetches, and
+ * that lives outside the app.
  */
 export interface Source {
   /**
-   * De identiteit van deze bron, door jou gekozen en niet afgeleid. Hij komt
-   * onder `pages.source` te staan, `pruneSourcesExcept` werkt erop, en hij staat
-   * in `?sources=` van een gedeelde link.
+   * The identity of this source, chosen by you and not derived. It ends up
+   * under `pages.source`, `pruneSourcesExcept` works on it, and it appears in
+   * `?sources=` of a shared link.
    *
-   * Expliciet, omdat een afgeleide sleutel al een keer een complete index heeft
-   * gewist: die was `file://` plus het absolute pad, dus dezelfde config in een
-   * container (werkmap `/app`) gaf een andere sleutel en de eerste run ruimde
-   * alles op wat hij niet terugzag — in stilte, want dat ziet er van binnen
-   * precies zo uit als een bron die je zelf uit de config haalde.
+   * Explicit, because a derived key has already wiped a complete index once:
+   * it was `file://` plus the absolute path, so the same config in a container
+   * (working directory `/app`) gave a different key and the first run cleaned
+   * up everything it did not see again — silently, because from the inside that
+   * looks exactly like a source you removed from the config yourself.
    *
-   * Hij is daarmee ook **permanent**: verander je hem, dan is de inhoud eronder
-   * wees en ruimt de volgende start hem op. Er is bewust geen hernoemhulp — één
-   * pad dat zelden gedraaid wordt, is één pad dat zelden klopt.
+   * That also makes it **permanent**: change it and the content underneath is
+   * orphaned, and the next start cleans it up. There is deliberately no rename
+   * helper — a path that is rarely exercised is a path that is rarely correct.
    *
-   * Beperkt tot letters, cijfers, `.`, `_` en `-`: hij gaat onversleuteld de
-   * querystring in.
+   * Limited to letters, digits, `.`, `_` and `-`: it goes into the query string
+   * unencoded.
    */
   id: string;
   /**
-   * Het label in de bron-keuze van de UI en op de verwijzingen onder een
-   * antwoord. Verplicht: er is niets meer om op terug te vallen sinds de app
-   * niet meer crawlt en dus geen paginatitel meer "ziet".
+   * The label in the source picker of the UI and on the citations under an
+   * answer. Required: there is nothing left to fall back on now that the app no
+   * longer crawls and therefore no longer "sees" a page title.
    */
   title: string;
 }
 
-/** Wat elk modelendpoint gemeen heeft. */
+/** What every model endpoint has in common. */
 interface Endpoint {
   host: string;
   /**
-   * Leeg = bij het opstarten zelf ontdekken. Zijn er meerdere, dan wint de
-   * eerste — met de keuze én de lijst in de terminal, want een verkeerd geraden
-   * embed-model levert vectoren op die nergens op slaan.
+   * Empty = discover it at startup. If there are several, the first one wins —
+   * with the choice and the list in the terminal, because a wrongly guessed
+   * embed model yields vectors that mean nothing.
    */
   model: string;
-  /** `auto` (ontdekken), `ollama` (eigen API) of `openai` (vLLM en verwanten). */
+  /** `auto` (discover), `ollama` (its own API) or `openai` (vLLM and relatives). */
   protocol: string;
   /**
-   * Hoe lang Ollama het model na een verzoek in het geheugen houdt. Een string
-   * moet een Go-duur zijn (`10m`, `30s`); getallen zijn seconden, en `-1`
-   * (zonder aanhalingstekens) betekent onbeperkt. Bij `openai` genegeerd — daar
-   * staat het model altijd geladen.
+   * How long Ollama keeps the model in memory after a request. A string must be
+   * a Go duration (`10m`, `30s`); numbers are seconds, and `-1` (without
+   * quotes) means unlimited. Ignored for `openai` — there the model is always
+   * loaded.
    */
   keepAlive: string | number;
 }
@@ -62,27 +62,28 @@ interface Endpoint {
 export interface ChatEndpoint extends Endpoint {
   temperature: number;
   /**
-   * Het contextvenster. Bij Ollama sturen we dit mee als `num_ctx`; bij een
-   * OpenAI-compatibele server ligt het vast bij het starten (`--max-model-len`)
-   * en is deze waarde dus een *aanname over die server*, die alleen het
-   * promptbudget begrenst. Zet hem gelijk, anders over- of onderschat je het.
+   * The context window. For Ollama we send this along as `num_ctx`; for an
+   * OpenAI-compatible server it is fixed at startup (`--max-model-len`) and
+   * this value is therefore an *assumption about that server*, which only
+   * bounds the prompt budget. Keep it in sync, otherwise you over- or
+   * underestimate it.
    */
   numCtx: number;
-  /** Hoe lang bij het opstarten op de modelserver gewacht wordt. */
+  /** How long to wait for the model server at startup. */
   startupTimeoutMs: number;
-  /** Het model bij het opstarten alvast inladen. */
+  /** Load the model at startup already. */
   warmup: boolean;
   /**
-   * Bovengrens op de lengte van één antwoord. Zonder deze grens genereert een
-   * model dat geen einde-signaal geeft door tot het contextvenster vol is —
-   * minutenlang, met een bezet modelslot.
+   * Upper bound on the length of a single answer. Without this bound a model
+   * that gives no end signal keeps generating until the context window is full
+   * — for minutes, with a model slot occupied.
    */
   maxTokens: number;
   /**
-   * De systeemtekst in de eerste user-beurt vouwen in plaats van als eigen
-   * bericht sturen. Nodig voor chat-templates die geen system-role kennen
-   * (de Gemma-familie); staat dit uit, dan wordt het na één HTTP 400 alsnog
-   * automatisch aangezet.
+   * Fold the system text into the first user turn instead of sending it as its
+   * own message. Needed for chat templates that do not know a system role (the
+   * Gemma family); if this is off, it is still switched on automatically after
+   * one HTTP 400.
    */
   foldSystemPrompt: boolean;
 }
@@ -93,59 +94,57 @@ export interface AppConfig {
   title: string;
   subtitle: string;
   /**
-   * De bronnen waar inhoud onder mag vallen. Alleen declaraties: de app haalt
-   * niets meer op, dus er staat niet bij wáár de inhoud vandaan komt. Pushen
-   * kan alleen naar een id die hier staat.
+   * The sources that content may fall under. Declarations only: the app no
+   * longer fetches anything, so it does not say where the content comes from.
+   * Pushing is only possible to an id that is listed here.
    */
   sources: Source[];
-  /** Het model dat antwoorden schrijft. Mag op een remote GPU-machine staan. */
+  /** The model that writes answers. May live on a remote GPU machine. */
   chat: ChatEndpoint;
   /**
-   * Het model dat vectoren maakt — bij het indexeren én bij elke vraag opnieuw,
-   * want de vraag moet in dezelfde vectorruimte belanden als de fragmenten.
-   * `null` betekent: geen vectoren, alleen trefwoordzoeken. Dat is een geldige
-   * keuze (een image met een ingebakken index en alleen een chatmodel), maar het
-   * kost je precies het semantische zoeken, dus de app zegt het hardop.
+   * The model that makes vectors — while indexing and again for every question,
+   * because the question has to end up in the same vector space as the chunks.
+   * `null` means: no vectors, keyword search only. That is a valid choice (an
+   * image with a baked-in index and only a chat model), but it costs you
+   * exactly the semantic search, so the app says so out loud.
    */
   embed: EmbedEndpoint | null;
   chunk: { targetChars: number; overlapChars: number; minChars: number };
   search: {
     candidates: number;
-    /** Bovengrens voor gecachete vectormatrices; 0 schakelt caching uit. */
+    /** Upper bound for cached vector matrices; 0 disables caching. */
     vectorCacheMiB: number;
     topK: number;
     minScore: number;
-    /** Ondergrens voor cosine, vóór RRF. Stem af met eigen evaluatievragen. */
+    /** Lower bound for cosine, before RRF. Tune it with your own evaluation questions. */
     minVectorScore: number;
     /**
-     * Hoe zwaar de leeftijd van een pagina meeweegt, als factor op de
-     * RRF-score: `1 + boost` voor iets van nu, `1` op de halfwaardetijd,
-     * `1 - boost` voor iets veel ouders. `0` zet het uit.
+     * How heavily the age of a page weighs, as a factor on the RRF score:
+     * `1 + boost` for something from now, `1` at the half-life, `1 - boost`
+     * for something much older. `0` turns it off.
      *
-     * Het middelpunt ligt bewust op 1, zodat een pagina zónder datum — elke
-     * gecrawlde pagina — neutraal is. Een factor die alleen omhoog kan, zou
-     * elk gedateerd item elke ongedateerde pagina laten verslaan puur omdat
-     * het een datum draagt.
+     * The midpoint is deliberately at 1, so that a page without a date — every
+     * crawled page — is neutral. A factor that can only go up would let every
+     * dated item beat every undated page purely because it carries a date.
      *
-     * Twee losse velden en geen genest object: `mergeSection` is ondiep en
-     * `controleerTypen` kijkt naar primitieven, dus een genest object zou
-     * ongecontroleerd binnenkomen — precies de stilte waar de rest van dit
-     * bestand tegen beschermt.
+     * Two separate fields and not a nested object: `mergeSection` is shallow
+     * and `checkTypes` looks at primitives, so a nested object would come in
+     * unchecked — exactly the silence the rest of this file protects against.
      */
     recencyBoost: number;
-    /** Na hoeveel dagen de weging op 1 uitkomt; zie `recencyBoost`. */
+    /** After how many days the weighting comes out at 1; see `recencyBoost`. */
     recencyHalfLifeDays: number;
   };
   server: {
     port: number;
     host: string;
     /**
-     * Hoe groot het hele uploadverzoek mag zijn, in bytes.
+     * How large the whole upload request may be, in bytes.
      *
-     * Fastify staat standaard 1 MB toe, en dat is voor een lange
-     * Confluence-pagina te weinig — die kreeg dan een kale `Payload Too Large`
-     * terug. Instelbaar omdat de grens van je inhoud afhangt en niet van de
-     * app. Ook bij een array geldt deze grens voor het hele verzoek.
+     * Fastify allows 1 MB by default, and that is too little for a long
+     * Confluence page — it got a bare `Payload Too Large` back. Configurable
+     * because the limit depends on your content and not on the app. For an
+     * array too, this limit applies to the whole request.
      */
     maxUploadBytes: number;
     questionConcurrency: number;
@@ -161,18 +160,18 @@ export interface AppConfig {
 }
 
 /**
- * De omgevingsvariabelen heetten `AI_SITE_*` voordat het project SiteMind werd.
- * Stil negeren van de oude naam is het ergste van drie kwaden: wie
- * `AI_SITE_INSECURE_TLS=1` zet en niets ziet gebeuren, denkt dat de vlag werkt.
- * Stil accepteren is net zo goed fout — dan blijft de oude naam eeuwig leven.
- * Dus: één duidelijke fout die de nieuwe naam noemt.
+ * The environment variables were called `AI_SITE_*` before the project became
+ * SiteMind. Silently ignoring the old name is the worst of three evils: whoever
+ * sets `AI_SITE_INSECURE_TLS=1` and sees nothing happen thinks the flag works.
+ * Silently accepting it is just as wrong — then the old name lives on forever.
+ * So: one clear error that names the new name.
  */
-export function readEnv(naam: string): string | undefined {
-  const nieuw = process.env[`SITEMIND_${naam}`];
-  if (nieuw !== undefined) return nieuw;
-  if (process.env[`AI_SITE_${naam}`] !== undefined) {
+export function readEnv(name: string): string | undefined {
+  const current = process.env[`SITEMIND_${name}`];
+  if (current !== undefined) return current;
+  if (process.env[`AI_SITE_${name}`] !== undefined) {
     throw new Error(
-      `AI_SITE_${naam} bestaat niet meer — de variabele heet sinds de naamswijziging SITEMIND_${naam}.`,
+      `AI_SITE_${name} no longer exists — since the rename the variable is called SITEMIND_${name}.`,
     );
   }
   return undefined;
@@ -180,7 +179,7 @@ export function readEnv(naam: string): string | undefined {
 
 const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } = {
   title: 'SiteMind',
-  subtitle: 'Je site denkt met je mee',
+  subtitle: 'Your site thinks along with you',
   chat: {
     host: 'http://127.0.0.1:11434',
     model: '',
@@ -200,9 +199,9 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
     keepAlive: '10m',
   },
   chunk: { targetChars: 1400, overlapChars: 200, minChars: 120 },
-  // De twee recency-waarden zijn beredeneerd, niet gemeten: er was nog geen
-  // gedateerde inhoud om ze op te toetsen. Zet `recencyBoost` op 0 om de
-  // weging uit te zetten en exact de oude volgorde terug te krijgen.
+  // The two recency values are reasoned, not measured: there was no dated
+  // content yet to test them against. Set `recencyBoost` to 0 to turn the
+  // weighting off and get exactly the old ordering back.
   search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.15, recencyHalfLifeDays: 180 },
   server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024,
     questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 8,
@@ -211,62 +210,62 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
   dbPath: 'data/index.db',
 };
 
-/** Zie `Source.id`: hij belandt in een querystring, dus geen vrije tekst. */
-const ID_PATROON = /^[A-Za-z0-9._-]+$/;
+/** See `Source.id`: it ends up in a query string, so no free text. */
+const ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** OLLAMA_HOST mag "host:poort" zijn; onze fetch heeft een volledige URL nodig. */
-function normalizeHost(value: string): string {
+/** OLLAMA_HOST may be "host:port"; our fetch needs a full URL. */
+export function normalizeHost(value: string): string {
   const trimmed = value.trim();
   return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
 }
 
 /**
- * Ondiepe merge per sectie. Geeft altijd een kopie terug — anders zou een
- * latere wijziging (zoals de OLLAMA_HOST-override) het module-globale
- * DEFAULTS-object vervuilen.
+ * Shallow merge per section. Always returns a copy — otherwise a later change
+ * (such as the OLLAMA_HOST override) would pollute the module-global DEFAULTS
+ * object.
  *
- * Onbekende sleutels zijn nu een fout in plaats van stilte. `"timeoutms": 1`
- * laadde zonder één woord met de standaard van 20 seconden erin, en `"ollma"`
- * op topniveau verdween helemaal — je denkt dan dat je iets hebt ingesteld
- * terwijl er niets gebeurt, en dat is niet te onderscheiden van een bug.
+ * Unknown keys are now an error instead of silence. `"timeoutms": 1` loaded
+ * without a single word with the default of 20 seconds in it, and `"ollma"`
+ * at the top level disappeared entirely — you then think you have configured
+ * something while nothing happens, and that is indistinguishable from a bug.
  */
-function mergeSection<T extends object>(base: T, override: unknown, waar: string, bron: string): T {
+export function mergeSection<T extends object>(base: T, override: unknown, where: string, source: string): T {
   if (!isRecord(override)) {
     if (override !== undefined) {
-      throw new Error(`${waar} in ${bron} moet een object zijn (kreeg: ${JSON.stringify(override)}).`);
+      throw new Error(`${where} in ${source} must be an object (got: ${JSON.stringify(override)}).`);
     }
     return { ...base };
   }
-  const onbekend = Object.keys(override).filter((k) => !(k in base));
-  if (onbekend.length) {
+  const unknown = Object.keys(override).filter((k) => !(k in base));
+  if (unknown.length) {
     throw new Error(
-      `Onbekende sleutel${onbekend.length > 1 ? 's' : ''} ${onbekend.map((k) => `"${waar}.${k}"`).join(', ')} ` +
-        `in ${bron}. Bekend zijn: ${Object.keys(base).join(', ')}.`,
+      `Unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${where}.${k}"`).join(', ')} ` +
+        `in ${source}. Known are: ${Object.keys(base).join(', ')}.`,
     );
   }
   const merged = { ...base, ...override } as T;
-  controleerTypen(base, merged, waar, bron);
+  checkTypes(base, merged, where, source);
   return merged;
 }
 
 /**
- * Elk veld moet het type van zijn standaardwaarde houden, en getallen moeten
- * bruikbaar zijn. Zonder deze controle kwam `concurrency: "vier"` als NaN in
- * `Array.from({ length: NaN })` terecht: nul workers, nul pagina's, en een
- * diagnose die je naar het netwerk stuurde voor een tikfout in de config.
+ * Every field must keep the type of its default value, and numbers must be
+ * usable. Without this check `concurrency: "four"` ended up as NaN in
+ * `Array.from({ length: NaN })`: zero workers, zero pages, and a diagnosis that
+ * sent you to the network for a typo in the config.
  */
 /**
- * Velden waar nul geen betekenis heeft maar wél stil doorwerkt: `concurrency: 0`
- * gaf nul workers en dus nul pagina's, `topK: 0` gaf nooit bronnen, en
- * `targetChars: 0` liet het chunken op een `RangeError` stuklopen. Nul is
- * elders juist zinvol (`minScore`, `requestDelayMs`, `maxAgeHours`), dus dit is
- * een lijst en geen algemene regel.
+ * Fields where zero has no meaning but does quietly take effect:
+ * `concurrency: 0` gave zero workers and therefore zero pages, `topK: 0` never
+ * gave any sources, and `targetChars: 0` made the chunking fail on a
+ * `RangeError`. Zero is meaningful elsewhere (`minScore`, `requestDelayMs`,
+ * `maxAgeHours`), so this is a list and not a general rule.
  */
-const MINSTENS_EEN = new Set([
+const AT_LEAST_ONE = new Set([
   'search.recencyHalfLifeDays',
   'chunk.targetChars',
   'chunk.minChars',
@@ -285,43 +284,158 @@ const MINSTENS_EEN = new Set([
   'server.embedBatchBytes',
 ]);
 
-function controleerTypen<T extends object>(base: T, merged: T, waar: string, bron: string): void {
+export function checkTypes<T extends object>(base: T, merged: T, where: string, source: string): void {
   for (const key of Object.keys(base) as (keyof T & string)[]) {
-    const standaard = base[key];
-    const waarde = merged[key];
-    const pad = `${waar}.${key}`;
+    const defaultValue = base[key];
+    const value = merged[key];
+    const path = `${where}.${key}`;
 
-    if (typeof standaard === 'boolean' && typeof waarde !== 'boolean') {
-      throw new Error(`${pad} in ${bron} moet true of false zijn (kreeg: ${JSON.stringify(waarde)}).`);
+    if (typeof defaultValue === 'boolean' && typeof value !== 'boolean') {
+      throw new Error(`${path} in ${source} must be true or false (got: ${JSON.stringify(value)}).`);
     }
-    if (typeof standaard === 'number') {
-      if (typeof waarde !== 'number' || !Number.isFinite(waarde) || waarde < 0) {
+    if (typeof defaultValue === 'number') {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         throw new Error(
-          `${pad} in ${bron} moet een getal van 0 of hoger zijn (kreeg: ${JSON.stringify(waarde)}).`,
+          `${path} in ${source} must be a number of 0 or higher (got: ${JSON.stringify(value)}).`,
         );
       }
-      if (MINSTENS_EEN.has(pad) && waarde < 1) {
+      if (AT_LEAST_ONE.has(path) && value < 1) {
         throw new Error(
-          `${pad} in ${bron} moet minstens 1 zijn (kreeg: ${JSON.stringify(waarde)}); ` +
-            'met 0 doet de app niets en meldt dat niet.',
+          `${path} in ${source} must be at least 1 (got: ${JSON.stringify(value)}); ` +
+            'with 0 the app does nothing and does not report that.',
         );
       }
-      if ((pad.startsWith('server.') || ['chat.numCtx', 'chat.maxTokens', 'search.topK', 'search.candidates'].includes(pad)) && !Number.isInteger(waarde)) {
-        throw new Error(`${pad} moet een geheel getal zijn.`);
+      if ((path.startsWith('server.') || ['chat.numCtx', 'chat.maxTokens', 'search.topK', 'search.candidates'].includes(path)) && !Number.isInteger(value)) {
+        throw new Error(`${path} must be a whole number.`);
       }
-      if (['search.minVectorScore', 'search.recencyBoost'].includes(pad) && waarde > 1) {
-        throw new Error(`${pad} moet tussen 0 en 1 liggen.`);
+      if (['search.minVectorScore', 'search.recencyBoost'].includes(path) && value > 1) {
+        throw new Error(`${path} must lie between 0 and 1.`);
       }
     }
-    // Strings met een vrije vorm (host, keepAlive) worden elders gecontroleerd;
-    // hier alleen dat het type niet omslaat. De getal-uitzondering bestaat voor
-    // `keepAlive: string | number` en gold per ongeluk voor élk tekstveld:
-    // `"model": 3` kwam er zo doorheen en knalde pas in `provider.ts` op
-    // `.trim()` — een TypeError, dus geen ModelError, dus geen nette melding.
-    const magGetal = pad.endsWith('.keepAlive');
-    if (typeof standaard === 'string' && typeof waarde !== 'string' && !(magGetal && typeof waarde === 'number')) {
-      throw new Error(`${pad} in ${bron} moet tekst zijn (kreeg: ${JSON.stringify(waarde)}).`);
+    // Strings with a free form (host, keepAlive) are checked elsewhere; here
+    // only that the type does not flip. The number exception exists for
+    // `keepAlive: string | number` and applied by accident to every text field:
+    // `"model": 3` got through that way and only blew up in `provider.ts` on
+    // `.trim()` — a TypeError, so no ModelError, so no proper message.
+    const mayBeNumber = path.endsWith('.keepAlive');
+    if (typeof defaultValue === 'string' && typeof value !== 'string' && !(mayBeNumber && typeof value === 'number')) {
+      throw new Error(`${path} in ${source} must be text (got: ${JSON.stringify(value)}).`);
     }
+  }
+}
+
+/**
+ * The `sources[]` array from the config, checked field by field.
+ *
+ * Every line here covers a case that went wrong silently: a bare URL string
+ * from the time the app still crawled, an id with characters the query string
+ * cannot bear, two sources with the same id (they then share their pages, their
+ * label and their cleanup, and that is invisible in the index), a missing title
+ * that makes the source picker show the bare id, and the six fields that moved
+ * away along with the crawling.
+ */
+export function readSources(sourcesRaw: readonly unknown[]): Source[] {
+  const KNOWN_KEYS = ['id', 'title'];
+  const seenIds = new Map<string, number>();
+  return sourcesRaw.map((entry, i): Source => {
+    if (!isRecord(entry)) {
+      throw new Error(
+        `sources[${i}] must be an object with "id" and "title"` +
+          `${typeof entry === 'string' ? ' — a bare URL string cannot carry an "id", and the app no longer crawls itself' : ''}.`,
+      );
+    }
+    const obj = entry;
+
+    if (typeof obj.id !== 'string' || !obj.id.trim()) {
+      throw new Error(
+        `sources[${i}] has no "id". Pick one yourself (for example "handbook"); ` +
+          `it is the identity of this source in the index, in shared links, and in the URL ` +
+          `you push to (POST /api/upload/<id>).`,
+      );
+    }
+    const id = obj.id.trim();
+    if (!ID_PATTERN.test(id)) {
+      throw new Error(
+        `sources[${i}].id may only contain letters, digits, "." , "_" and "-" ` +
+          `(got: ${JSON.stringify(obj.id)}). It goes into the query string unencoded.`,
+      );
+    }
+    // Two sources with the same id share their pages, their label and their
+    // cleanup — and that is invisible in the index.
+    const previous = seenIds.get(id);
+    if (previous !== undefined) {
+      throw new Error(
+        `sources[${i}].id "${id}" is already used by sources[${previous}]; an id should be unique.`,
+      );
+    }
+    seenIds.set(id, i);
+
+    // Required, unlike before. There is nothing left to fall back on: the app
+    // no longer crawls and therefore never sees a page title that could serve
+    // as a label. Without this requirement the source picker would show the
+    // bare id.
+    if (typeof obj.title !== 'string' || !obj.title.trim()) {
+      throw new Error(
+        `sources[${i}].title is missing or empty. It is required: it appears in the source picker ` +
+          `and on every citation under an answer, and there is nothing to fall back on.`,
+      );
+    }
+
+    // These fields are listed here by name, because they say something about
+    // fetching — and the app does not do that. "Unknown key" would send you
+    // looking for a typo that is not there.
+    const moved = ['url', 'path', 'scope', 'maxPages', 'include', 'exclude'].filter(
+      (k) => k in obj,
+    );
+    if (moved.length) {
+      throw new Error(
+        `sources[${i}] has ${moved.map((k) => `"${k}"`).join(', ')}. Those no longer belong in the ` +
+          `app config: the app no longer fetches anything itself. Put them in the invocation of the ` +
+          `script that uploads to this source.`,
+      );
+    }
+    const unknown = Object.keys(obj).filter((k) => !KNOWN_KEYS.includes(k));
+    if (unknown.length) {
+      throw new Error(
+        `sources[${i}] has unknown key(s) ${unknown.map((k) => `"${k}"`).join(', ')}. ` +
+          `Known are: ${KNOWN_KEYS.join(', ')}.`,
+      );
+    }
+
+    return { id, title: obj.title.trim() };
+  });
+}
+
+/**
+ * What a model endpoint has to get right before a single request goes out.
+ *
+ * Normalizes `host` in place: `"localhost:11434"` loaded just fine and only
+ * died on the first request with `Invalid URL`, presented as "start
+ * `ollama serve`" — the wrong next step.
+ */
+export function validateEndpoint(ep: { host: string; protocol: string; keepAlive: string | number }, where: string): void {
+  // Ollama parses this value with Go's time.ParseDuration: `"-1"` as a string
+  // gives HTTP 400 ("missing unit in duration"), and that came out as "Start the
+  // server with `ollama serve`" while Ollama was simply running. Catching it
+  // here is the difference between an incomprehensible failure and one clear line.
+  if (typeof ep.keepAlive === 'string' && !/^-?\d+(ms|s|m|h)$/.test(ep.keepAlive.trim())) {
+    throw new Error(
+      `${where}.keepAlive must be a duration with a unit ("10m", "30s") or a number in seconds ` +
+        `(-1 without quotes = unlimited). Got: ${JSON.stringify(ep.keepAlive)}.`,
+    );
+  }
+  if (!['auto', 'ollama', 'openai'].includes(String(ep.protocol))) {
+    throw new Error(
+      `${where}.protocol must be "auto", "ollama" or "openai" (got: ${JSON.stringify(ep.protocol)}). ` +
+        '"auto" works it out itself at startup.',
+    );
+  }
+  ep.host = normalizeHost(String(ep.host));
+  try {
+    const u = new URL(ep.host);
+    if (!u.hostname) throw new Error('no hostname');
+  } catch {
+    throw new Error(`${where}.host is not a usable URL: ${JSON.stringify(ep.host)}.`);
   }
 }
 
@@ -331,247 +445,155 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   try {
     raw = JSON.parse(await readFile(abs, 'utf8'));
   } catch (err) {
-    throw new Error(`Kon config niet lezen (${abs}): ${(err as Error).message}`);
+    throw new Error(`Could not read config (${abs}): ${(err as Error).message}`);
   }
-  if (!isRecord(raw)) throw new Error(`Config ${abs} moet een JSON-object zijn.`);
+  if (!isRecord(raw)) throw new Error(`Config ${abs} must be a JSON object.`);
 
-  // Stil accepteren van de oude naam laat twee namen naast elkaar leven; stil
-  // negeren geeft "geen sources-array" als diagnose van een config die er vol
-  // uitziet. Dus één fout die de oude naam bij naam noemt — zoals `readEnv`
-  // dat voor de AI_SITE_-variabelen doet.
+  // Silently accepting the old name lets two names live side by side; silently
+  // ignoring it gives "no sources array" as the diagnosis of a config that looks
+  // perfectly full. So one error that names the old name explicitly — the way
+  // `readEnv` does for the AI_SITE_ variables.
   if (raw.sources === undefined && raw.sites !== undefined) {
     throw new Error(
-      `Config ${abs} gebruikt "sites"; die sleutel heet nu "sources". De app haalt zelf geen ` +
-        `inhoud meer op — een bron is nu alleen een declaratie ({ "id", "title" }) waar een script ` +
-        `naartoe pusht. Hernoem de sleutel en geef elke bron een "id" en een "title".`,
+      `Config ${abs} uses "sites"; that key is now called "sources". The app no longer fetches any ` +
+        `content itself — a source is now only a declaration ({ "id", "title" }) that a script ` +
+        `pushes to. Rename the key and give every source an "id" and a "title".`,
     );
   }
 
   const sourcesRaw = raw.sources;
   if (!Array.isArray(sourcesRaw) || sourcesRaw.length === 0) {
-    throw new Error(`Config ${abs} heeft geen "sources"-array met minstens één bron.`);
+    throw new Error(`Config ${abs} has no "sources" array with at least one source.`);
   }
 
-  const BEKENDE_SLEUTELS = ['id', 'title'];
-  const gezieneIds = new Map<string, number>();
-  const sources: Source[] = sourcesRaw.map((entry, i) => {
-    if (!isRecord(entry)) {
-      throw new Error(
-        `sources[${i}] moet een object zijn met "id" en "title"` +
-          `${typeof entry === 'string' ? ' — een kale URL-string kan geen "id" dragen, en de app crawlt niet meer zelf' : ''}.`,
-      );
-    }
-    const obj = entry;
+  const sources = readSources(sourcesRaw);
 
-    if (typeof obj.id !== 'string' || !obj.id.trim()) {
-      throw new Error(
-        `sources[${i}] heeft geen "id". Kies er zelf een (bijvoorbeeld "handboek"); ` +
-          `hij is de identiteit van deze bron in de index, in gedeelde links, en in de URL ` +
-          `waar je naartoe pusht (POST /api/upload/<id>).`,
-      );
-    }
-    const id = obj.id.trim();
-    if (!ID_PATROON.test(id)) {
-      throw new Error(
-        `sources[${i}].id mag alleen letters, cijfers, "." , "_" en "-" bevatten ` +
-          `(kreeg: ${JSON.stringify(obj.id)}). Hij gaat onversleuteld de querystring in.`,
-      );
-    }
-    // Twee bronnen met dezelfde id delen hun pagina's, hun label en hun
-    // opruiming — en dat is aan de index niet te zien.
-    const eerder = gezieneIds.get(id);
-    if (eerder !== undefined) {
-      throw new Error(
-        `sources[${i}].id "${id}" is al gebruikt door sources[${eerder}]; een id hoort uniek te zijn.`,
-      );
-    }
-    gezieneIds.set(id, i);
-
-    // Verplicht, in tegenstelling tot vroeger. Er is niets meer om op terug te
-    // vallen: de app crawlt niet meer en ziet dus nooit een paginatitel die als
-    // label kan dienen. Zonder deze eis zou de bron-keuze de kale id tonen.
-    if (typeof obj.title !== 'string' || !obj.title.trim()) {
-      throw new Error(
-        `sources[${i}].title ontbreekt of is leeg. Hij is verplicht: hij staat in de bron-keuze ` +
-          `en op elke verwijzing onder een antwoord, en er is niets om op terug te vallen.`,
-      );
-    }
-
-    // Deze velden staan hier bij naam, want ze zeggen iets over ophalen — en
-    // dat doet de app niet. "Onbekende sleutel" zou je naar een typefout laten
-    // zoeken die er niet is.
-    const verhuisd = ['url', 'path', 'scope', 'maxPages', 'include', 'exclude'].filter(
-      (k) => k in obj,
-    );
-    if (verhuisd.length) {
-      throw new Error(
-        `sources[${i}] heeft ${verhuisd.map((k) => `"${k}"`).join(', ')}. Die horen niet meer in de ` +
-          `app-config: de app haalt zelf niets meer op. Zet ze in de aanroep van het script dat ` +
-          `naar deze bron uploadt.`,
-      );
-    }
-    const onbekend = Object.keys(obj).filter((k) => !BEKENDE_SLEUTELS.includes(k));
-    if (onbekend.length) {
-      throw new Error(
-        `sources[${i}] heeft onbekende sleutel(s) ${onbekend.map((k) => `"${k}"`).join(', ')}. ` +
-          `Bekend zijn: ${BEKENDE_SLEUTELS.join(', ')}.`,
-      );
-    }
-
-    return { id, title: obj.title.trim() };
-  });
-
-  // De ene `ollama`-sectie is gesplitst in `chat` en `embed`, omdat het twee
-  // servers mogen zijn. Stil negeren zou een complete modelconfiguratie laten
-  // verdampen; de generieke "onbekende sleutel"-fout zou wel afgaan maar niet
-  // vertellen wát er nu moet gebeuren.
-  // Zelfde reden als bij `sites`: stil negeren laat je denken dat je iets hebt
-  // ingesteld. `crawl.insecureTls` is het gevaarlijkste geval — wie dat hier
-  // laat staan denkt iets over certificaatcontrole geregeld te hebben, terwijl
-  // niets die waarde nog leest.
+  // The single `ollama` section has been split into `chat` and `embed`, because
+  // they may be two servers. Silently ignoring it would let a complete model
+  // configuration evaporate; the generic "unknown key" error would fire but
+  // would not tell you what has to happen now.
+  // Same reason as with `sites`: silently ignoring it makes you think you have
+  // configured something. `crawl.insecureTls` is the most dangerous case —
+  // whoever leaves that here thinks they have arranged something about
+  // certificate checking, while nothing reads that value any more.
   if (raw.crawl !== undefined) {
     throw new Error(
-      `De "crawl"-sectie in ${abs} bestaat niet meer: de app haalt zelf geen inhoud op. ` +
-        `Ophalen doet een eigen script, buiten dit project; dat stuurt zijn resultaat naar ` +
-        `POST /api/upload/<bron>.`,
+      `The "crawl" section in ${abs} no longer exists: the app does not fetch any content itself. ` +
+        `Fetching is done by your own script, outside this project; that sends its result to ` +
+        `POST /api/upload/<source>.`,
     );
   }
 
   if (raw.ollama !== undefined) {
     throw new Error(
-      `De "ollama"-sectie in ${abs} bestaat niet meer: hij is gesplitst in "chat" (het model dat ` +
-        'antwoordt) en "embed" (het model dat vectoren maakt), zodat ze op verschillende servers ' +
-        'mogen draaien. Zet host/chatModel onder "chat" als host/model, en host/embedModel onder ' +
-        '"embed". Zie README.md.',
+      `The "ollama" section in ${abs} no longer exists: it has been split into "chat" (the model ` +
+        'that answers) and "embed" (the model that makes vectors), so that they may run on ' +
+        'different servers. Put host/chatModel under "chat" as host/model, and host/embedModel ' +
+        'under "embed". See README.md.',
     );
   }
 
-  // Onbekende sleutels op topniveau. `mergeSection` weigert ze binnen een
-  // sectie, en het commentaar daar belooft dat ook voor het topniveau — maar
-  // `loadConfig` las dit niveau met de hand uit en controleerde niets. Gevolg:
-  // `"serach": { "topK": 20 }` laadde zonder één woord met `topK: 8`, en
-  // `"dbpath"` met een kleine p zette de index stil terug op het standaardpad
-  // in plaats van op het volume. Ná de drie naam-specifieke controles
-  // hierboven, zodat die hun eigen, betere melding houden.
-  const TOPNIVEAU = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
+  // Unknown keys at the top level. `mergeSection` refuses them within a
+  // section, and the comment there promises that for the top level too — but
+  // `loadConfig` read this level by hand and checked nothing. The result:
+  // `"serach": { "topK": 20 }` loaded without a single word with `topK: 8`, and
+  // `"dbpath"` with a lowercase p quietly put the index back on the default
+  // path instead of on the volume. After the three name-specific checks above,
+  // so that those keep their own, better message.
+  const TOP_LEVEL = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
     'search', 'server', 'answerLanguage', 'dbPath'];
-  const onbekendTop = Object.keys(raw).filter((k) => !TOPNIVEAU.includes(k));
-  if (onbekendTop.length) {
+  const unknownTop = Object.keys(raw).filter((k) => !TOP_LEVEL.includes(k));
+  if (unknownTop.length) {
     throw new Error(
-      `Onbekende sleutel(s) ${onbekendTop.map((k) => `"${k}"`).join(', ')} in ${abs}. ` +
-        `Bekend zijn: ${TOPNIVEAU.join(', ')}.`,
+      `Unknown key(s) ${unknownTop.map((k) => `"${k}"`).join(', ')} in ${abs}. ` +
+        `Known are: ${TOP_LEVEL.join(', ')}.`,
     );
   }
 
   const chat = mergeSection(DEFAULTS.chat, raw.chat, 'chat', abs);
-  // `"embed": null` is een bewuste keuze en geen vergissing: geen vectoren, dus
-  // alleen trefwoordzoeken. De sectie wéglaten geeft juist de standaard (lokale
-  // Ollama), want dat is wat vrijwel iedereen wil.
+  // `"embed": null` is a deliberate choice and not a mistake: no vectors, so
+  // keyword search only. Leaving the section out gives you the default (local
+  // Ollama), because that is what nearly everyone wants.
   const embed = raw.embed === null ? null : mergeSection(DEFAULTS.embed, raw.embed, 'embed', abs);
 
-  for (const [ep, waar] of [
+  for (const [ep, where] of [
     [chat, 'chat'],
     ...(embed ? [[embed, 'embed'] as const] : []),
   ] as const) {
-    // Ollama parst deze waarde met Go's time.ParseDuration: `"-1"` als string
-    // geeft HTTP 400 ("missing unit in duration"), en dat kwam er als "Start de
-    // server met `ollama serve`" uit terwijl Ollama gewoon draaide. Hier vangen
-    // is het verschil tussen een onbegrijpelijke storing en één duidelijke regel.
-    if (typeof ep.keepAlive === 'string' && !/^-?\d+(ms|s|m|h)$/.test(ep.keepAlive.trim())) {
-      throw new Error(
-        `${waar}.keepAlive moet een duur met eenheid zijn ("10m", "30s") of een getal in seconden ` +
-          `(-1 zonder aanhalingstekens = onbeperkt). Kreeg: ${JSON.stringify(ep.keepAlive)}.`,
-      );
-    }
-    if (!['auto', 'ollama', 'openai'].includes(String(ep.protocol))) {
-      throw new Error(
-        `${waar}.protocol moet "auto", "ollama" of "openai" zijn (kreeg: ${JSON.stringify(ep.protocol)}). ` +
-          '"auto" zoekt het bij het opstarten zelf uit.',
-      );
-    }
-    // Ook de waarde uit de config normaliseren: `"localhost:11434"` laadde prima
-    // en sneuvelde pas bij het eerste verzoek op `Invalid URL`, gepresenteerd als
-    // "start `ollama serve`" — de verkeerde vervolgstap.
-    ep.host = normalizeHost(String(ep.host));
-    try {
-      const u = new URL(ep.host);
-      if (!u.hostname) throw new Error('geen hostnaam');
-    } catch {
-      throw new Error(`${waar}.host is geen bruikbare URL: ${JSON.stringify(ep.host)}.`);
-    }
+    validateEndpoint(ep, where);
   }
 
-  // Env-overrides, zodat één image met verschillende servers kan draaien zonder
-  // dat de config mee de container in hoeft.
+  // Env overrides, so that one image can run against different servers without
+  // the config having to go into the container.
   const chatHost = readEnv('CHAT_HOST');
   if (chatHost) chat.host = normalizeHost(chatHost);
-  // Modelnamen op `!== undefined` en niet op waarheid: een lege waarde betekent
-  // in de config "ontdek het zelf", en `SITEMIND_CHAT_MODEL=` hoort exact
-  // hetzelfde te doen. Op waarheid toetsen liet zo'n lege override stilzwijgend
-  // vallen, waarna het model uit de config alsnog werd opgezocht — op een
-  // server die het niet heeft.
+  // Model names on `!== undefined` and not on truthiness: an empty value means
+  // "discover it yourself" in the config, and `SITEMIND_CHAT_MODEL=` should do
+  // exactly the same. Testing on truthiness silently dropped such an empty
+  // override, after which the model from the config was looked up anyway — on a
+  // server that does not have it.
   const chatModel = readEnv('CHAT_MODEL');
   if (chatModel !== undefined) chat.model = chatModel.trim();
   const embedHost = readEnv('EMBED_HOST');
   const embedModelEnv = readEnv('EMBED_MODEL');
-  // Stil negeren is hier het ergste van drie kwaden — dezelfde redenering als
-  // bij `readEnv` en de AI_SITE_-variabelen. Een image met `"embed": null` in
-  // de gebakken config, gedeployed mét SITEMIND_EMBED_HOST (precies wat het
-  // k8s-voorbeeld zet), deed dan niets: zoeken bleef trefwoord-only en de enige
-  // knop die de container bood was een no-op.
+  // Silently ignoring is the worst of three evils here — the same reasoning as
+  // with `readEnv` and the AI_SITE_ variables. An image with `"embed": null` in
+  // the baked-in config, deployed with SITEMIND_EMBED_HOST (exactly what the
+  // k8s example sets), then did nothing: search stayed keyword-only and the only
+  // knob the container offered was a no-op.
   if (!embed && (embedHost || embedModelEnv !== undefined)) {
     throw new Error(
-      `SITEMIND_EMBED_HOST of SITEMIND_EMBED_MODEL is gezet, maar ${abs} heeft "embed": null — ` +
-        `dan worden er geen vectoren gemaakt en doen die variabelen niets. Haal die regel uit de ` +
-        `config, of laat de variabelen weg.`,
+      `SITEMIND_EMBED_HOST or SITEMIND_EMBED_MODEL is set, but ${abs} has "embed": null — ` +
+        `then no vectors are made and those variables do nothing. Remove that line from the ` +
+        `config, or leave the variables out.`,
     );
   }
   if (embedHost && embed) embed.host = normalizeHost(embedHost);
   if (embedModelEnv !== undefined && embed) embed.model = embedModelEnv.trim();
 
   const server = mergeSection(DEFAULTS.server, raw.server, 'server', abs);
-  // In een container is 127.0.0.1 alleen door de container zélf bereikbaar, en
-  // dat leest van buiten als "de app start niet".
+  // In a container 127.0.0.1 is only reachable by the container itself, and
+  // from the outside that reads as "the app does not start".
   const serverHost = readEnv('HOST');
-  // Leeg is een fout en geen stille terugval, net als bij SITEMIND_DB_PATH: een
-  // variabele die je zet en die niets doet, is niet te onderscheiden van een
-  // variabele die niet werkt.
+  // Empty is an error and not a silent fallback, just as with SITEMIND_DB_PATH:
+  // a variable that you set and that does nothing is indistinguishable from a
+  // variable that does not work.
   if (serverHost !== undefined && !serverHost.trim()) {
-    throw new Error('SITEMIND_HOST is gezet maar leeg; geef een adres (bijvoorbeeld 0.0.0.0).');
+    throw new Error('SITEMIND_HOST is set but empty; give an address (for example 0.0.0.0).');
   }
   if (serverHost) server.host = serverHost.trim();
   const serverPort = readEnv('PORT');
   if (serverPort !== undefined && !serverPort.trim()) {
-    throw new Error('SITEMIND_PORT is gezet maar leeg; geef een poortnummer.');
+    throw new Error('SITEMIND_PORT is set but empty; give a port number.');
   }
   if (serverPort) {
-    const poort = Number(serverPort);
-    if (!Number.isInteger(poort) || poort < 1 || poort > 65535) {
-      throw new Error(`SITEMIND_PORT moet een poortnummer zijn (kreeg: ${JSON.stringify(serverPort)}).`);
+    const port = Number(serverPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`SITEMIND_PORT must be a port number (got: ${JSON.stringify(serverPort)}).`);
     }
-    server.port = poort;
+    server.port = port;
   }
-  // Dezelfde env-var als de Ollama-CLI. Hij geldt alleen voor endpoints die
-  // ook echt Ollama zijn; op een expliciete `openai`-host zou hij het adres
-  // stilzwijgend kapotmaken.
-  // De specifieke variabele wint van de algemene: wie `SITEMIND_EMBED_HOST`
-  // zet naar een remote embedder én `OLLAMA_HOST` naar zijn lokale Ollama,
-  // kreeg zonder de `!embedHost`-wacht stilzwijgend de lokale host voor het
-  // embedden. Chat had die wacht al; embed niet, en dat verschil was per
-  // ongeluk.
+  // The same env var as the Ollama CLI. It only applies to endpoints that
+  // really are Ollama; on an explicit `openai` host it would silently break the
+  // address.
+  // The specific variable wins over the general one: whoever sets
+  // `SITEMIND_EMBED_HOST` to a remote embedder and `OLLAMA_HOST` to their local
+  // Ollama silently got the local host for embedding without the `!embedHost`
+  // guard. Chat already had that guard; embed did not, and that difference was
+  // accidental.
   if (process.env.OLLAMA_HOST) {
     const host = normalizeHost(process.env.OLLAMA_HOST);
     if (chat.protocol !== 'openai' && !chatHost) chat.host = host;
     if (embed && embed.protocol !== 'openai' && !embedHost) embed.host = host;
   }
 
-  // Waar de index staat. In een container hoort dat een volume te zijn en niet
-  // een pad onder /app: de Dockerfile zet `SITEMIND_DB_PATH=/data/index.db`,
-  // zodat een Kubernetes-deployment één mount op `/data` doet en de config
-  // ongemoeid blijft.
+  // Where the index lives. In a container that should be a volume and not a
+  // path under /app: the Dockerfile sets `SITEMIND_DB_PATH=/data/index.db`, so
+  // that a Kubernetes deployment does one mount on `/data` and the config stays
+  // untouched.
   const dbPathEnv = readEnv('DB_PATH');
   if (dbPathEnv !== undefined && !dbPathEnv.trim()) {
-    throw new Error('SITEMIND_DB_PATH is gezet maar leeg; geef een bestandspad (bijvoorbeeld /data/index.db).');
+    throw new Error('SITEMIND_DB_PATH is set but empty; give a file path (for example /data/index.db).');
   }
 
   return {

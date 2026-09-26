@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="nl">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>SiteMind</title>
-    <meta name="description" content="Give your static site a mind. Stel een vraag over de geïndexeerde sites en krijg antwoord met bronnen." />
+    <meta name="description" content="Give your static site a mind. Ask a question about the indexed sources and get an answer with citations." />
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/page.css" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🔎</text></svg>" />
@@ -23,26 +23,31 @@
           autocomplete="off"
           spellcheck="false"
           maxlength="1000"
-          placeholder="Stel je vraag…"
-          aria-label="Vraag"
-          data-i18n-attr="placeholder:zoek.plaatshouder,aria-label:zoek.label"
+          placeholder="Ask your question…"
+          aria-label="Question"
+          data-i18n-attr="placeholder:search.placeholder,aria-label:search.label"
         />
-        <button class="search-submit" type="submit" aria-label="Zoeken" data-i18n-attr="aria-label:zoek.knop">→</button>
+        <button class="search-submit" type="submit" aria-label="Search" data-i18n-attr="aria-label:search.button">→</button>
       </form>
-      <!-- Bronkeuze. Verborgen zolang er maar één bron is: een keuze uit één
-           is geen keuze en kost alleen ruimte. -->
+      <!-- Source picker. Hidden while there is only one source: a choice of one
+           is no choice and only costs space. -->
       <div class="sourcepick" data-field="sourcepick" hidden>
         <button
           class="sourcepick-button"
           type="button"
           data-action="sourcepick"
           aria-expanded="false"
-          aria-haspopup="true"
+          aria-controls="sourcepick-menu"
         >
-          <span data-field="sourcepick-label" data-i18n="sources.alle">Alle bronnen</span>
+          <span data-field="sourcepick-label" data-i18n="sources.all">All sources</span>
           <span class="sourcepick-caret" aria-hidden="true">▾</span>
         </button>
-        <div class="sourcepick-menu" data-field="sourcepick-menu" role="group" aria-label="Bronnen" data-i18n-attr="aria-label:sources.label" hidden></div>
+        <!-- No `aria-haspopup` on the button above: this popup is a group of
+             checkboxes, and `aria-haspopup="true"` means `menu`. A screen
+             reader announced "has menu" and then landed in something that does
+             not answer to menu keys at all. `aria-expanded` plus
+             `aria-controls` is the disclosure pattern this really is. -->
+        <div class="sourcepick-menu" id="sourcepick-menu" data-field="sourcepick-menu" role="group" aria-label="Sources" data-i18n-attr="aria-label:sources.label" hidden></div>
       </div>
 
       <div class="topbar-status">
@@ -52,10 +57,10 @@
           class="iconbtn"
           type="button"
           data-action="stats"
-          aria-label="Statistieken"
-          data-i18n-attr="aria-label:stats.titel"
+          aria-label="Statistics"
+          data-i18n-attr="aria-label:stats.title"
         >
-          <!-- Drie staafjes; geen bibliotheek voor één pictogram. -->
+          <!-- Three bars; no library for a single icon. -->
           <svg viewBox="0 0 16 16" aria-hidden="true" width="15" height="15">
             <rect x="1.5" y="9" width="3" height="5.5" rx="1" />
             <rect x="6.5" y="5" width="3" height="9.5" rx="1" />
@@ -70,13 +75,18 @@
             type="button"
             data-action="langpick"
             aria-expanded="false"
-            aria-haspopup="true"
-            aria-label="Taal"
-            data-i18n-attr="aria-label:taal.label"
+            aria-controls="langpick-menu"
+            aria-label="Language"
+            data-i18n-attr="aria-label:language.label"
           >
             <span data-field="langpick-flag">🇳🇱</span>
           </button>
-          <div class="langpick-menu" data-field="langpick-menu" role="menu" hidden></div>
+          <!-- `role="group"` and not `role="menu"`: a menu promises the APG
+               menu keys (arrows, Home/End, typeahead) and this one had none of
+               them — focus never even entered it. A group of ordinary buttons
+               keeps every promise it makes: Tab walks the items, Enter picks
+               one, Escape closes and hands focus back to the button. -->
+          <div class="langpick-menu" id="langpick-menu" data-field="langpick-menu" role="group" aria-label="Language" data-i18n-attr="aria-label:language.label" hidden></div>
         </div>
       </div>
     </header>
@@ -84,7 +94,7 @@
     <main>
       <section class="home" data-panel="home">
         <h1 class="home-title" data-field="title">SiteMind</h1>
-        <p class="home-subtitle" data-field="subtitle">Je site denkt met je mee</p>
+        <p class="home-subtitle" data-field="subtitle">Your site thinks along with you</p>
         <form class="search search--hero" data-form="hero">
           <input
             class="search-input"
@@ -93,30 +103,33 @@
             autocomplete="off"
             spellcheck="false"
             maxlength="1000"
-            placeholder="Stel je vraag…"
-            aria-label="Vraag"
-            data-i18n-attr="placeholder:zoek.plaatshouder,aria-label:zoek.label"
+            placeholder="Ask your question…"
+            aria-label="Question"
+            data-i18n-attr="placeholder:search.placeholder,aria-label:search.label"
             autofocus
           />
-          <button class="search-submit" type="submit" aria-label="Zoeken" data-i18n-attr="aria-label:zoek.knop">→</button>
+          <button class="search-submit" type="submit" aria-label="Search" data-i18n-attr="aria-label:search.button">→</button>
         </form>
         <p class="home-meta" data-field="home-meta"></p>
         <ul class="sources-list" data-field="source-list"></ul>
       </section>
 
-      <!-- Pagina-modus (standaard): het model levert de opmaak zelf. -->
-      <section class="page" data-panel="page" tabindex="-1" aria-label="Antwoord" data-i18n-attr="aria-label:antwoord.label">
+      <!-- Page mode (the default): the model supplies the layout itself. -->
+      <section class="page" data-panel="page" tabindex="-1" aria-label="Answer" data-i18n-attr="aria-label:answer.label">
         <div class="page-body" data-field="page"></div>
         <p class="sr-only" role="status" data-field="page-status"></p>
         <div class="page-foot" hidden data-field="page-foot">
-          <h2 class="sources-title" data-i18n="gebruikt">Gebruikte pagina's</h2>
+          <h2 class="sources-title" data-i18n="used">Pages used</h2>
           <ol class="sources" role="list" data-field="page-sources"></ol>
           <p class="page-note small muted">
-            <span data-i18n="gebruikt.voet">Deze pagina is samengesteld uit de pagina's hierboven.</span>
-            <a data-field="refs-link" href="?" data-i18n="bronnen.refs">Liever het kale antwoord met bronnen?</a>
+            <span data-i18n="used.foot">This page was assembled from the pages above.</span>
+            <a data-field="refs-link" href="?" data-i18n="sources.refs">Prefer the plain answer with sources?</a>
           </p>
         </div>
-        <div class="error" data-field="page-error" hidden></div>
+        <!-- `role="alert"` and not just a status line elsewhere: this is the
+             only place that says what actually went wrong, and it was never
+             announced at all. -->
+        <div class="error" role="alert" data-field="page-error" hidden></div>
       </section>
 
       <!-- Referentiemodus (?refs=true): antwoord in Markdown plus bronkaarten. -->
@@ -126,37 +139,37 @@
         <div class="answer-card">
           <div class="answer-head">
             <span class="spark" aria-hidden="true"></span>
-            <span data-field="answer-label" data-i18n="antwoord.kop">Antwoord</span>
+            <span data-field="answer-label" data-i18n="answer.heading">Answer</span>
             <span class="muted" data-field="model"></span>
           </div>
           <div class="answer prose" data-field="answer"></div>
           <p class="sr-only" role="status" data-field="answer-status"></p>
           <div class="answer-actions" hidden data-field="answer-actions">
-            <button class="ghost" type="button" data-action="copy" data-i18n="kopieer">Kopieer antwoord</button>
-            <a class="ghost" data-field="page-link" href="?" data-i18n="alspagina">Als pagina tonen</a>
+            <button class="ghost" type="button" data-action="copy" data-i18n="copy">Copy answer</button>
+            <a class="ghost" data-field="page-link" href="?" data-i18n="aspage">Show as page</a>
           </div>
         </div>
 
-        <div class="error" data-field="error" hidden></div>
+        <div class="error" role="alert" data-field="error" hidden></div>
 
-        <h3 class="sources-title" data-field="sources-title" data-i18n="gebruikt" hidden>Gebruikte pagina's</h3>
+        <h3 class="sources-title" data-field="sources-title" data-i18n="used" hidden>Pages used</h3>
         <ol class="sources" role="list" data-field="sources"></ol>
       </section>
     </main>
 
     <div class="offline" data-field="offline" hidden>
       <div>
-        <strong data-field="offline-title">Geen verbinding met Ollama</strong>
+        <strong data-field="offline-title">No connection to Ollama</strong>
         <p data-field="offline-text"></p>
       </div>
-      <button class="ghost" type="button" data-action="reconnect" data-i18n="opnieuw">Opnieuw verbinden</button>
+      <button class="ghost" type="button" data-action="reconnect" data-i18n="reconnect">Reconnect</button>
     </div>
 
     <div class="sheet" data-field="stats" hidden>
-      <div class="sheet-card" role="dialog" aria-modal="true" aria-label="Statistieken" data-i18n-attr="aria-label:stats.titel" tabindex="-1">
+      <div class="sheet-card" role="dialog" aria-modal="true" aria-label="Statistics" data-i18n-attr="aria-label:stats.title" tabindex="-1">
         <div class="sheet-head">
-          <h2 data-i18n="stats.titel">Statistieken</h2>
-          <button class="iconbtn" type="button" data-action="stats-close" aria-label="Sluiten" data-i18n-attr="aria-label:sluiten">✕</button>
+          <h2 data-i18n="stats.title">Statistics</h2>
+          <button class="iconbtn" type="button" data-action="stats-close" aria-label="Close" data-i18n-attr="aria-label:close">✕</button>
         </div>
         <div class="sheet-body" data-field="stats-body"></div>
       </div>

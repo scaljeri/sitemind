@@ -6,12 +6,12 @@ import { Store } from '../src/store.js';
 import { loadConfig } from '../src/config.js';
 import { SearchWorker } from '../src/search-worker-client.js';
 
-// Tijdelijke synthetische index: de eigen data/index.db wordt nooit geopend.
+// A temporary synthetic index: the real data/index.db is never opened.
 const root = mkdtempSync(join(tmpdir(), 'sitemind-benchmark-'));
 const counts = process.argv.slice(2).map(Number);
 if (!counts.length) counts.push(25000, 100000);
 if (counts.some((n) => !Number.isInteger(n) || n < 100 || n > 1000000 || n % 100)) {
-  throw new Error('Gebruik aantallen tussen 100 en 1000000, deelbaar door 100.');
+  throw new Error('Use counts between 100 and 1000000, divisible by 100.');
 }
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 const measure = (fn: () => unknown, n = 1) => {
