@@ -80,21 +80,28 @@ node scripts/upload.js --source astro-docs ./export --batch-size 50 --concurrenc
   The server reports its own limit when you sign in. On HTTP 413 the script
   splits a batch further; an individual item that is too large is reported as a
   failure.
-- `--timeout`: deadline per request, 120 seconds by default. The app keeps working
-  after the client gives up and commits per item; after a timeout the script uses
-  the fingerprint check to ask which items did land and counts those as `skipped`.
-  For long documents you can reduce the batch size or raise the deadline.
+- `--timeout`: seconds of silence from the app before a request is given up on,
+  120 by default. The app streams each item's outcome and a keep-alive line every
+  15 seconds while it works, so a batch that embeds for an hour is fine; against
+  an older app without streaming it is the deadline of the whole request. Items
+  that have started when a client gives up are still committed by the app. After
+  a timeout or a broken connection the script asks the fingerprint check which
+  items did land and counts those as `new` or `updated` (or `recovered` when the
+  app cannot say which); a lost item whose connection broke is sent once more.
 - `--concurrency`: without this flag the app's number of embedding slots
   (`server.embedConcurrency`) is the ceiling. More concurrent requests than slots
   produce no extra throughput, only waiting time within the deadline.
-- Ctrl+C aborts the requests in flight, sends nothing new and prints the summary
-  so far (exit code 130). Running the same command again resumes: whatever is
-  already stored is skipped.
+- Ctrl+C (and SIGTERM or SIGHUP) aborts the requests in flight, sends nothing new
+  and prints the summary so far: handled, in flight and not sent (exit code 130,
+  143 or 129). Running the same command again resumes: whatever is already
+  stored is skipped, and it verifies what was in flight.
 - Two items with a different `id` but the same `url` are both stored, as two
   pages. The script counts them in the final line; check your export when it
   does.
-- HTTP 429 and 5xx are retried within limits. `Retry-After` is honored up to a
-  maximum of 60 seconds per pause, with a small random spread.
+- HTTP 429 and 5xx are retried within limits: a 429 up to eight times over about
+  four minutes, a 5xx or a refused connection three times. Each pause is the
+  longer of `Retry-After` and the backoff, at most 60 seconds, with a small
+  random spread.
 - On a repeat run the script first compares fingerprints and only sends changed
   documents. `--no-check` turns that optimization off; `--force` skips both the
   check and vector reuse. An empty source receives documents right away. An older

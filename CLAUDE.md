@@ -93,7 +93,7 @@ The other files are named after the module they exercise, not after the review
 that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
-`app-wiring`, `pipeline`, `upload-script`, `upload-script-app` and
+`app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
 `upload-script-progress`. A new test goes in the file of its module; a new
 module with tests gets a file of its own.
 
@@ -545,43 +545,105 @@ produces the export.
 Measured with the default flags (50 per batch, 4 at a time, 120 s) on 200
 Confluence-sized pages against a single embedding slot: all four requests ran
 into the deadline, the app had stored sixty of them in the meantime, and the
-script reported `0 new, 200 failed` with exit code 1. The app keeps working
-after the client gives up and commits per item, so a timed-out batch is
-partially there. Two consequences in `scripts/upload.js`:
+script reported `0 new, 200 failed` with exit code 1. A request's items commit
+one by one, so a batch whose answer was lost is partially there. Consequences
+in `scripts/upload.js`:
 
-- After a timeout that batch goes past `POST /api/upload/:source/check`
-  (read-only, fingerprint). Whatever is there counts as `skipped` with the
-  reason `stored by the app before the client timed out`, and the closing line
-  names the count. That makes the exit code correct again.
+- After a timeout *or a broken connection* (an app that restarted or crashed)
+  that batch goes past `POST /api/upload/:source/check` (read-only,
+  fingerprint). Whatever is there counts as what it was — `new` or `updated`,
+  from the check's `exists` or from a source that was empty when the run
+  began — and only when neither can tell, as `recovered`; the closing line
+  names the count. A broken connection's items that are not there are sent
+  once more; a timed-out one is not (the app may still be working on it). The
+  recovery ran for timeouts only at first, so an app restart turned everything
+  it had stored into failures. They used to count as `skipped`, which was not
+  what happened to them.
 - `GET /api/upload` reports `embedConcurrency`, and without a `--concurrency` of
   its own the script takes that as its ceiling. More concurrent requests than
   embedding slots yields no throughput (measured: 4× parallel 5.4 items/s, 2×
   parallel 7.8 items/s), only waiting time inside the deadline. An explicit flag
   wins; the choice is then the user's.
 
-**Ctrl+C in the uploader prints a summary.** Without a handler the process ended
-on a progress bar, without a single figure about what had landed. Now one
-`AbortController` aborts the in-flight requests (together with the timeout, via
-`AbortSignal.any`), nothing new goes out the door anymore, and it prints
-`Interrupted in Ns: … · N item(s) handled, M not sent`, exit code 130.
-Deliberately no local state: the database is the state and a repeated run skips
-whatever is there.
+**A client that hangs up stops the intake, not the work.** When the uploader's
+connection closes, the items of that request that have *started* run to the
+end and commit; no new item of the request starts, and a request still waiting
+in the queue is dropped. It used to abort everything, and then an item that
+took longer than the client's deadline could never be stored however often it
+was sent, and every embedding already done for the batch was thrown away. Only
+shutdown aborts a started item: a `preClose` hook in `routes/upload.ts` aborts
+them and waits for them, because the store's `onClose` would otherwise close
+under items that outlived their client. `forceCloseConnections` destroys the
+sockets after that, as before.
 
-**An app that stops answering ends the run.** Each batch retries for about
-twelve seconds before its items count as failed, so 200,000 items against an
-app that is down made some three hours of failures. After three batches in a
-row without any HTTP response (`reachability()`; an error status or a timeout
-resets the count, because then the app *is* there) reading stops, what is in
-flight settles, and the closing line says `App unreachable at <base>` with the
-count not sent; exit code 1.
+**The upload answer streams when asked to.** Node's fetch gives up on response
+headers after 300 s (undici's `headersTimeout`, not configurable without the
+`undici` package), so a batch that embedded longer failed as a network error
+and was sent again whole — measured on a CPU embedder: the same batch four
+times. With `accept: application/x-ndjson` the route sends its headers at once,
+then one `{"type":"item",…}` line per finished item, a `{"type":"keepalive"}`
+every 15 s and a closing `{"type":"summary",…}`; an error after the headers is a
+`{"type":"error",…}` line, and a stream without a summary is a broken
+connection. Without that header the answer stays one JSON document, so older
+clients keep working; `GET /api/upload` says `stream: true`. A full queue is
+still a 429 before any 200 — `rejectedAtOnce` races the queue's own promise
+against `setImmediate`, because a resolved promise always wins a race against a
+rejection one `.then` away.
 
-**Every request has a deadline.** `AbortSignal.timeout`, 120s by default,
-adjustable with `--timeout` or `SITEMIND_TIMEOUT_MS`. Without a deadline the
-uploader sat there indefinitely against an app whose model endpoint hangs —
-measured: still busy after 20 seconds. A timeout is **not** retried: three
-attempts of two minutes is six minutes on one item that probably is not coming
-back, and there is no need either: the next run compares again against what is
-there. A timeout on a batch can mean that some items have already been stored.
+**Ctrl+C in the uploader prints a summary**, and so do SIGTERM (a service
+manager) and SIGHUP (a closed terminal), with exit code 128 + the signal
+number. Without a handler the process ended on a progress bar, without a single
+figure about what had landed. One `AbortController` aborts the in-flight
+requests, nothing new goes out the door anymore, and it prints
+`N item(s) handled, M in flight, K not sent`. In flight is its own number: it
+said "0 handled, 200 not sent" when a hundred had gone out and seventy-two were
+stored. The handlers are installed by `main()`, not on import, or a test process
+importing the script would ignore its runner's SIGTERM. Deliberately no local
+state: the database is the state and a repeated run skips whatever is there.
+
+**An app that stops answering ends the run.** Each batch retries a refused
+connection for about twelve seconds before its items count as failed, so
+200,000 items against an app that is down made some three hours of failures.
+After three batches in a row without any HTTP response (`reachability()`; an
+error status or a timeout resets the count, because then the app *is* there)
+reading stops, what is in flight settles, and the closing line says
+`App unreachable at <base>` with the count not sent, and that items reported
+failed may already be stored; exit code 1.
+
+**`--timeout` limits silence, not the request.** 120 s by default, adjustable
+with `--timeout` or `SITEMIND_TIMEOUT_MS`; every chunk the app sends restarts
+the clock (`idleDeadline`), and a streaming app sends one every 15 s while it
+works. Against an older app that does not stream it is the deadline of the
+whole request, as before. Without any limit the uploader sat there indefinitely
+against an app whose model endpoint hangs. A timeout is **not** retried: the
+next run compares again against what is there. The closing hint suggests a
+smaller `--batch-size` only when a timed-out request carried more than one
+item; for a single item, raising `--timeout` is the only knob.
+
+**Retries: `max(Retry-After, backoff)`, and more of them for a 429.** The
+uploader used the header *instead of* the backoff and the app always said 1:
+three retries in three seconds, then whole batches failed under exactly the
+load a 429 announces. Now a 429 (alive, busy) gets eight attempts over about
+four minutes, a 5xx or a refused connection three; the fingerprint check
+retries a 429 the same way instead of falling back to sending every body. The
+app's `Retry-After` is an estimate from the average request duration and the
+queue (`retryAfterSeconds` in `routes/upload.ts`, 1–120 s), for both the queue
+429 and the admission-counter 429. Error text reads `body.error ?? body.message`:
+the app's own errors are `{ message, code }`, and reading only `error` printed
+"(no message)".
+
+**An item id is trimmed by every route that takes one.** `normalizeItemId()` in
+`src/item-id.ts`: the upload trimmed, `/check` and DELETE did not, so an item
+uploaded as `" pad "` could not be deleted by that id and came back `needed`
+from every check — re-sent on every run. `/check` answers with the id as the
+client sent it, so the client can match the answer. A test holds `readItem`'s
+trim and this function together.
+
+**A `lastUpdated` without a time zone means UTC**, on both sides. `new Date()`
+reads `2026-09-01T10:00:00` as local time, so an uploader and an app in
+different zones disagreed by hours and such an item was re-sent on every run.
+`parseLastUpdated()` in the script applies the rule to the fingerprint; the
+app's side is in `src/upload.ts`.
 
 **`bodyLimit` is `maxUploadBytes` per route, not per instance.** Fastify allows
 1 MB by default; a long Confluence page reaches that and then got a bare
@@ -1390,8 +1452,11 @@ in one of the two — two places that claim the same thing drift apart.
 - **CPU embedding is slow, and everything around it has to tolerate that.**
   bge-m3 on a busy Pi 5 needed 882 s for one 86-chunk page. Nothing is wrong
   with that, but every deadline between the uploader and the embedder was
-  written for a GPU. The uploader's `--timeout` has to be raised for such a
-  setup; the app itself now halves a batch that misses the embed deadline.
+  written for a GPU. Since 2026-09-27 the upload answer streams and the
+  uploader's `--timeout` limits silence, so a slow batch no longer needs a
+  raised limit (a single page of 882 s embeds inside one item, and the app's
+  keep-alive lines cover it); the app itself halves a batch that misses the
+  embed deadline. Not yet re-measured against the real CPU embedder.
 - **What has *not* been seen:** the source picker in the UI with more than one
   source (headless Chrome could not load pages over HTTP in that session, so no
   screenshot), and page mode with a reasoning model — the llama.cpp server ran
@@ -1428,8 +1493,18 @@ in one of the two — two places that claim the same thing drift apart.
 ## Bulk upload of 2026-09-11
 
 - The standalone script batches 50 items, 1 MiB of JSON and four concurrent
-  requests by default. Four active batches plus one buffer; never hold all the
-  content. A timer also sends a partial batch while the next file is slow. So the
+  requests by default. At most `concurrency` active batches plus one buffer;
+  never hold all the content. With the fingerprint pre-check on (the source
+  already holds pages, no `--force`), a batch is a *check* batch of up to 500
+  items or 8 MiB of their JSON: one `/check` request asks about all of them,
+  and only the changed ones go out, in upload-sized slices. A partial check
+  buffer waits 300 ms for company (25 ms otherwise), and a freed slot sends
+  only a full buffer at once. Measured on 2026-09-27, a rerun of 3000
+  unchanged one-item files against the real app on a loaded Pi 5 (median of
+  7): 565 → 8 requests, app CPU 492 → 80 ms, uploader CPU 4852 → 3301 ms,
+  wall time 4.8 → 4.2 s (the load made wall time noisy; reading and hashing
+  the files is most of what is left). The old 25 ms partial flush sent batches
+  of about five items, each with a check of its own. A timer also sends a partial batch while the next file is slow. So the
   existing FIFO test has to keep passing.
 - The whole API request is limited to `maxUploadBytes` and 1000 items. The API
   processes at most `uploadItemConcurrency` items per active request; the same
