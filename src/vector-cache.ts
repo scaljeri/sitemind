@@ -46,6 +46,10 @@ type CachedVectors = { blocks: VectorBlock[]; bytes: number };
  * *after* our last write is caught by the first test only if our revision stood
  * still, and otherwise not until the next write of our own marks it. The cache
  * is then stale for one write cycle instead of indefinitely.
+ *
+ * `floor` is how far `vector_changes` has been pruned (`Store.pruneVectorChanges`):
+ * the markers of deleted pages at or below it may be gone. A cache older than
+ * that cannot know which of its pages were deleted, so it resets.
  */
 export type CacheDecision = 'reset' | 'invalidate' | 'reuse';
 export function cacheDecision(
@@ -54,8 +58,10 @@ export function cacheDecision(
   revision: number,
   dataVersion: number,
   foreignWrites = 0,
+  floor = 0,
 ): CacheDecision {
   if (!cache || cache.model !== model || revision < cache.revision) return 'reset';
+  if (cache.revision < floor) return 'reset';
   if ((cache.foreignWrites ?? 0) !== foreignWrites) return 'reset';
   if (cache.dataVersion !== dataVersion && cache.revision === revision) return 'reset';
   return revision === cache.revision ? 'reuse' : 'invalidate';
@@ -240,13 +246,14 @@ export class VectorCache {
     // reader cannot see a stranger by itself once one of our own writes lands
     // in the same window.
     const foreignWrites = Number(this.source.getMeta('foreignWrites') ?? 0);
+    const floor = Number(this.source.getMeta('vectorChangesFloor') ?? 0);
     if (this.arena === undefined) this.arena = this.maxBytes > 0 ? createArena(this.maxBytes) : null;
     const arena = this.arena;
     const release = (blocks: VectorBlock[]) => {
       for (const block of blocks) if (block instanceof ArenaBlock) block.arena.free(block.slot);
     };
     let cache = this.state;
-    const decision = cacheDecision(cache, model, revision, dataVersion, foreignWrites);
+    const decision = cacheDecision(cache, model, revision, dataVersion, foreignWrites, floor);
     // `|| !cache` is there for the type check: with an empty cache
     // `cacheDecision` always returns 'reset', but `tsc` does not know that.
     if (decision === 'reset' || !cache) {

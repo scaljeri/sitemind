@@ -14,7 +14,8 @@ import { embedDocuments } from '../src/embed-batcher.js';
 import { ModelError, readJson } from '../src/model.js';
 import { Store } from '../src/store.js';
 import { itemHash } from '../src/upload.js';
-import { checkedTest } from './helpers.mjs';
+import { checkedTest, close, fakeModel, listen } from './helpers.mjs';
+import { ingestItem } from '../src/ingest.js';
 
 test('Ingest edge cases — inline text, tables, legacy rows, model retries', async (t) => {
   console.log('\nEdge cases in extraction, identity and model responses');
@@ -315,5 +316,55 @@ checkedTest('Resuming and replacing', async (check) => {
   } finally {
     store.close();
     for (const x of ['', '-wal', '-shm']) rmSync(dbPath + x, { force: true });
+  }
+});
+
+test('Ingest — embedDim and a moved page, through indexPage and ingestItem', async (t) => {
+  const model = fakeModel();
+  const port = await listen(model);
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-ingest-write-'));
+  const configFile = join(dir, 'config.json');
+  writeFileSync(configFile, JSON.stringify({
+    sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'index.db'),
+    embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
+  }));
+  const cfg = await loadConfig(configFile);
+  const store = new Store(cfg.dbPath);
+  try {
+    await t.test('indexPage pins embedDim inside the page transaction, not as a commit of its own', async () => {
+      // A bare `setMeta` commits outside any revision bump; the search worker
+      // reads that as a foreign writer and resets its whole cache.
+      const setMeta = store.setMeta.bind(store);
+      const outside: string[] = [];
+      store.setMeta = (key, value) => {
+        if (!store['db'].isTransaction) outside.push(key);
+        return setMeta(key, value);
+      };
+      try {
+        await indexPage({ url: 'https://example.test/one', html: '<h2 id="x">One</h2><p>The first page of this model.</p>' },
+          'a', cfg, store);
+      } finally { store.setMeta = setMeta; }
+      assert.equal(store.getMeta('embedDim:embed'), '3');
+      assert.deepEqual(outside, []);
+    });
+    await t.test('ingestItem: a URL-only change keeps every chunk row and moves its anchor', async () => {
+      const body = '## Setup {#setup}\n\nInstall the agent first.\n\n## Usage {#usage}\n\nRun the agent daily.';
+      const item = (url: string) => readItems({ id: 'moved', url, title: 'Moved', format: 'markdown', body }).items[0]!;
+      assert.equal((await ingestItem(item('https://example.test/old'), 'a', cfg, store)).status, 'new');
+      const rows = () => store['db'].prepare(
+        "SELECT c.id, c.anchor_url FROM chunks c JOIN pages p ON p.id = c.page_id WHERE p.external_id = 'moved' ORDER BY c.ordinal",
+      ).all() as { id: number; anchor_url: string }[];
+      const before = rows();
+      const outcome = await ingestItem(item('https://example.test/new'), 'a', cfg, store);
+      assert.equal(outcome.status, 'updated');
+      const after = rows();
+      assert.deepEqual(after.map((r) => r.id), before.map((r) => r.id), 'deleted and reinserted every chunk');
+      assert(after.every((r) => r.anchor_url.startsWith('https://example.test/new')), JSON.stringify(after));
+      assert.deepEqual(after.map((r) => r.anchor_url.split('#')[1]), before.map((r) => r.anchor_url.split('#')[1]));
+    });
+  } finally {
+    store.close();
+    await close(model);
+    rmSync(dir, { recursive: true, force: true });
   }
 });

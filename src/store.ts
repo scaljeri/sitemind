@@ -1,12 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { hash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { Chunk } from './chunk.js';
 import { embeddableText } from './chunk.js';
 import { LruMap } from './lru-map.js';
 import { migrateSchema, openDatabase, openKeywordIndex, type SchemaHost } from './store-schema.js';
 import { VectorCache, topKFromBlocks } from './vector-cache.js';
+import { GroupCommit, GROUP_COMMIT_DEFAULTS, type GroupCommitOptions, type ItemOutcome } from './group-commit.js';
+import { Checkpointer, CHECKPOINTER_DEFAULTS, type CheckpointerOptions } from './checkpointer.js';
 
 export interface StoredChunk {
   id: number;
@@ -262,6 +264,23 @@ export function metadataWrite(
   return inputHash && row.input_hash !== inputHash ? 'hash' : 'none';
 }
 
+/**
+ * How many revisions of deleted-page markers `vector_changes` keeps. A search
+ * worker whose cache is further behind than this resets instead of
+ * invalidating; one that searched at any point during the last few thousand
+ * stored pages never notices. See `Store.pruneVectorChanges`.
+ */
+export const VECTOR_CHANGES_KEEP = 4096;
+/** Prune at most once per this many revisions, so the scan stays incremental. */
+export const VECTOR_CHANGES_PRUNE_EVERY = 1024;
+
+/** The new floor for `vector_changes`, or `null` when pruning is not due yet. */
+export function vectorChangesFloor(revision: number, floor: number,
+  keep = VECTOR_CHANGES_KEEP, every = VECTOR_CHANGES_PRUNE_EVERY): number | null {
+  const next = revision - keep;
+  return next - floor >= every ? next : null;
+}
+
 /** How long `stats()` may serve a result that a commit has since outdated. */
 export const STATS_TTL_MS = 2000;
 
@@ -312,6 +331,18 @@ export function indexFingerprintAction(stored: string | null, current: string): 
 export function rewriteAnchor(oldUrl: string, newUrl: string, anchorUrl: string): string {
   const suffix = anchorUrl.startsWith(oldUrl) ? anchorUrl.slice(oldUrl.length) : '';
   return newUrl + suffix;
+}
+
+/**
+ * A page whose vectors have a different dimension than the model's pinned one.
+ * `indexPage` turns it into a `ModelError` with the next step; the store only
+ * knows that the numbers differ.
+ */
+export class EmbedDimensionConflict extends Error {
+  constructor(readonly model: string, readonly dim: number, readonly known: number) {
+    super(`Model "${model}" yields ${dim} dimensions while the index contains ${known}.`);
+    this.name = 'EmbedDimensionConflict';
+  }
 }
 
 /** The columns `findPage` needs; one list, two queries. */
@@ -374,19 +405,56 @@ export class Store {
   private ownCommits = 0;
   private readonly ftsPruneMinDocs: number;
 
-  /** See `checkpointMs` in the constructor. */
+  /** The WAL file; its size feeds the checkpoint backstop. */
+  private readonly walPath: string;
+  private readonly dbFile: string;
+  /**
+   * Who checkpoints the WAL. `worker` (the default): `checkpoint-worker.js` on
+   * its own thread and connection, with `wal_autocheckpoint` 0 on this one.
+   * `inline`: SQLite's automatic checkpoint inside a commit plus a passive one
+   * on a timer here — the fallback when the worker cannot run or does not keep
+   * up. `off`: SQLite's automatic checkpoint and nothing else.
+   */
+  private checkpointMode: 'worker' | 'inline' | 'off';
+  private readonly checkpointOptions: CheckpointerOptions;
+  private checkpointer: Checkpointer | null = null;
   private checkpointTimer: ReturnType<typeof setInterval> | null = null;
   private wroteSinceCheckpoint = false;
-  /** How many timed checkpoints ran; for the test, and cheap to keep. */
-  checkpoints = 0;
+  /** Timed checkpoints on this thread (inline mode); the worker counts its own. */
+  private inlineCheckpoints = 0;
+  private commitsSinceBackstop = 0;
+  /** How many checkpoints ran, on either path; for the tests, and cheap to keep. */
+  get checkpoints(): number {
+    return this.inlineCheckpoints + (this.checkpointer?.checkpoints ?? 0);
+  }
+
+  private readonly vectorChangesKeep: { keep: number; every: number };
+
+  /** Finished pages waiting for their shared commit; see `group-commit.ts`. */
+  private readonly group: GroupCommit;
+  /** Set while a group transaction runs: `transaction()` then only runs its work. */
+  private inGroup = false;
+  /** Commits of groups; for the tests and the benchmark. */
+  get groupCommits(): number {
+    return this.group.groups;
+  }
 
   constructor(dbPath: string, options: {
     vectorCacheBytes?: number;
     /** Below this many chunks keyword queries are never pruned; see `pruneCommonTerms`. */
     ftsPruneMinDocs?: number;
-    /** Interval of the passive WAL checkpoint; 0 turns the timer off. */
+    /** Interval of the passive WAL checkpoint after writes; 0 leaves it to SQLite alone. */
     checkpointMs?: number;
+    /** `false` keeps checkpointing on this thread; see `checkpointMode`. */
+    checkpointWorker?: boolean;
+    /** The checkpoint worker's other knobs; the tests shrink them. */
+    checkpoint?: Partial<CheckpointerOptions>;
+    /** How many finished pages share one commit, and how long they wait; see `group-commit.ts`. */
+    groupCommit?: Partial<GroupCommitOptions>;
+    /** See `vectorChangesFloor`; the tests shrink these. */
+    vectorChanges?: { keep: number; every: number };
   } = {}) {
+    this.vectorChangesKeep = options.vectorChanges ?? { keep: VECTOR_CHANGES_KEEP, every: VECTOR_CHANGES_PRUNE_EVERY };
     // Validates the budget before any file is touched.
     this.vectors = new VectorCache(options.vectorCacheBytes ?? 512 * 1024 * 1024, {
       prepare: (sql) => this.prepare(sql),
@@ -396,7 +464,16 @@ export class Store {
     this.ftsPruneMinDocs = options.ftsPruneMinDocs ?? FTS_PRUNE_MIN_DOCS;
     const abs = resolve(process.cwd(), dbPath);
     mkdirSync(dirname(abs), { recursive: true });
+    this.dbFile = abs;
+    this.walPath = `${abs}-wal`;
     this.db = openDatabase(abs);
+    // The checkpoint worker may ask for a quiet moment to catch up with the
+    // WAL; groups then wait on a timer (bounded), never the event loop.
+    this.group = new GroupCommit((works) => this.runGroup(works), { ...GROUP_COMMIT_DEFAULTS, ...options.groupCommit },
+      () => this.checkpointer?.holding() ?? false);
+    const every = options.checkpointMs ?? CHECKPOINTER_DEFAULTS.intervalMs;
+    this.checkpointOptions = { ...CHECKPOINTER_DEFAULTS, ...options.checkpoint, intervalMs: every };
+    this.checkpointMode = every <= 0 ? 'off' : options.checkpointWorker === false ? 'inline' : 'worker';
     const host: SchemaHost = {
       db: this.db,
       prepare: (sql) => this.prepare(sql),
@@ -414,14 +491,62 @@ export class Store {
     // own `data_version` is somebody else's commit. A read, deliberately — the
     // whole point of the branch above is that opening writes nothing.
     this.lastSeenDataVersion = this.dataVersion();
+    if (this.checkpointMode === 'inline') this.startInlineCheckpoints();
+  }
 
-    // A connection that never writes (the search worker) never checkpoints:
-    // the flag is only set by our own commits.
-    const every = options.checkpointMs ?? 30_000;
-    if (every > 0) {
-      this.checkpointTimer = setInterval(() => this.checkpointIfWritten(), every);
-      this.checkpointTimer.unref();
+  /**
+   * After every commit of ours. The worker starts on the first one: a
+   * connection that never writes (the search worker) never needs one, and so
+   * never spawns a thread for it.
+   */
+  private afterCommit(): void {
+    this.wroteSinceCheckpoint = true;
+    if (this.checkpointMode !== 'worker') return;
+    if (!this.checkpointer) {
+      try {
+        this.checkpointer = new Checkpointer(this.dbFile, this.checkpointOptions,
+          (reason) => this.fallBackInline(reason));
+      } catch (err) {
+        this.checkpointMode = 'inline';
+        console.warn(`  ⚠️  WAL checkpoints stay on the main thread: ${(err as Error).message}.`);
+        this.startInlineCheckpoints();
+        return;
+      }
+      // Only from here on: until the worker exists, SQLite's own threshold is
+      // the guard. After this no commit checkpoints on this thread.
+      this.db.exec('PRAGMA wal_autocheckpoint = 0');
     }
+    this.checkpointer.noteCommit();
+    // The backstop is a `stat` of the WAL: cheap, but not needed per commit.
+    if (++this.commitsSinceBackstop < 64) return;
+    this.commitsSinceBackstop = 0;
+    let walBytes = 0;
+    try { walBytes = statSync(this.walPath).size; } catch { /* no WAL yet */ }
+    if (this.checkpointer.mode(walBytes) === 'inline') {
+      this.fallBackInline(`the WAL is ${Math.round(walBytes / 1048576)} MiB, or the checkpoint worker stopped answering`);
+    }
+  }
+
+  /** Back to checkpointing on this thread; see `checkpointMode` in `checkpoint-policy.js`. */
+  private fallBackInline(reason: string): void {
+    if (this.checkpointMode !== 'worker') return;
+    this.checkpointMode = 'inline';
+    const worker = this.checkpointer;
+    this.checkpointer = null;
+    worker?.close(1000);
+    console.warn(`  ⚠️  WAL checkpoints move back to the main thread: ${reason}.`);
+    this.startInlineCheckpoints();
+  }
+
+  private startInlineCheckpoints(): void {
+    // SQLite's automatic checkpoint runs inside the commit that crosses the
+    // threshold. The default (1000 pages) put 118-130 ms spikes on the upload
+    // p99; ~40 MiB at 4 KiB pages keeps them rare, with the passive timer
+    // below doing most of the work between commits. Never 0 on this path:
+    // nothing else would checkpoint.
+    this.db.exec('PRAGMA wal_autocheckpoint = 10000');
+    this.checkpointTimer = setInterval(() => this.checkpointIfWritten(), this.checkpointOptions.intervalMs);
+    this.checkpointTimer.unref();
   }
 
   /**
@@ -434,7 +559,7 @@ export class Store {
     this.wroteSinceCheckpoint = false;
     try {
       this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
-      this.checkpoints++;
+      this.inlineCheckpoints++;
     } catch (err) {
       console.warn(`  ⚠️  WAL checkpoint failed: ${(err as Error).message}`);
     }
@@ -475,6 +600,31 @@ export class Store {
   private markChanged(pageId: number, revision: number): void {
     this.prepare(`INSERT INTO vector_changes(page_id, revision) VALUES(?, ?)
       ON CONFLICT(page_id) DO UPDATE SET revision = excluded.revision`).run(pageId, revision);
+  }
+
+  /**
+   * Forgets the markers of deleted pages that no reader can still need.
+   *
+   * A live page has one row that each change overwrites, but a deleted page's
+   * row stayed forever: one per page ever removed. Rows at or below the floor
+   * are dropped, and `cacheDecision` resets any cache whose revision is older
+   * than the floor. A reader that might have needed a dropped row therefore
+   * starts over; invalidating would never evict that deleted page's matrix,
+   * which then holds cache budget for the life of the process. (It no longer
+   * scores: the scan only visits pages that exist, and a reused page id gets a
+   * marker of its own.) Only the range since the last floor is scanned, so
+   * each row is looked at once.
+   */
+  private pruneVectorChanges(): void {
+    const floor = Number(this.getMeta('vectorChangesFloor') ?? 0);
+    const next = vectorChangesFloor(Number(this.getMeta('vectorRevision') ?? 0), floor,
+      this.vectorChangesKeep.keep, this.vectorChangesKeep.every);
+    if (next === null) return;
+    this.prepare(`DELETE FROM vector_changes WHERE revision > ? AND revision <= ?
+      AND NOT EXISTS (SELECT 1 FROM pages WHERE pages.id = vector_changes.page_id)`).run(floor, next);
+    this.setMeta('vectorChangesFloor', String(next));
+    // Our own write, even when the transaction it rides on bumped nothing.
+    this.bumpRevision();
   }
 
   /**
@@ -533,15 +683,19 @@ export class Store {
 
   /** Runs `work` in one transaction, so half-finished work never stays behind. */
   private transaction<T>(work: () => T): T {
+    // Inside a group the group's transaction is the transaction, and the
+    // item's SAVEPOINT (see `runGroup`) makes this work all-or-nothing.
+    if (this.inGroup) return work();
     // IMMEDIATE grabs the write lock right away: otherwise SQLite only discovers
     // the conflict at the first write and upgrading is no longer possible.
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.noteForeignWrites();
       const result = work();
+      this.pruneVectorChanges();
       this.db.exec('COMMIT');
       this.ownCommits++;
-      this.wroteSinceCheckpoint = true;
+      this.afterCommit();
       return result;
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -549,9 +703,47 @@ export class Store {
     }
   }
 
+  /**
+   * One transaction for a whole group, one SAVEPOINT per item. An item that
+   * throws is rolled back to its savepoint and reported as failed; the others
+   * commit. Every item still bumps the revision and marks its own page, exactly
+   * as it would alone, so the search worker sees no difference between one
+   * commit of 32 pages and 32 commits of one.
+   */
+  private runGroup(works: (() => unknown)[]): ItemOutcome[] {
+    return this.transaction(() => {
+      this.inGroup = true;
+      try {
+        return works.map((work): ItemOutcome => {
+          this.db.exec('SAVEPOINT item');
+          try {
+            const value = work();
+            this.db.exec('RELEASE item');
+            return { ok: true, value };
+          } catch (error) {
+            this.db.exec('ROLLBACK TO item');
+            this.db.exec('RELEASE item');
+            return { ok: false, error };
+          }
+        });
+      } finally {
+        this.inGroup = false;
+      }
+    });
+  }
+
+  /**
+   * Writes the pending group and closes the connection. The group goes first:
+   * its callers are still waiting for a result, and after this nothing can
+   * write it any more. The checkpoint worker's connection closes before ours,
+   * so that ours is the last one and SQLite checkpoints and deletes the WAL.
+   */
   close(): void {
+    this.group.close();
     if (this.checkpointTimer) clearInterval(this.checkpointTimer);
     this.checkpointTimer = null;
+    this.checkpointer?.close();
+    this.checkpointer = null;
     this.statements.clear();
     this.vectors.close();
     this.statsCache = null;
@@ -645,11 +837,17 @@ export class Store {
       inputHash?: string | null;
       /** The id the source gives this item; the identity within that source. */
       externalId?: string | null;
+      /**
+       * The dimension of `embeddings`, pinned per model in `meta` in the same
+       * transaction as the page; see `EmbedDimensionConflict`.
+       */
+      embedDim?: number;
     },
     chunks: Chunk[],
     embeddings: Float32Array[],
   ): void {
     this.transaction(() => {
+      if (page.embedModel && page.embedDim) this.pinEmbedDim(page.embedModel, page.embedDim);
       const existing = this.findPage({
         source: page.source,
         url: page.url,
@@ -676,7 +874,16 @@ export class Store {
           .all(pageId) as { id: number; ordinal: number; heading: string; anchor_url: string; text: string; embedding: Uint8Array | null }[])
         : [];
       if (existing && existing.title !== page.title) this.removeChunksOfPage(pageId);
-      const plan = planChunkRewrite(old.map((r) => ({ ...r, anchorUrl: r.anchor_url })), chunks);
+      // A moved page (same id, new URL) has every anchor under the old URL, and
+      // the anchor is part of the rewrite key: without translating them first,
+      // a URL-only change deleted and reinserted every chunk and FTS row and
+      // evicted the page from the search cache while every vector was reused.
+      // Planned on the translated anchor, a kept row only gets its anchor
+      // updated in place (`moveAnchor` below).
+      const moved = existing !== undefined && existing.url !== page.url;
+      const plan = planChunkRewrite(old.map((r) => ({
+        ...r, anchorUrl: moved ? rewriteAnchor(existing.url, page.url, r.anchor_url) : r.anchor_url,
+      })), chunks);
       const blobOf = (i: number) => {
         const vec = embeddings[i];
         // Only its own part of the buffer: a Float32Array can be a view on a
@@ -696,20 +903,23 @@ export class Store {
       this.markFtsDirty();
 
       // Whether the search worker has to drop this page's cached matrix. Rows
-      // that come or go and a vector that differs count; an ordinal does not,
-      // because the cache holds vectors and not their order on the page.
+      // that come or go and a vector that differs count; an ordinal or an
+      // anchor does not, because the cache holds vectors and chunk ids, not
+      // their order or their links.
       let vectorsChanged = plan.insert.length > 0 || plan.remove.length > 0;
       const byId = new Map(old.map((r) => [r.id, r]));
+      const moveAnchor = this.prepare('UPDATE chunks SET anchor_url = ? WHERE id = ?');
       for (const { index, id, ordinalChanged } of plan.keep) {
         const blob = blobOf(index);
-        const stored = byId.get(id)!.embedding;
-        const same = blob === null ? stored === null : stored !== null && Buffer.from(blob).equals(stored);
+        const stored = byId.get(id)!;
+        const same = blob === null ? stored.embedding === null : stored.embedding !== null && Buffer.from(blob).equals(stored.embedding);
         if (!same) {
           this.prepare('UPDATE chunks SET embedding = ?, ordinal = ? WHERE id = ?').run(blob, chunks[index]!.ordinal, id);
           vectorsChanged = true;
         } else if (ordinalChanged) {
           this.prepare('UPDATE chunks SET ordinal = ? WHERE id = ?').run(chunks[index]!.ordinal, id);
         }
+        if (stored.anchor_url !== chunks[index]!.anchorUrl) moveAnchor.run(chunks[index]!.anchorUrl, id);
       }
       const removeChunk = this.prepare('DELETE FROM chunks WHERE id = ?');
       for (const id of plan.remove) {
@@ -727,6 +937,31 @@ export class Store {
       if (vectorsChanged || !existing) this.recordChange(pageId);
       else this.bumpRevision();
     });
+  }
+
+  /**
+   * `upsertPage` through the group commit: the promise settles once the group
+   * this page landed in has committed, with this page's own outcome. The
+   * upload path uses this; see `group-commit.ts`.
+   */
+  upsertPageGrouped(...args: Parameters<Store['upsertPage']>): Promise<void> {
+    return this.group.enqueue(() => this.upsertPage(...args));
+  }
+
+  /**
+   * Pins the dimension of `model`'s vectors, or refuses a page that deviates.
+   *
+   * Inside the page's own transaction: written on its own, this `meta` row was
+   * a commit outside any revision bump, which the search worker reads as a
+   * foreign writer and answers with a full cache reset — once per model. And
+   * inside a group, two first pages of one model with different dimensions
+   * cannot both pin theirs.
+   */
+  private pinEmbedDim(model: string, dim: number): void {
+    const key = `embedDim:${model}`;
+    const known = Number(this.getMeta(key) ?? 0);
+    if (!known) this.setMeta(key, String(dim));
+    else if (known !== dim) throw new EmbedDimensionConflict(model, dim, known);
   }
 
   private removeChunksOfPage(pageId: number): void {
@@ -841,10 +1076,10 @@ export class Store {
         .run(url, updated, key.externalId ?? row.external_id, Date.now(), row.id);
       if (inputHash) this.prepare('UPDATE pages SET input_hash=? WHERE id=?').run(inputHash, row.id);
       // Only the anchor URLs of the chunks can have changed here; the vectors
-      // cannot. `recordChange` would throw that page out of the cache, and that
-      // is exactly what this function wants to keep cheap.
-      if (row.url !== url) this.recordChange(row.id);
-      else this.bumpRevision();
+      // cannot, and the search worker's cache holds vectors and chunk ids, not
+      // links. `recordChange` would throw the page out of that cache for
+      // nothing, which is exactly what this function exists to avoid.
+      this.bumpRevision();
       return true;
     });
   }

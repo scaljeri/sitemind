@@ -546,8 +546,9 @@ Measured with the default flags (50 per batch, 4 at a time, 120 s) on 200
 Confluence-sized pages against a single embedding slot: all four requests ran
 into the deadline, the app had stored sixty of them in the meantime, and the
 script reported `0 new, 200 failed` with exit code 1. The app keeps working
-after the client gives up and commits per item, so a timed-out batch is
-partially there. Two consequences in `scripts/upload.js`:
+after the client gives up and commits per group of items that finished
+together (see "Pages that finish together share one commit"), so a timed-out
+batch is partially there. Two consequences in `scripts/upload.js`:
 
 - After a timeout that batch goes past `POST /api/upload/:source/check`
   (read-only, fingerprint). Whatever is there counts as `skipped` with the
@@ -659,9 +660,49 @@ stopped.
 (measured 36 ms → 0.6 ms per stored page on the Pi's SD card). A power cut or
 OS crash can lose the last commits but never corrupts the file, and the
 hash-based resume re-sends exactly those; a crash of the process alone loses
-nothing. The WAL is checkpointed passively on a 30 s timer after writes, with
-`wal_autocheckpoint = 10000` as the backstop — the automatic checkpoint inside
-a commit put 118-130 ms spikes on the upload p99. Do not set it to 0.
+nothing.
+
+**The WAL is checkpointed on another thread, never inside a commit.** SQLite's
+automatic checkpoint runs in whichever COMMIT crosses `wal_autocheckpoint`, on
+the thread that commits: 300 Confluence items write ~39 MiB of WAL, crossed the
+old 40 MiB threshold every run, and that one COMMIT froze the main thread for
+1.5–6.5 s. A passive checkpoint on a timer on the same thread only moved the
+stall. So a store that writes starts `src/checkpoint-worker.js` on its first
+commit — plain JavaScript, its own `DatabaseSync` connection, no tsx — and sets
+`wal_autocheckpoint = 0` on its own connection. The worker runs a PASSIVE
+checkpoint at most once a second after commits (at once when the WAL file grew
+16 MiB), and TRUNCATEs the file only when the writer has been idle 10 s and the
+last passive copied everything, with `busy_timeout = 0` so it never waits for
+the write lock.
+
+Passive alone is not enough under a steady stream of commits: each pass is
+"complete" only for the frames that existed when it started, SQLite never gets
+to reuse the WAL from the top, and the file grew to ~100 MiB per 1000
+Confluence items (482 MiB at 5000). A RESTART does reach the end, but it holds
+the write lock while it copies and syncs: the main thread's next BEGIN
+IMMEDIATE waited up to 3.4 s. So once more than 32 MiB of WAL is in use (frames
+× page size from the last checkpoint's result — the file never shrinks, its
+size says nothing) the worker *catches up* (`catchUp()`): passive passes until
+one finds fewer than 512 new frames, then it raises a hold flag in shared
+memory, `GroupCommit` defers its groups on a timer (the event loop keeps
+running; `maxHoldMs` 4 s bounds it, the worker gives up after 3 s), and one
+last short pass during which no commit landed lets the next commit start the
+WAL from the top. After a hold the queued pages commit 32 per transaction, one
+transaction per event-loop turn: committing the whole backlog at once held the
+main thread 1.1 s. Measured on 5000 Confluence items: WAL peaks 126–159 MiB
+with 6–8 resets. Commits outside the group path (metadata, DELETE) ignore the
+hold; they only make a catch-up try again. When to do what is `nextCheckpoint()` in
+`src/checkpoint-policy.js`, a plain JS module so the worker needs no loader.
+
+The backstop is `checkpointMode()`: every 64 commits the store stats the WAL,
+and a worker without a heartbeat for 60 s, a worker that failed, or a WAL above
+512 MiB moves checkpointing back to the main thread (`wal_autocheckpoint =
+10000` plus the passive timer) with a warning — a slower upload beats a full
+disk. `Store.close()` closes the worker's connection first and waits for it
+(`Atomics.wait`, bounded), so the store's own connection is the last one and
+SQLite still checkpoints and deletes the WAL: a clean shutdown leaves one
+`index.db`, and there is a test on that. A crash is as safe as before —
+checkpointing from a second connection is ordinary WAL operation.
 
 That is why the `SIGINT`/`SIGTERM` handlers in `server.ts` come **before**
 `connectModels()` and not after it. That await lasts until
@@ -721,13 +762,50 @@ Terms in at least half the chunks are pruned from the OR query
 (`pruneCommonTerms`) once the index holds 5000 chunks; BM25 gives them ~0 weight
 anyway. A re-index writes only the chunk rows that differ (`planChunkRewrite`);
 a kept row keeps its id and its FTS row, except after a title change, because
-the FTS row carries the title.
+the FTS row carries the title. The anchor is part of the rewrite key, so for a
+moved page (same id, new URL) the old anchors are first translated with
+`rewriteAnchor`; a kept row then only gets its `anchor_url` updated in place.
+Without that, a URL-only change deleted and reinserted every chunk and FTS row
+and evicted the page from the search cache while every vector was reused. No
+`recordChange` for an anchor: the search cache holds vectors and chunk ids, not
+links, so `bumpRevision` is enough (in `updatePageMetadata` too).
+
+**Pages that finish together share one commit.** `upsertPageGrouped()` queues a
+finished page in `src/group-commit.ts`; up to 32 pages, or whatever finished
+within 15 ms, go into one `BEGIN IMMEDIATE` with a SAVEPOINT per page, so one
+page that throws rolls back alone and every caller's promise settles with its
+own outcome after the commit. With a CPU embedder pages finish seconds apart
+and every group is one page; with a fast (GPU-class) one it pays. Measured on
+the Pi (2026-09-28, instant embed stub, paired runs, load 3–8), base = per-item
+commits with the in-commit checkpoint, new = group commit plus checkpoint
+worker:
+
+| run | wall | time inside write transactions | longest main-thread stall | commits |
+| --- | --- | --- | --- | --- |
+| 1000 Confluence | 14.5 / 21.3 s → 8.8 / 8.8 s | 7.1 / 14.0 s → 1.6 / 1.9 s | 1.6 / 5.4 s → 0.13 / 0.31 s | 1000 → ~140 |
+| 1000 Jira | 14.7 / 14.2 s → 18.6 / 8.9 s | 7.8 / 7.2 s → 1.6 / 1.9 s | 1.8 / 2.4 s → 0.09 / 0.25 s | 1000 → ~145 |
+| 5000 Confluence | 97 / 123 s → 51–63 s | 54 / 69 s → 10–13 s | 3.4 / 4.1 s → 0.39–0.68 s | 5000 → ~650 |
+
+Bytes written per item fell ~30 % (fewer WAL frames for the shared `meta` and
+index pages). Group commit alone (checkpoint still in the commit) kept the
+multi-second stalls; the checkpoint worker alone kept 1000 commits but lost the
+stalls — both are needed. One earlier 5000-item run showed a single 25 s
+transaction that did not come back in five more runs; with other agents writing
+to the same SD card, kernel dirty-page throttling of `write()` is the likely
+cause, but it is not proven. Inside a group every page still bumps the
+revision and marks its own page, so the search worker cannot tell the
+difference. The `(source, id)` lock is held around the `await`, so a DELETE of
+that item waits until the group committed. `Store.close()` writes the pending
+group first. A crash loses at most the one group that had not committed; its
+callers never got a result, and the next push re-sends those items by hash.
 
 **The store is three files, one facade.** `src/store.ts` is the `Store` class
 and its write and read paths; `src/store-schema.ts` opens a database (pragmas,
 `SCHEMA`, column and identity migrations, the keyword-index migration and
 repair); `src/vector-cache.ts` is the vector cache, the page-id lists, the arena
-use and `topKFromBlocks`. Everything the tests import stays re-exported from
+use and `topKFromBlocks`. Around it: `group-commit.ts` (the grouping, no SQLite),
+`checkpointer.ts` plus `checkpoint-worker.js` and `checkpoint-policy.js` (the
+WAL checkpoint thread). Everything the tests import stays re-exported from
 `store.ts`. `migrateSchema` stamps `PRAGMA user_version` with `SCHEMA_VERSION`
 once every step has succeeded, and a stamped database skips the introspection
 and the duplicate scan: open time 10.5 → 3 ms at 20,000 pages / 100,000 chunks
@@ -875,11 +953,16 @@ project that is English.
 - Error messages name the next step. "The index is empty" is a dead end;
   `explainEmptyIndex()` shows how to do it properly.
 
-**A page that loses its text has to be cleaned up.** `indexPage()` calls
-`store.removePage` as soon as no chunks are left. Without that it was neither
-upserted (no chunks) nor cleaned up, and its old content stayed there forever —
-the model would then cite text that is no longer on the source, *with* a source
-link that does not contain it.
+**A page whose new version yields no text keeps its old version, and the item
+fails.** `indexPage()` returns `{ empty: true }` when extraction leaves no
+chunks, writes nothing, and `ingestItem()` reports the item as `failed` ("no
+text left in body after extraction"). It used to call `store.removePage`
+instead; that turned a failed extraction — a broken export, an oversized table,
+a body of nothing but `<script>` — into a silent delete of content that was
+fine a moment before. A failed extraction is not an order to delete: the
+uploader sees the failure, and removing a page is the explicit DELETE endpoint's
+job. `tests/ingest.test.mts` pins this ("An empty or oversized extraction keeps
+the metadata and the content").
 
 The old safeguard "cleanup is only allowed after a healthy crawl" disappeared
 along with the crawl: the app no longer has a run with a beginning and an end,
@@ -974,7 +1057,16 @@ the app. A write of our own that only touched metadata looked exactly like that:
 the branch in `updatePageMetadata` that only updated `input_hash` marked
 nothing, after which every question during a resumed run read the complete cache
 off disk again. If you touch vectors, use `recordChange`; if you only touch
-metadata, use `bumpRevision`.
+metadata, use `bumpRevision`. And never write outside `transaction()`: a bare
+`setMeta` is a commit without a bump. The `embedDim:<model>` pin was exactly
+that — one full cache reset per model — and now goes through `upsertPage`.
+
+`vector_changes` keeps one row per live page (each change overwrites it), but a
+deleted page's row used to stay forever. `pruneVectorChanges` drops deleted
+pages' rows more than 4096 revisions old, in steps of 1024, and records the
+floor in `meta` (`vectorChangesFloor`); `cacheDecision` resets a cache whose
+revision is below the floor, because invalidating could no longer name what was
+deleted and that page's matrix would hold cache budget for good.
 
 **An unhandled rejection terminates the process.** `connect()` deliberately
 rethrows everything that is *not* a `ModelError`, and `scheduleReconnect()`
@@ -1092,8 +1184,9 @@ underneath it *does* change. If a build with 768 dimensions arrives under the
 same name, the changed pages get 768 and all the others keep 1024;
 `vectorSearch` skips deviating dimensions, so from that moment on vector search
 only yields that handful. No error, no warning, and BM25 keeps working — so it
-looks healthy. That is why `indexPage` writes `embedDim:<model>` and refuses a
-deviation *with* a next step.
+looks healthy. That is why `indexPage` refuses a deviation *with* a next step,
+and `upsertPage` pins `embedDim:<model>` inside the page's own transaction —
+where it also catches two first pages of one model in the same group.
 
 **`chunkPage` flushes *before* appending, not after.** Afterwards, every chunk
 overshot `targetChars` by the full length of the last block — measured 2851 at a

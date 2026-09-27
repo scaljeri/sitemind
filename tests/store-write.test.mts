@@ -8,16 +8,16 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Chunk } from '../src/chunk.js';
 import {
   Store, ftsSchema, ftsNeedsRecreate, pruneCommonTerms, planChunkRewrite, metadataWrite,
-  statsCacheUsable, indexFingerprintAction, STATS_TTL_MS, SCHEMA_VERSION, schemaIsCurrent,
+  statsCacheUsable, indexFingerprintAction, STATS_TTL_MS, SCHEMA_VERSION, schemaIsCurrent, EmbedDimensionConflict,
 } from '../src/store.js';
-import { EXTRACTOR_VERSION, indexFingerprint } from '../src/ingest.js';
+import { EXTRACTOR_VERSION, indexFingerprint, withItemLock } from '../src/ingest.js';
 
 const chunk = (url: string, ordinal: number, text: string, heading = `Heading ${ordinal}`): Chunk => ({
   url, anchorUrl: `${url}#s${ordinal}`, pageTitle: 'Title', heading, ordinal, text,
@@ -37,6 +37,9 @@ function put(store: Store, id: string, texts: string[], title = `Page ${id}`, so
 const chunkRows = (store: Store, pageId: number) =>
   (store['db'].prepare('SELECT id, ordinal, text FROM chunks WHERE page_id = ? ORDER BY ordinal').all(pageId) as
     { id: number; ordinal: number; text: string }[]);
+
+const pageIdOf = (store: Store, externalId: string) =>
+  (store['db'].prepare('SELECT id FROM pages WHERE external_id = ?').get(externalId) as { id: number }).id;
 
 const revisionOf = (store: Store, pageId: number) =>
   (store['db'].prepare('SELECT revision FROM vector_changes WHERE page_id = ?').get(pageId) as { revision: number } | undefined)?.revision;
@@ -402,20 +405,218 @@ test('Storage — write side, FTS and WAL', async (t) => {
       } finally { store.close(); }
     });
 
-    await t.test('Store: the WAL is checkpointed on a timer after writes, and the timer stops on close', async () => {
+    const until = async (condition: () => boolean, ms = 5000) => {
+      const deadline = Date.now() + ms;
+      while (!condition() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      return condition();
+    };
+    const autocheckpoint = (store: Store) =>
+      (store['db'].prepare('PRAGMA wal_autocheckpoint').get() as { wal_autocheckpoint: number }).wal_autocheckpoint;
+    const grouped = (store: Store, id: string, texts: string[], dim = 2) => {
+      const url = `https://example.test/a/${id}`;
+      const rows = texts.map((text, i) => chunk(url, i, text));
+      const vectors = rows.map((row) => Float32Array.from({ length: dim }, (_, d) => Math.cos(row.text.length + d)));
+      return store.upsertPageGrouped(
+        { url, source: 'a', title: `Page ${id}`, description: '', language: null, embedModel: 'stub', externalId: id, embedDim: dim },
+        rows, vectors,
+      );
+    };
+
+    await t.test('Store: the WAL is checkpointed off the main thread after writes, and a commit never checkpoints', async () => {
       const store = new Store(dbPath('checkpoint'), { checkpointMs: 20 });
       await new Promise((r) => setTimeout(r, 80));
       assert.equal(store.checkpoints, 0, 'no writes, no checkpoint');
+      assert.equal(store['checkpointer'], null, 'a store that never writes starts no worker');
       put(store, 'p', ['alpha block']);
-      const deadline = Date.now() + 5000;
-      while (store.checkpoints === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-      assert(store.checkpoints >= 1);
+      // The automatic checkpoint inside COMMIT froze the main thread for
+      // 1.5-6.5 s once the WAL crossed its threshold; with the worker running
+      // no commit on this connection checkpoints any more.
+      assert.equal(autocheckpoint(store), 0);
+      assert(await until(() => store.checkpoints >= 1), 'the worker checkpointed');
       const after = store.checkpoints;
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 120));
       assert.equal(store.checkpoints, after, 'nothing new written, nothing to checkpoint');
       store.close();
-      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(store['checkpointer'], null);
       assert.equal(store['checkpointTimer'], null);
+    });
+
+    await t.test('Store: a clean close still leaves one index.db, with the checkpoint worker running', async () => {
+      const path = dbPath('clean-close');
+      const store = new Store(path, { checkpointMs: 20 });
+      for (let i = 0; i < 20; i++) put(store, `p${i}`, [`block ${i} alpha`, `block ${i} bravo`]);
+      assert(await until(() => store.checkpoints >= 1));
+      store.close();
+      // The worker's connection closes first, so the store's is the last one:
+      // SQLite checkpoints and deletes the WAL, and `index.db` is complete.
+      assert.equal(existsSync(`${path}-wal`), false, 'no WAL left behind');
+      assert.equal(existsSync(`${path}-shm`), false, 'no shared-memory file left behind');
+      const raw = new DatabaseSync(path);
+      try { assert.equal((raw.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n, 20); } finally { raw.close(); }
+    });
+
+    await t.test('Store: the checkpoint worker catches up with a busy writer, holding group commits only briefly', async () => {
+      // A catch-up on every checkpoint: a WAL that passive checkpoints never
+      // reset grew to ~100 MiB per 1000 Confluence items.
+      const store = new Store(dbPath('catch-up'), { checkpointMs: 20, checkpoint: { catchUpAboveBytes: 0 } });
+      try {
+        const writes: Promise<void>[] = [];
+        for (let i = 0; i < 60; i++) {
+          writes.push(grouped(store, `p${i}`, [`block ${i} alpha`, `block ${i} bravo`]));
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await Promise.all(writes);
+        assert(await until(() => (store['checkpointer']?.resets ?? 0) >= 1), 'the worker never caught up');
+        assert.equal(store['checkpointer']!.holding(), false, 'the hold is released');
+        assert.equal((store['db'].prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n, 60);
+      } finally { store.close(); }
+    });
+
+    await t.test('Store: a WAL above the hard limit moves checkpointing back to the main thread', () => {
+      const warn = console.warn;
+      const warnings: string[] = [];
+      console.warn = (message: string) => { warnings.push(message); };
+      const store = new Store(dbPath('backstop'), { checkpointMs: 60_000, checkpoint: { hardLimitBytes: 0 } });
+      try {
+        put(store, 'first', ['alpha block']);
+        assert.equal(autocheckpoint(store), 0);
+        // The backstop looks every 64 commits.
+        for (let i = 0; i < 64; i++) put(store, `p${i}`, [`block ${i}`]);
+        assert.equal(store['checkpointMode'], 'inline');
+        assert.equal(autocheckpoint(store), 10000, 'SQLite checkpoints inside a commit again');
+        assert.match(warnings.join('\n'), /move back to the main thread/);
+      } finally { store.close(); console.warn = warn; }
+    });
+
+    /* ================= group commit ================= */
+
+
+    await t.test('Group commit: pages share one commit, each caller gets its own outcome, a failing page rolls back alone', async () => {
+      const store = new Store(dbPath('group'), { groupCommit: { maxItems: 32, maxDelayMs: 20 } });
+      try {
+        await grouped(store, 'pin', ['pinned first']);
+        const groups = store.groupCommits;
+        const results = await Promise.allSettled([
+          grouped(store, 'one', ['alpha block']),
+          // Pinned at 2 dimensions: this page must fail, and only this page.
+          grouped(store, 'odd', ['bravo block'], 3),
+          grouped(store, 'two', ['charlie block']),
+        ]);
+        assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+        assert((results[1] as PromiseRejectedResult).reason instanceof EmbedDimensionConflict);
+        assert.equal(store.groupCommits, groups + 1, 'three pages, one commit');
+        assert.equal(store.pageState({ source: 'a', externalId: 'odd' }), null, 'the failed page left nothing behind');
+        const one = pageIdOf(store, 'one');
+        const two = pageIdOf(store, 'two');
+        // Every page still marks its own change, with its own revision, just as
+        // it would in a commit of its own.
+        assert(revisionOf(store, one) !== undefined && revisionOf(store, two) !== undefined);
+        assert.notEqual(revisionOf(store, one), revisionOf(store, two));
+        assert.equal(store.getMeta('embedDim:stub'), '2');
+      } finally { store.close(); }
+    });
+
+    await t.test('Group commit: the item lock is held until the group commits, so a DELETE of that item waits for it', async () => {
+      const store = new Store(dbPath('group-lock'), { groupCommit: { maxItems: 32, maxDelayMs: 150 } });
+      try {
+        const order: string[] = [];
+        const upload = withItemLock(store, 'a', 'x', async () => {
+          await grouped(store, 'x', ['alpha block']);
+          order.push('committed');
+        });
+        // Queued behind the upload on the same (source, id).
+        const del = withItemLock(store, 'a', 'x', async () => {
+          order.push('delete');
+          return store.removePage({ source: 'a', externalId: 'x' });
+        });
+        await upload;
+        assert.equal(await del, true, 'the delete found the committed page');
+        assert.deepEqual(order, ['committed', 'delete']);
+        assert.equal(store.pageState({ source: 'a', externalId: 'x' }), null);
+      } finally { store.close(); }
+    });
+
+    await t.test('Group commit: close() writes the pending group before the connection goes', async () => {
+      const path = dbPath('group-close');
+      const store = new Store(path, { groupCommit: { maxItems: 32, maxDelayMs: 60_000 } });
+      const pending = grouped(store, 'late', ['alpha block']);
+      store.close();
+      await pending;
+      const reopened = new Store(path);
+      try { assert.notEqual(reopened.pageState({ source: 'a', externalId: 'late' }), null); } finally { reopened.close(); }
+    });
+
+    /* ================= bugs from the upload review ================= */
+
+    await t.test('Store: embedDim is pinned inside the page transaction, never as a commit of its own', async () => {
+      const store = new Store(dbPath('embed-dim'));
+      try {
+        const setMeta = store.setMeta.bind(store);
+        const outside: string[] = [];
+        store.setMeta = (key, value) => {
+          if (!store['db'].isTransaction) outside.push(key);
+          return setMeta(key, value);
+        };
+        await grouped(store, 'p', ['alpha block']);
+        assert.equal(store.getMeta('embedDim:stub'), '2');
+        assert.deepEqual(outside, [], 'a meta write outside a transaction reads as a foreign writer to the search worker');
+        // A deviating page is refused inside its transaction: nothing of it lands.
+        await assert.rejects(grouped(store, 'q', ['bravo block'], 3), EmbedDimensionConflict);
+        assert.equal(store.pageState({ source: 'a', externalId: 'q' }), null);
+        assert.equal(store.getMeta('embedDim:stub'), '2');
+      } finally { store.close(); }
+    });
+
+    await t.test('Store: a URL-only change moves the anchors in place instead of rewriting every chunk', () => {
+      const store = new Store(dbPath('moved'));
+      try {
+        put(store, 'p', ['alpha block', 'bravo block', 'charlie block']);
+        const pageId = store.pageWithChunks(1)!.pageId;
+        const before = chunkRows(store, pageId);
+        const marked = revisionOf(store, pageId)!;
+        const vectorRevision = Number(store.getMeta('vectorRevision'));
+        const url = 'https://example.test/a/p-renamed';
+        const rows = ['alpha block', 'bravo block', 'charlie block'].map((text, i) => chunk(url, i, text));
+        store.upsertPage({ url, source: 'a', title: 'Page p', description: '', language: null, embedModel: 'stub', externalId: 'p' },
+          rows, rows.map((row) => vec(row.text.length)));
+        const after = chunkRows(store, pageId);
+        assert.deepEqual(after.map((r) => r.id), before.map((r) => r.id), 'every row kept its id, and with it its keyword row');
+        const anchors = (store['db'].prepare('SELECT anchor_url FROM chunks WHERE page_id = ? ORDER BY ordinal').all(pageId) as { anchor_url: string }[])
+          .map((r) => r.anchor_url);
+        assert.deepEqual(anchors, [`${url}#s0`, `${url}#s1`, `${url}#s2`]);
+        assert.equal(store.getChunks([after[0]!.id]).get(after[0]!.id)!.anchorUrl, `${url}#s0`);
+        // Not evicted from the search worker's cache: the vectors did not move.
+        assert.equal(revisionOf(store, pageId), marked);
+        assert(Number(store.getMeta('vectorRevision')) > vectorRevision, 'but the commit is ours');
+        if (store.hasFts) assert.deepEqual(store.keywordSearch('bravo', 5).map((h) => h.id), [after[1]!.id]);
+      } finally { store.close(); }
+    });
+
+    await t.test('Store: vector_changes forgets deleted pages, and a search cache older than that resets', () => {
+      const path = dbPath('vector-changes');
+      const writer = new Store(path, { vectorChanges: { keep: 3, every: 1 } });
+      const reader = new Store(path, { vectorCacheBytes: 1024 * 1024 });
+      try {
+        put(writer, 'gone', ['alpha block']);
+        put(writer, 'kept', ['bravo block']);
+        const gone = pageIdOf(writer, 'gone');
+        const goneChunk = chunkRows(writer, gone)[0]!.id;
+        const query = vec('alpha block'.length);
+        assert(reader.vectorSearch(query, 5, 'stub').some((h) => h.id === goneChunk), 'cached while it existed');
+        writer.removePage({ source: 'a', externalId: 'gone' });
+        for (let i = 0; i < 8; i++) put(writer, `later${i}`, [`later block ${i}`]);
+        assert.equal(revisionOf(writer, gone), undefined, 'the marker of a long-deleted page is gone');
+        assert(Number(writer.getMeta('vectorChangesFloor')) > 0);
+        const kept = pageIdOf(writer, 'kept');
+        assert.notEqual(revisionOf(writer, kept), undefined, 'a live page keeps its marker');
+        // The reader's cache predates the floor. Invalidating would evict only
+        // what the remaining markers name — and the deleted page is no longer
+        // named, so its matrix would stay cached, taking budget, for as long
+        // as the process runs. It has to reset instead.
+        assert(!reader.vectorSearch(query, 20, 'stub').some((h) => h.id === goneChunk), 'a deleted page scored');
+        const live = (writer['db'].prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
+        assert.equal(reader.vectorCacheStats().pages, live, 'the deleted page is still cached');
+      } finally { reader.close(); writer.close(); }
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
