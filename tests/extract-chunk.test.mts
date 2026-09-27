@@ -133,6 +133,22 @@ test('Extraction and chunking on the upload path', async (t) => {
       JSON.stringify(chunks.map((c) => [c.heading, c.text.slice(0, 40)])));
   });
 
+  await t.test('upload: a lone <article> with most of the text does not drop the content beside it', () => {
+    // On a scraped page the root heuristic may pick a lone `<article>` that
+    // holds more than half the text. On the upload path the wrapper `<main>`
+    // is the first candidate and holds all of it, so it wins and the sibling
+    // content stays: the whole body is the item.
+    const filler = 'inarticle '.repeat(80);
+    const page = extractPage('https://x.test/oa', itemAsDocument(item({
+      id: 'oa', url: 'https://x.test/oa', format: 'html', title: 'Declared',
+      body: `<article><h2>A</h2><p>${filler}</p></article>` +
+        '<h2>Outside</h2><p>OUTSIDEUNIQUE text that sits outside the article element but is real content.</p>',
+    })));
+    const chunks = chunkPage(page, CHUNK);
+    assert(chunks.some((c) => c.text.includes('OUTSIDEUNIQUE') && c.heading === 'Outside'),
+      JSON.stringify(chunks.map((c) => [c.heading, c.text.slice(0, 40)])));
+  });
+
   /* ================= markdown on the upload path ================= */
 
   const markdownPage = (body: string, title?: string) => extractPage('https://x.test/md', itemAsDocument(item({
