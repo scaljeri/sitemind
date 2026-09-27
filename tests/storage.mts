@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { Chunk } from '../src/chunk.js';
 import {
   Store, ftsSchema, ftsNeedsRecreate, pruneCommonTerms, planChunkRewrite, metadataWrite,
-  statsCacheUsable, indexFingerprintAction, STATS_TTL_MS,
+  statsCacheUsable, indexFingerprintAction, STATS_TTL_MS, SCHEMA_VERSION, schemaIsCurrent,
 } from '../src/store.js';
 import { EXTRACTOR_VERSION, indexFingerprint } from '../src/ingest.js';
 import { type Check, runner } from './harness.mjs';
@@ -133,6 +133,14 @@ export async function testStorage(check: Check): Promise<void> {
     assert.equal(indexFingerprintAction(indexFingerprint({ ...base, targetChars: 1000 }), same), 'reset');
   });
 
+  await run('schemaIsCurrent: only the exact migration level skips the checks', () => {
+    assert.equal(schemaIsCurrent(SCHEMA_VERSION), true);
+    // 0 is every index from before `user_version` was used.
+    assert.equal(schemaIsCurrent(0), false);
+    // A newer build that was rolled back: check again rather than trust it.
+    assert.equal(schemaIsCurrent(SCHEMA_VERSION + 1), false);
+  });
+
   /* ================= the store itself ================= */
 
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-storage-'));
@@ -144,6 +152,93 @@ export async function testStorage(check: Check): Promise<void> {
         assert.equal((store['db'].prepare('PRAGMA synchronous').get() as { synchronous: number }).synchronous, 1);
         assert.equal((store['db'].prepare('PRAGMA wal_autocheckpoint').get() as { wal_autocheckpoint: number }).wal_autocheckpoint, 10000);
       } finally { store.close(); }
+    });
+
+    const userVersion = (path: string) => {
+      const raw = new DatabaseSync(path);
+      try { return (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version; } finally { raw.close(); }
+    };
+    const hasIndex = (path: string, name: string) => {
+      const raw = new DatabaseSync(path);
+      try { return raw.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name) !== undefined; } finally { raw.close(); }
+    };
+
+    await run('Store: an index from before user_version runs every migration once and is then stamped', () => {
+      // UNIQUE(url), no input_hash column, and the duplicate identity the old
+      // URL index left behind: every step of `migrateSchema` has work to do.
+      const path = dbPath('schema-legacy');
+      const raw = new DatabaseSync(path);
+      raw.exec(`CREATE TABLE pages(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,source TEXT NOT NULL,
+        title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',language TEXT,fetched_at INTEGER NOT NULL,
+        embed_model TEXT NOT NULL DEFAULT '',source_updated INTEGER,content_hash TEXT,external_id TEXT);
+        CREATE TABLE chunks(id INTEGER PRIMARY KEY,page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,heading TEXT NOT NULL DEFAULT '',anchor_url TEXT NOT NULL,text TEXT NOT NULL,embedding BLOB);
+        INSERT INTO pages VALUES(1,'https://example.test/old','a','Old','','nl',100,'embed',null,'h1','PROJ-1');
+        INSERT INTO pages VALUES(2,'https://example.test/new','a','New','','nl',200,'embed',null,'h2','PROJ-1');
+        INSERT INTO chunks VALUES(5,2,0,'','https://example.test/new','plugins survive the migration',null);`);
+      raw.close();
+      assert.equal(userVersion(path), 0);
+      const store = new Store(path);
+      try {
+        assert.equal(store.stats().pages, 1);
+        assert.equal(store.pageState({ source: 'a', externalId: 'PROJ-1' })?.url, 'https://example.test/new');
+        assert.equal(store.getChunks([5]).get(5)?.text, 'plugins survive the migration');
+        const columns = (store['db'].prepare('PRAGMA table_info(pages)').all() as { name: string }[]).map((c) => c.name);
+        assert(columns.includes('input_hash'), 'the missing column was added');
+        const uniqueUrl = (store['db'].prepare('PRAGMA index_list(pages)').all() as { name: string; unique: number }[])
+          .filter((index) => index.unique && index.name.startsWith('sqlite_autoindex'));
+        assert.equal(uniqueUrl.length, 0, 'UNIQUE(url) is gone');
+        if (store.hasFts) assert.equal(store.keywordSearch('plugins', 5).length, 1);
+      } finally { store.close(); }
+      assert(hasIndex(path, 'pages_source_extid_idx'));
+      assert.equal(userVersion(path), SCHEMA_VERSION);
+    });
+
+    await run('Store: a stamped index skips the migration checks, an unstamped one runs them again', () => {
+      const path = dbPath('schema-stamped');
+      new Store(path).close();
+      assert.equal(userVersion(path), SCHEMA_VERSION);
+      // Take away something only the checks would put back. Its absence after
+      // the next open is the proof that they were skipped.
+      const raw = new DatabaseSync(path);
+      raw.exec('DROP INDEX pages_source_extid_idx');
+      raw.close();
+      new Store(path).close();
+      assert.equal(hasIndex(path, 'pages_source_extid_idx'), false, 'a stamped open ran the checks');
+      const reset = new DatabaseSync(path);
+      reset.exec('PRAGMA user_version = 0');
+      reset.close();
+      new Store(path).close();
+      assert.equal(hasIndex(path, 'pages_source_extid_idx'), true, 'an unstamped open skipped the checks');
+      assert.equal(userVersion(path), SCHEMA_VERSION);
+    });
+
+    await run('Store: stamping an existing index does not wait for the write lock', () => {
+      // An index written by the build before `user_version`: fully migrated,
+      // stamped 0. Its first open must not block on a bulk upload any more
+      // than every later open does; the stamp is left for the next one.
+      const path = dbPath('schema-locked');
+      const first = new Store(path);
+      put(first, 'p', ['alpha block']);
+      first.close();
+      const reset = new DatabaseSync(path);
+      reset.exec('PRAGMA user_version = 0');
+      reset.close();
+      const other = new DatabaseSync(path, { timeout: 5000 });
+      other.exec('BEGIN IMMEDIATE');
+      other.prepare("INSERT INTO meta(key,value) VALUES('probe','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+      try {
+        const started = Date.now();
+        const second = new Store(path);
+        const elapsed = Date.now() - started;
+        try {
+          assert(elapsed < 1000, `opening took ${elapsed} ms; it waited for the write lock`);
+          assert.equal(second.stats().pages, 1);
+        } finally { second.close(); }
+      } finally { other.exec('ROLLBACK'); other.close(); }
+      assert.equal(userVersion(path), 0, 'no stamp while the lock was held');
+      new Store(path).close();
+      assert.equal(userVersion(path), SCHEMA_VERSION);
     });
 
     await run('Store: the keyword index stores no second copy of the text', () => {
