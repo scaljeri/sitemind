@@ -74,7 +74,7 @@ export function isCompleteFinish(reason: string | null | undefined): boolean {
  * `TimeoutError`. For a chat answer that is fatal — a full answer of 1500
  * tokens at ~8 tokens/s takes well over three minutes, so the deadline of 120 s
  * cuts the answer itself in half. And because that error carries no status,
- * `noteOllamaFailure` marks the app as offline for every visitor. For a stream
+ * `ModelConnection.noteFailure` marks the app as offline for every visitor. For a stream
  * the deadline therefore applies up to the headers; after that `IDLE_TIMEOUT_MS`
  * takes over (silence is the real failure signal).
  */
