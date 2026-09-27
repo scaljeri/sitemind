@@ -14,6 +14,26 @@ export interface Chunk {
 
 const headingLabel = (path: string[]) => path.filter(Boolean).join(' › ');
 
+/**
+ * The deeplink to a heading: the page URL with the heading's id as fragment.
+ *
+ * Two things went wrong with plain `${url}#${anchor}`. A URL that already has
+ * a fragment — `https://x.test/p#top`, or a single-page app's `#/route` —
+ * became `…#top#req`, which points at an id called `top#req` that does not
+ * exist; the fragment is replaced instead. And a heading id from HTML is raw
+ * text: `<h2 id='a b"<x>'>` was stored as `#a b"<x>`, a link with a space and
+ * markup in it. Percent-encoding is what a browser decodes again before it
+ * looks for the id, so the link still lands on it; the characters a fragment
+ * may carry as they are stay readable.
+ */
+export function anchorUrl(url: string, anchor: string | null): string {
+  if (!anchor) return url;
+  const hash = url.indexOf('#');
+  const base = hash === -1 ? url : url.slice(0, hash);
+  const fragment = encodeURIComponent(anchor).replace(/%(?:21|24|26|2B|2C|2F|3A|3B|3D|3F|40)/g, decodeURIComponent);
+  return `${base}#${fragment}`;
+}
+
 /** Shorter than this cannot contain an answer; it is site furniture. */
 const NOISE_FLOOR_CHARS = 40;
 
@@ -112,6 +132,7 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
   const chunks: Chunk[] = [];
 
   let buffer: Block[] = [];
+  const size = (blocks: Block[]) => blocks.reduce((n, b) => n + b.text.length + 1, 0);
   /** How many blocks at the front of the buffer were already in a previous chunk. */
   let carried = 0;
   let currentHeading: string | null = null;
@@ -125,7 +146,7 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
     const text = buffer.map((b) => b.text).join('\n');
     chunks.push({
       url: page.url,
-      anchorUrl: currentAnchor ? `${page.url}#${currentAnchor}` : page.url,
+      anchorUrl: anchorUrl(page.url, currentAnchor),
       pageTitle: page.title,
       heading: currentHeading ?? '',
       ordinal: chunks.length,
@@ -187,10 +208,19 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
       // the full length of the last block — measured 2851 characters at a
       // limit of 1400 — and `chunkPage` undid the cutting work of
       // `splitOversized` again.
-      const currentSize = buffer.reduce((n, b) => n + b.text.length + 1, 0);
-      if (buffer.length > carried && currentSize + block.text.length + 1 > targetChars) flush();
+      if (buffer.length > carried && size(buffer) + block.text.length + 1 > targetChars) flush();
+      // The carried overlap counts towards the limit as well. It is only ever
+      // in front of the first new block, and `splitOversized` makes that block
+      // at most `targetChars` on its own — so without dropping part of the
+      // overlap, that chunk ran over by the whole overlap (measured 1604 at a
+      // limit of 1400). The oldest overlap goes first: the part closest to the
+      // new text is what bridges the boundary.
+      while (carried > 0 && size(buffer) + block.text.length + 1 > targetChars) {
+        buffer.shift();
+        carried -= 1;
+      }
       buffer.push(block);
-      if (buffer.reduce((n, b) => n + b.text.length + 1, 0) >= targetChars) flush();
+      if (size(buffer) >= targetChars) flush();
     }
   }
   flush();

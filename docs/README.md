@@ -26,12 +26,24 @@ array of items.
 
 | field | required | what it is |
 | --- | --- | --- |
-| `id` | yes | The item's identity **within this source**. A page found again by its id keeps its history when its URL changes; without one, a renamed page would arrive as a second copy while the old one stayed. |
+| `id` | yes | The item's identity **within this source**, as a string (`"10500"`, not `10500`). A page found again by its id keeps its history when its URL changes; without one, a renamed page would arrive as a second copy while the old one stayed. |
 | `url` | yes | Where a reader is sent when they click the citation. Must be absolute, and may use any scheme (`https://`, `obsidian://`) except ones a browser would execute. |
 | `body` | yes | The content. |
 | `title` | no, but do set it | Shown on every citation, **and prefixed to every chunk before embedding**. It is not a label; it steers retrieval. |
-| `lastUpdated` | no, but do set it | ISO-8601. Feeds recency weighting. A date-only change updates metadata without re-embedding. |
+| `lastUpdated` | no, but do set it | ISO-8601: a date (`2026-08-05`) or a date and time (`2026-08-05T14:22:00Z`, `2026-08-05T14:22:00.000+0200`). Without a zone the time is UTC. Anything else — `"Aug 5"`, a bare number as a string — is refused, and so is a date more than a day in the future. A number is milliseconds since the epoch. Feeds recency weighting. A date-only change updates metadata without re-embedding. |
 | `format` | no | `markdown`, `html` or `text`. Left out, it is guessed from the body and the guess is reported back. Set it when you know. |
+
+Every string must be valid Unicode. A string cut in the middle of an emoji
+holds a lone surrogate (`"\ud83d"` in JSON); such an item is refused with the
+field named, because the index would store a replacement character and the item
+would count as changed on every run. Repair it in the export, for example with
+`String.prototype.toWellFormed()`.
+
+In a `markdown` body, headings keep their level (`#` is the top level and, when
+the item has no `title`, becomes the page title), `\|` is a pipe inside a table
+cell, and inline HTML (`<br>`, `<b>`, `<a href>`) and entities (`&amp;`) are
+read as what they mean rather than kept as literal text. Block-level tags such
+as `<div>` stay text.
 
 If a whole batch is one shape — which it usually is — pass it once on the
 command line instead of repeating it in every file:

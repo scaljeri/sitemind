@@ -67,9 +67,41 @@ function strong(text) {
   return out + text.slice(copied);
 }
 
+/**
+ * An entity reference that the upload path leaves alone: `&amp;`, `&#169;`,
+ * `&#x1F600;`. Bounded lengths, so the lookahead costs a constant per `&`.
+ */
+const ENTITY = /&(?!#\d{1,7};|#[xX][\da-fA-F]{1,6};|[A-Za-z][A-Za-z\d]{1,31};)/g;
+
+/**
+ * Inline tags that a markdown export carries as HTML. CommonMark passes raw
+ * HTML through; this renderer escapes it, which is right for model output and
+ * wrong for an upload: `<br>` in a table cell — the common trick for a line
+ * break — and `&amp;` stood literally in the chunk, in FTS and in the
+ * embedding. Only inline tags, so a stray `<div>` cannot restructure the
+ * document; block tags stay text.
+ */
+const INLINE_TAG =
+  /&lt;(\/?)(a|abbr|b|br|cite|code|del|em|i|ins|kbd|mark|q|s|small|span|strike|strong|sub|sup|u|wbr)\b((?:[^&<>]|&quot;|&amp;|&#39;)*)&gt;/gi;
+
+/**
+ * The same escaping, for the upload path. The HTML goes to `extractPage` and
+ * nowhere else: it is never put into a page, so there is no reader to protect —
+ * what matters is that the text that comes out is the text that was meant.
+ *
+ * Linear: `ENTITY` looks ahead a bounded distance, and `INLINE_TAG` can only
+ * scan from one `&lt;` to the next `&`, which is where the next attempt starts.
+ */
+function escapeUpload(raw) {
+  const escaped = String(raw).replace(ENTITY, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  return escaped.replace(INLINE_TAG, (_, slash, name, attrs) =>
+    `<${slash}${name}${attrs.replace(/&quot;/g, '"').replace(/&#39;/g, "'")}>`);
+}
+
 /** Formatting + citations on a piece of plain text. */
-function styleText(raw, sourceCount) {
-  return citations(emphasis(escapeHtml(raw)), sourceCount);
+function styleText(raw, sourceCount, upload = false) {
+  return citations(emphasis(upload ? escapeUpload(raw) : escapeHtml(raw)), sourceCount);
 }
 
 /** The `(url "title")` half of a link, tried right after the `]`. */
@@ -114,12 +146,12 @@ function nextLink(raw, from) {
  * phases. Otherwise a `[1]` or `__` inside a URL cuts straight through the
  * href attribute we have just built.
  */
-function renderText(raw, sourceCount) {
+function renderText(raw, sourceCount, upload) {
   const out = [];
   let last = 0;
   for (let m = nextLink(raw, 0); m !== null; m = nextLink(raw, last)) {
-    out.push(styleText(raw.slice(last, m.index), sourceCount));
-    const label = styleText(m.label, sourceCount);
+    out.push(styleText(raw.slice(last, m.index), sourceCount, upload));
+    const label = styleText(m.label, sourceCount, upload);
     out.push(
       m.image
         ? `<em>${label}</em>`
@@ -127,7 +159,7 @@ function renderText(raw, sourceCount) {
     );
     last = m.index + m.length;
   }
-  out.push(styleText(raw.slice(last), sourceCount));
+  out.push(styleText(raw.slice(last), sourceCount, upload));
   return out.join('');
 }
 
@@ -135,24 +167,57 @@ function renderText(raw, sourceCount) {
  * Splits on inline code spans first and processes each segment separately: that
  * way we need no placeholders and asterisks inside code stay untouched.
  */
-function inline(text, sourceCount) {
+function inline(text, sourceCount, upload = false) {
   return String(text)
     .split(/(`[^`]+`)/g)
     .map((part) => {
       if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
         return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
       }
-      return renderText(part, sourceCount);
+      return renderText(part, sourceCount, upload);
     })
     .join('');
 }
 
-function tableRow(line) {
+function tableRow(line, upload = false) {
+  if (upload) return uploadTableRow(line);
   return line
     .trim()
     .replace(/^\||\|$/g, '')
     .split('|')
     .map((c) => c.trim());
+}
+
+/**
+ * A table row as GFM reads it: `\|` is a pipe inside a cell, not a border.
+ * Splitting on every `|` cut `a \| b` into two cells and shifted every column
+ * after it, so the model saw values under the wrong header. Upload path only;
+ * the UI keeps the old split for model output.
+ */
+function uploadTableRow(line) {
+  const text = line.trim();
+  const cells = [];
+  let cell = '';
+  let bordered = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\\' && text[i + 1] === '|') {
+      cell += '|';
+      i += 1;
+      bordered = false;
+    } else if (ch === '|') {
+      cells.push(cell);
+      cell = '';
+      bordered = i === text.length - 1;
+    } else {
+      cell += ch;
+      bordered = false;
+    }
+  }
+  if (!bordered) cells.push(cell);
+  // A leading border leaves an empty first cell behind.
+  if (text.startsWith('|')) cells.shift();
+  return cells.map((c) => c.trim());
 }
 
 /**
@@ -182,11 +247,25 @@ const FENCE_CLOSE = /^\s*```\s*$/;
  * and the upload path leave it out: for a finished text the literal rule below
  * is the right one.
  */
-export function renderMarkdown(markdown, sourceCount = 0, { streaming = false } = {}) {
-  return render(markdown, sourceCount, streaming, 0);
+export function renderMarkdown(markdown, sourceCount = 0, { streaming = false, upload = false } = {}) {
+  return render(markdown, sourceCount, { streaming, upload }, 0);
 }
 
-function render(markdown, sourceCount, streaming, depth) {
+/**
+ * `upload` is the upload path: a markdown export turned into HTML for
+ * `extractPage`, never shown to anyone. Three things differ there, and none of
+ * them may change what the UI renders for model output:
+ *
+ * - `#` is `<h1>` and every level keeps its own number. The UI shifts by one
+ *   (an answer's `#` is not the page title) and clamps at `h6`; on upload
+ *   that made an item without a `title` never get its `# Title` as the page
+ *   title, and `#####` and `######` became the same level, so a level-6
+ *   heading replaced its level-5 parent in the heading path.
+ * - `\|` inside a table row is a pipe in the cell, see `uploadTableRow`.
+ * - inline HTML and entity references pass through, see `escapeUpload`.
+ */
+function render(markdown, sourceCount, options, depth) {
+  const { streaming, upload } = options;
   const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
   const html = [];
   let i = 0;
@@ -221,7 +300,7 @@ function render(markdown, sourceCount, streaming, depth) {
         i = end + 1;
         continue;
       }
-      html.push(`<p>${inline(line.trim(), sourceCount)}</p>`);
+      html.push(`<p>${inline(line.trim(), sourceCount, upload)}</p>`);
       i += 1;
       continue;
     }
@@ -233,8 +312,8 @@ function render(markdown, sourceCount, streaming, depth) {
     // split('\n').
     const heading = line.match(/^\s*(#{1,6})\s+([\s\S]*)$/);
     if (heading) {
-      const level = Math.min(6, Math.max(2, heading[1].length + 1));
-      html.push(`<h${level}>${inline(heading[2], sourceCount)}</h${level}>`);
+      const level = upload ? heading[1].length : Math.min(6, Math.max(2, heading[1].length + 1));
+      html.push(`<h${level}>${inline(heading[2], sourceCount, upload)}</h${level}>`);
       i += 1;
       continue;
     }
@@ -252,7 +331,7 @@ function render(markdown, sourceCount, streaming, depth) {
       html.push(
         depth >= MAX_QUOTE_DEPTH
           ? `<blockquote><p>${escapeHtml(content)}</p></blockquote>`
-          : `<blockquote>${render(content, sourceCount, streaming, depth + 1)}</blockquote>`,
+          : `<blockquote>${render(content, sourceCount, options, depth + 1)}</blockquote>`,
       );
       continue;
     }
@@ -266,13 +345,13 @@ function render(markdown, sourceCount, streaming, depth) {
     // quadratically on a long run of dashes followed by anything else.
     const separator = lines[i + 1] ?? '';
     if (line.includes('|') && separator.includes('|') && separator.includes('-') && /^[\s:|-]*$/.test(separator)) {
-      const head = tableRow(line);
+      const head = tableRow(line, upload);
       i += 2;
       const rows = [];
-      while (i < lines.length && lines[i].includes('|')) rows.push(tableRow(lines[i++]));
-      const th = head.map((c) => `<th>${inline(c, sourceCount)}</th>`).join('');
+      while (i < lines.length && lines[i].includes('|')) rows.push(tableRow(lines[i++], upload));
+      const th = head.map((c) => `<th>${inline(c, sourceCount, upload)}</th>`).join('');
       const body = rows
-        .map((r) => `<tr>${r.map((c) => `<td>${inline(c, sourceCount)}</td>`).join('')}</tr>`)
+        .map((r) => `<tr>${r.map((c) => `<td>${inline(c, sourceCount, upload)}</td>`).join('')}</tr>`)
         .join('');
       html.push(`<table><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table>`);
       continue;
@@ -289,7 +368,7 @@ function render(markdown, sourceCount, streaming, depth) {
         while (i < lines.length && lines[i].trim() && !bullet.test(lines[i]) && /^\s{2,}/.test(lines[i])) {
           item += ` ${lines[i++].trim()}`;
         }
-        items.push(`<li>${inline(item, sourceCount)}</li>`);
+        items.push(`<li>${inline(item, sourceCount, upload)}</li>`);
       }
       const tag = ordered ? 'ol' : 'ul';
       html.push(`<${tag}>${items.join('')}</${tag}>`);
@@ -305,8 +384,9 @@ function render(markdown, sourceCount, streaming, depth) {
     // `---` maps to h3 and `===` to h2, the same levels `##` and `#` get.
     const underline = lines[i + 1] ?? '';
     if (SETEXT.test(underline)) {
-      const level = underline.trim()[0] === '=' ? 2 : 3;
-      html.push(`<h${level}>${inline(line.trim(), sourceCount)}</h${level}>`);
+      // On upload the levels are the real ones: `===` is h1, `---` is h2.
+      const level = (underline.trim()[0] === '=' ? 2 : 3) - (upload ? 1 : 0);
+      html.push(`<h${level}>${inline(line.trim(), sourceCount, upload)}</h${level}>`);
       i += 2;
       continue;
     }
@@ -325,7 +405,7 @@ function render(markdown, sourceCount, streaming, depth) {
     // freeze the page — and that happens during streaming, so halfway through a
     // heading the model is still typing.
     if (paragraph.length === 0) paragraph.push(lines[i++]);
-    html.push(`<p>${inline(paragraph.join('\n'), sourceCount).replace(/\n/g, '<br />')}</p>`);
+    html.push(`<p>${inline(paragraph.join('\n'), sourceCount, upload).replace(/\n/g, '<br />')}</p>`);
   }
 
   return html.join('\n');

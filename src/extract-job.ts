@@ -23,9 +23,30 @@ export type ExtractResult<J extends ExtractJob> = J extends { kind: 'document' }
 
 export function runExtractJob<J extends ExtractJob>(job: J): ExtractResult<J>;
 export function runExtractJob(job: ExtractJob): string | ExtractedChunks {
-  if (job.kind === 'document') return itemAsDocument(job.item);
-  const { blocks, ...page } = extractPage(job.url, job.html);
-  return { page, chunks: chunkPage({ ...page, blocks }, { chunk: job.chunk }) };
+  try {
+    if (job.kind === 'document') return itemAsDocument(job.item);
+    const { blocks, ...page } = extractPage(job.url, job.html);
+    return { page, chunks: chunkPage({ ...page, blocks }, { chunk: job.chunk }) };
+  } catch (err) {
+    throw asExtractionError(err);
+  }
+}
+
+/**
+ * A stack overflow is a property of the document, not a bug in the app.
+ *
+ * The text walks in `extract.ts` are iterative now, but a recursion anywhere
+ * else — in a library, in a future change — hits a stack whose size differs
+ * between the main thread and a worker. The same item then failed inline with
+ * "internal error" and succeeded (or failed differently) above the off-thread
+ * threshold. Turning it into an `ExtractionError` here, in the one function
+ * both paths run, gives the uploader the same reason either way.
+ */
+export function asExtractionError(err: unknown): unknown {
+  if (err instanceof RangeError && /call stack/i.test(err.message)) {
+    return new ExtractionError('The document is nested too deeply to extract. Flatten the HTML or split the item.');
+  }
+  return err;
 }
 
 /**

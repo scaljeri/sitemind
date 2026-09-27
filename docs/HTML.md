@@ -8,8 +8,10 @@ See [README.md](README.md) for the item format and how uploading works.
 ## Send a fragment, not a page
 
 Your `body` is placed inside a `<main>` element, so send the content itself —
-no `<html>`, `<head>` or `<body>` wrapper. A `<title>` tag in your body is
-ignored; the item's `title` field is what becomes the page title.
+no `<html>`, `<head>` or `<body>` wrapper. A `<title>` tag or an `og:title`
+`<meta>` in your body is ignored and not indexed; the item's `title` field is
+what becomes the page title. If your body has a `<main>` of its own, that one
+counts as the content and everything in it is kept.
 
 ## What is removed
 
@@ -23,8 +25,8 @@ nav   footer   [role="navigation"]   [role="contentinfo"]   [role="search"]
 ```
 
 Also removed everywhere: `script`, `style`, `noscript`, `template`, `svg`,
-`iframe`, `form`, `[aria-hidden="true"]`, and elements classed as cookie banners
-or advertisements.
+`iframe`, `form`, `title`, `meta`, `link`, `base`, `[aria-hidden="true"]`, and
+elements classed as cookie banners or advertisements.
 
 `header` and `aside` are removed only *outside* the main content. Inside it they
 are kept — on a documentation page an `<aside>` is usually a tip worth indexing.

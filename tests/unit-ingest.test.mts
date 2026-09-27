@@ -15,9 +15,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { detectFormat, applyHeadingAnchors, splitHeadingAnchor, itemAsDocument, type UploadItem } from '../src/upload.js';
-import { extractPage, ExtractionError } from '../src/extract.js';
+import * as cheerio from 'cheerio';
+import { extractPage, ExtractionError, textOf } from '../src/extract.js';
 import { ExtractPool, crashError, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
-import { jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
+import { asExtractionError, jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
 import { BATCH_WAIT_MS, flushDelayMs } from '../src/embed-batcher.js';
 import { loadConfig } from '../src/config.js';
 import { indexPage } from '../src/indexer.js';
@@ -129,6 +130,36 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
 
     /* ================= extract-job.ts / extract-pool.ts ================= */
 
+    await t.test('extractPage: deep nesting does not overflow the stack', () => {
+      // cheerio's `.text()` recursed once per level: 3000 nested `<b>` in a 9 KB
+      // body threw a RangeError that reached the uploader as an internal error.
+      for (const tag of ['b', 'div', 'blockquote']) {
+        const html = `<main>${`<${tag}>`.repeat(5000)}<p>deep content survives here</p>${`</${tag}>`.repeat(5000)}</main>`;
+        const page = extractPage('https://x.test/deep', html);
+        assert.deepEqual(page.blocks.map((b) => b.text), ['deep content survives here'], tag);
+      }
+    });
+
+    await t.test('textOf: the same string as cheerio .text()', () => {
+      const html = '<main><p>a<!-- no -->b<b>c<i>d</i></b></p><![CDATA[e]]><script>f</script>' +
+        '<ul><li>g<ul><li>h</li></ul>i</li></ul><svg><title>j</title></svg></main>';
+      const $ = cheerio.load(html);
+      assert.equal(textOf($('main').toArray()), $('main').text());
+      assert.equal(textOf($('li').first()[0]!), $('li').first().text());
+      assert.equal(textOf($('li').first()[0]!, (el) => el.tagName === 'ul'), 'gi');
+    });
+
+    await t.test('asExtractionError: a stack overflow is the item\'s fault, other errors are not', () => {
+      // Whether a recursion overflows depends on the thread's stack, so the same
+      // item failed inline and passed in the worker; as an ExtractionError both
+      // paths give the uploader the same reason.
+      const overflow = asExtractionError(new RangeError('Maximum call stack size exceeded'));
+      assert(overflow instanceof ExtractionError);
+      assert.match((overflow as Error).message, /nested too deeply/);
+      const other = new RangeError('Invalid array length');
+      assert.equal(asExtractionError(other), other);
+    });
+
     await t.test('runsOffThread: only inputs from the threshold up leave the main thread', () => {
       assert.equal(runsOffThread(OFF_THREAD_CHARS - 1, OFF_THREAD_CHARS), false);
       assert.equal(runsOffThread(OFF_THREAD_CHARS, OFF_THREAD_CHARS), true);
@@ -165,6 +196,14 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
         // `runJob` also takes the pool path for a large input.
         const big = { ...job, html: html.repeat(Math.ceil(OFF_THREAD_CHARS / html.length) + 1) };
         assert.deepEqual(await runJob(big), runExtractJob(big));
+        // Deep nesting failed inline and passed in the worker, whose stack
+        // differs; the text walk no longer recurses, so both give the same.
+        const deep = { kind: 'chunks' as const, url: 'https://x.test/deep', chunk,
+          html: `<main>${'<b>'.repeat(6000)}<p>deep content survives here and is long enough to keep</p></main>` };
+        assert(deep.html.length >= OFF_THREAD_CHARS);
+        const inline = runExtractJob(deep);
+        assert.equal(inline.chunks.length, 1);
+        assert.deepEqual(await pool.run(deep), inline);
       } finally { await pool.close(); }
     });
 
