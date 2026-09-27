@@ -177,6 +177,22 @@ test('Unit — core logic', async (t) => {
     assert.equal(maySplit(new TypeError('x'), 8), false);
   });
 
+  await t.test('An embed batch that times out is split, not retried at the same size', () => {
+    // bge-m3 on a busy Raspberry Pi 5: a batch of 32 missed the 120 s deadline
+    // three times running (366 s) and the page was never indexed. Halving gives
+    // each half a deadline of its own.
+    const timeout = new ModelError('slow', undefined, null, true);
+    assert.equal(retryDelayMs(timeout, 0, false), null);
+    assert.equal(maySplit(timeout, 32), true);
+    assert.equal(maySplit(timeout, 2), true);
+    // One text that still does not fit is that item's error.
+    assert.equal(maySplit(timeout, 1), false);
+    // A refused connection is still retried as before, and never split.
+    const refused = new ModelError('gone', undefined, null, false);
+    assert.equal(retryDelayMs(refused, 0, false), 1000);
+    assert.equal(maySplit(refused, 32), false);
+  });
+
   await t.test('takeBatch: respects both the count and the byte budget', () => {
     const make = (n: number, bytes: number) => Array.from({ length: n }, (_, i) => ({ id: i, bytes }));
     const queue = make(10, 100);

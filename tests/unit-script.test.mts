@@ -15,7 +15,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
-  BatchUploader, UNREACHABLE_AFTER, fingerprint, formatDuration, newSeen, normalizeBase,
+  BatchUploader, UNREACHABLE_AFTER, describeNetworkError, fingerprint, formatDuration, newSeen, normalizeBase,
   parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
   snapshotDue, validate,
 } from '../scripts/upload.js';
@@ -36,6 +36,17 @@ function fakeStream(options: { isTTY?: boolean; columns?: number } = {}) {
 const valid = () => ({ id: 'a1', url: 'https://example.test/a', body: 'Content that is there.' });
 
 test('Unit — scripts/upload.js', async (t) => {
+
+  await t.test('describeNetworkError: names the cause that "fetch failed" hides', async () => {
+    // The app listened on 4190 and the script said only "fetch failed": that
+    // port is on fetch's blocked-port list, which curl does not have.
+    const blocked = await fetch('http://127.0.0.1:4190/').catch((err: Error) => err);
+    assert(blocked instanceof Error);
+    assert.match(describeNetworkError(blocked), /fetch failed \(bad port: .*another port\)/);
+    const refused = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+    assert.equal(describeNetworkError(refused), 'fetch failed (ECONNREFUSED)');
+    assert.equal(describeNetworkError(new Error('plain')), 'plain');
+  });
 
   /* ---------------- parseArgs ---------------- */
 

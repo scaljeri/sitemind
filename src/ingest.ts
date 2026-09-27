@@ -26,7 +26,7 @@ export async function withItemLock<T>(store: Store, source: string, id: string, 
  * it, so without this bump every unchanged item is skipped forever and keeps
  * its chunks from the old code. See `indexFingerprint`.
  */
-export const EXTRACTOR_VERSION = 1;
+export const EXTRACTOR_VERSION = 2;
 
 /**
  * What, besides the document itself, decides the chunks of a page. Stored in

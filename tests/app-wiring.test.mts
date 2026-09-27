@@ -131,11 +131,13 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
     try {
       assert(split.machine, 'no machine instance');
       for (const [name, instance] of [['app', split.app], ['machine', split.machine]] as const) {
-        // It had requestTimeout 0 and connectionTimeout 0: the stalled-body
-        // lockout the main port was fixed for, on the port that takes uploads.
+        // It had requestTimeout 0: the stalled-body lockout the main port was
+        // fixed for, on the port that takes uploads.
         assert.equal(instance.server.requestTimeout, 60_000, `${name} requestTimeout`);
-        assert.equal(instance.server.timeout, 60_000, `${name} connectionTimeout`);
-        assert.equal(instance.initialConfig.connectionTimeout, 60_000, `${name} connectionTimeout`);
+        // No socket inactivity timeout: it cut off every upload that embedded
+        // for longer than 60 s, with an empty reply. See `instanceOptions`.
+        assert.equal(instance.server.timeout, 0, `${name} socket inactivity timeout`);
+        assert.equal(instance.initialConfig.connectionTimeout, 0, `${name} connectionTimeout`);
         assert.equal(instance.initialConfig.forceCloseConnections, true, `${name} forceCloseConnections`);
         assert.equal(instance.initialConfig.bodyLimit, 1024 * 1024, `${name} bodyLimit is instance-wide again`);
       }

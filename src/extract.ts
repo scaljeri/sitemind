@@ -116,7 +116,10 @@ const MAX_EXTRACTED_CHARS = 8_000_000;
  * a run, and those come straight from the uploaded body.
  */
 function squash(text: string): string {
-  return text.replace(/ /g, ' ').replace(/[ \t]+/g, ' ')
+  // `\u00A0` as an escape, not the literal character: the literal was once
+  // normalised into a plain space by an edit, after which this replace did
+  // nothing and `&nbsp;` survived into chunks, FTS and the embedding.
+  return text.replace(/\u00A0/g, ' ').replace(/[ \t]+/g, ' ')
     .replace(/\s+/g, (run) => (run.includes('\n') ? '\n' : run)).trim();
 }
 

@@ -448,12 +448,15 @@ test('Unit — src/request.ts', async (t) => {
     assert.equal(machineGuard('/mcpx'), null);
   });
 
-  await t.test('instanceOptions: timeouts on, and no instance-wide bodyLimit', () => {
+  await t.test('instanceOptions: a request timeout, no socket inactivity timeout, and no instance-wide bodyLimit', () => {
     // The machine port was built from a copy without the timeouts, and the
     // instance-wide 8 MB bodyLimit applied to every 404 on the public port.
     const options = instanceOptions(undefined);
     assert.equal(options.requestTimeout, 60_000);
-    assert.equal(options.connectionTimeout, 60_000);
+    // 60 s of socket silence also runs while a handler works: an upload that
+    // embedded for longer got an empty reply and a page of 86 chunks could
+    // never be indexed on a CPU embedder.
+    assert.equal(options.connectionTimeout, 0);
     assert.equal(options.forceCloseConnections, true);
     assert.equal('bodyLimit' in options, false);
     assert.equal(options.logger.level, 'warn');

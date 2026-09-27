@@ -589,6 +589,16 @@ export function instanceOptions(logLevel: string | undefined) {
      * answer is unaffected.
      */
     requestTimeout: 60_000,
-    connectionTimeout: 60_000,
+    /**
+     * Off on purpose. Fastify turns this into Node's *socket inactivity*
+     * timeout, and that clock also runs while a handler is working and has
+     * written nothing yet. Measured against a CPU embedder: every upload that
+     * took longer than 60 s to embed got an empty reply at exactly 60 s. The
+     * uploader saw "fetch failed", the closed socket aborted the work behind it,
+     * and a page of 86 chunks could never be indexed — every rerun hit the same
+     * wall. A stalled body is `requestTimeout`'s job, idle keep-alive sockets
+     * are `keepAliveTimeout`'s; this one only ever cut off legitimate work.
+     */
+    connectionTimeout: 0,
   } as const;
 }

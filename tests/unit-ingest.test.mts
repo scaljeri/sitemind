@@ -91,6 +91,14 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
 
     /* ================= extract.ts ================= */
 
+    await t.test('extractPage: &nbsp; becomes a plain space and folds with its neighbours', () => {
+      // The regex held a literal no-break space until an edit turned it into a
+      // plain one; from then on the replace did nothing and U+00A0 went into
+      // the chunks, FTS and the embedding.
+      const page = extractPage('https://x.test', '<p>a&nbsp;&nbsp; b\u00A0c</p>');
+      assert.deepEqual(page.blocks.map((b) => b.text), ['a b c']);
+    });
+
     await t.test('extractPage: a long run of non-ASCII whitespace stays linear', () => {
       // `squash` used `\s*\n\s*`, quadratic in a run without a line break:
       // 20,000 em spaces took 4 s.

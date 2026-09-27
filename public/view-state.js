@@ -238,3 +238,17 @@ export async function readJson(response) {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
+
+/**
+ * What the reconnect button does with the answer to `POST /api/ollama/reconnect`.
+ *
+ * That route takes the access token, and a browser never has it: every click
+ * got a 401, and the error body was drawn as if it were a model status. The
+ * server reconnects on a schedule of its own, so without a token the honest
+ * thing the button can do is fetch the current status: `'status'`. A status
+ * body is drawn (`'render'`); anything else is a failure (`'error'`).
+ */
+export function reconnectOutcome(status) {
+  if (status === 401 || status === 403) return 'status';
+  return status >= 200 && status < 300 ? 'render' : 'error';
+}

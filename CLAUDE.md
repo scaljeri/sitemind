@@ -426,8 +426,12 @@ string, the empty query string, a fragment, and a wrong token.
 a whole `maxUploadBytes` body, and could charge the admission counter without
 ever presenting a token — four idle sockets with an announced `content-length`
 were enough to give every real upload a 429, indefinitely, because Fastify
-disables Node's request timeout. Hence `requestTimeout` and `connectionTimeout`
-on the instance as well. A missing `content-length` now costs the worst case
+disables Node's request timeout. Hence `requestTimeout` on the instance as
+well — and deliberately *not* `connectionTimeout`: that one is a socket
+inactivity timeout that also runs while a handler works, and at 60 s it cut
+off every upload that embedded for longer (measured on a CPU embedder: an empty
+reply at exactly 60 s, the work behind it aborted, a page of 86 chunks never
+indexed however often it was pushed). A missing `content-length` now costs the worst case
 rather than nothing: `transfer-encoding: chunked` announced zero and defeated
 the very counter it fed.
 
@@ -1373,20 +1377,31 @@ in one of the two — two places that claim the same thing drift apart.
   the way: BM25 finds `PHOPSPAC-124` as keyword hit 1, so the key survives the
   text-to-HTML path; a second push of the same items gives `0 saved, 2 skipped`,
   so the `lastUpdated` comparison works.
-- **What has *not* been seen in the running app:** page mode (`?refs=` removed)
-  with real content, and the source picker with more than one source.
+- **Seen on 2026-09-26 against real models:** chat on llama.cpp
+  (`llama-server`, Qwen3.6-35B-A3B, OpenAI protocol, detected as such because
+  `/api/version` is a 404 there) and embeddings from the `embedding/Dockerfile`
+  image on the same Raspberry Pi 5. Refs mode and page mode with real content
+  both answer with working citations; page mode with `lang=fr` answered in
+  French with the layout classes intact. The source filter narrows
+  `/api/search` to one source. `/mcp` without a token is a 401; `get_page` on
+  an 86-chunk page takes 28 ms and joins the chunks without seams. The two bugs
+  this found — the socket inactivity timeout and same-size retries of a timed-
+  out embed batch — have regression tests.
+- **CPU embedding is slow, and everything around it has to tolerate that.**
+  bge-m3 on a busy Pi 5 needed 882 s for one 86-chunk page. Nothing is wrong
+  with that, but every deadline between the uploader and the embedder was
+  written for a GPU. The uploader's `--timeout` has to be raised for such a
+  setup; the app itself now halves a batch that misses the embed deadline.
+- **What has *not* been seen:** the source picker in the UI with more than one
+  source (headless Chrome could not load pages over HTTP in that session, so no
+  screenshot), and page mode with a reasoning model — the llama.cpp server ran
+  with reasoning off.
 - **The recency weighting has not been measured.** `recencyBoost: 0.15` and
-  `recencyHalfLifeDays: 180` are reasoned. With two items in the index there is
-  nothing to be said about it; that can only happen with a real Jira export in
-  there.
-- **`embedding/Dockerfile` has never been built.** The Docker daemon was not
-  running when it was written. The pattern (`ollama serve &`, wait until it
-  answers, then `ollama pull`) is the usual way to bake a model into an image,
-  but treat the first build as a test.
-- **Page mode with a reasoning model** (e.g. `gpt-oss:20b`): unknown whether the
-  page stays empty for a long time during the reasoning, and whether harmony
-  markers leak into `message.content`. `chatStream` reads only
-  `message.content`.
+  `recencyHalfLifeDays: 180` are reasoned. Seven pages are not enough to say
+  anything about it; that needs a real export with dates spread over years.
+- **`embedding/Dockerfile` builds** (2026-09-26, arm64): bge-m3 ends up in the
+  image and the container answers `/api/embed` at once. The image takes 9.2 GB
+  on disk, most of it the Ollama base.
 
 
 ## Review of 2026-09-10

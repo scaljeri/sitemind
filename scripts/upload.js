@@ -478,6 +478,25 @@ export function pickSource(choice, sources) {
   return (byNumber ?? byId)?.id ?? null;
 }
 
+
+/**
+ * The message of a failed `fetch`, with the reason Node hides behind it.
+ *
+ * Node's fetch rejects with "fetch failed" and puts the reason in `cause`:
+ * refused, unknown host, or a port that fetch refuses on principle. That last
+ * one cost time: the app listened on 4190, `curl` reached it, and the script
+ * only said "fetch failed". 4190 is on the fetch standard's list of blocked
+ * ports, so the fix is another port, not a firewall.
+ */
+export function describeNetworkError(err) {
+  const cause = err?.cause;
+  const reason = cause?.code ?? cause?.message;
+  if (!reason || reason === err.message) return err.message;
+  if (/bad port/i.test(String(cause?.message ?? ''))) {
+    return `${err.message} (bad port: fetch refuses this port on principle; run the app on another port)`;
+  }
+  return `${err.message} (${reason})`;
+}
 /**
  * What a status on `GET /api/upload` means. 404 is the one worth spelling out:
  * without SITEMIND_ACCESS_TOKEN the route does not exist at all, and "not
@@ -561,7 +580,7 @@ async function sendBatch(base, source, token, entries, force, timeoutMs, metrics
       }
       // `noResponse`: not even a status line came back. That is what tells an
       // app that is down apart from one that is slow or refusing.
-      if (attempt >= BACKOFF.length) return failed(`network or response error: ${err.message}`, { noResponse: res === undefined });
+      if (attempt >= BACKOFF.length) return failed(`network or response error: ${describeNetworkError(err)}`, { noResponse: res === undefined });
       metrics.retries++; await sleep(retryDelay(null, attempt)); continue;
     }
     if ((res.status === 429 || res.status >= 500) && attempt < BACKOFF.length) {
@@ -810,7 +829,7 @@ export async function main(argv = process.argv.slice(2)) {
     sources = info.sources ?? [];
     capabilities = info.upload;
   } catch (err) {
-    throw new Error(`Cannot reach ${base}: ${err.message}`);
+    throw new Error(`Cannot reach ${base}: ${describeNetworkError(err)}`);
   }
   if (!sources.length) throw new Error(`${base} has no sources configured.`);
 

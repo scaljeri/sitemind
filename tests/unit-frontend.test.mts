@@ -14,7 +14,7 @@ import {
 } from '../public/route-state.js';
 import {
   allSelected, checkedState, citeNumber, errorText, finishState, nextSources,
-  MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, renderDelay, safeSourceHref,
+  MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref,
   shouldPollStatus, sourcePickLabel, stripCodeFence,
 } from '../public/view-state.js';
 import { renderMarkdown } from '../public/markdown.js';
@@ -321,6 +321,16 @@ test('Unit — frontend', async (t) => {
     assert.equal(shouldPollStatus({ hidden: true, inFlight: false }), false);
     assert.equal(shouldPollStatus({ hidden: false, inFlight: true }), false);
     assert.equal(shouldPollStatus({ hidden: true, inFlight: true }), false);
+  });
+
+  await t.test('reconnectOutcome: a 401 refreshes the status instead of drawing the error body', () => {
+    // The route takes the access token and a browser never has it: every click
+    // drew `{ error: 'Invalid token.' }` as if it were the model status.
+    assert.equal(reconnectOutcome(401), 'status');
+    assert.equal(reconnectOutcome(403), 'status');
+    assert.equal(reconnectOutcome(200), 'render');
+    assert.equal(reconnectOutcome(500), 'error');
+    assert.equal(reconnectOutcome(503), 'error');
   });
 
   await t.test('readJson: an error status is a failure, not data', async () => {

@@ -1,7 +1,7 @@
 import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
 import {
   checkedState, citeNumber, errorText, finishState, nextSources,
-  parseI18nAttrs, pickLanguage, readJson, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
+  parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
   stripCodeFence,
 } from './view-state.js';
 import { patchChildren } from './dom-patch.js';
@@ -851,7 +851,10 @@ $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
   button.disabled = true;
   button.textContent = translate('reconnect.working');
   try {
-    renderOllama(await fetch('/api/ollama/reconnect', { method: 'POST' }).then((r) => r.json()));
+    const response = await fetch('/api/ollama/reconnect', { method: 'POST' });
+    const outcome = reconnectOutcome(response.status);
+    if (outcome === 'error') throw new Error(`HTTP ${response.status}`);
+    if (outcome === 'render') renderOllama(await response.json());
     await refreshStatus({ force: true });
   } catch {
     // Without a catch the button flickered and nothing changed: `refreshStatus`

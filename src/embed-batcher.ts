@@ -156,10 +156,17 @@ const BACKOFF_MS = [1000, 3000];
  * Only if the model server said nothing (connection error), was busy (429) or
  * fell over itself (5xx). A 400 or 422 is about the input and comes back
  * exactly the same on a retry; that one belongs to `maySplit`.
+ *
+ * A timeout is not retried at the same size either. The server was working,
+ * not gone — and is often still working on the abandoned request. Measured
+ * with bge-m3 on a busy Raspberry Pi 5: a batch of 32 missed the 120 s deadline
+ * three times running, 366 s for nothing, and a large page could never be
+ * indexed. A smaller batch is what can finish; see `maySplit`.
  */
 export function retryDelayMs(err: unknown, attempt: number, aborted: boolean): number | null {
   if (aborted) return null;
   if (!(err instanceof ModelError)) return null;
+  if (err.timedOut) return null;
   if (!(err.status === null || err.status === 429 || err.status >= 500)) return null;
   return BACKOFF_MS[attempt] ?? null;
 }
@@ -168,9 +175,14 @@ export function retryDelayMs(err: unknown, attempt: number, aborted: boolean): n
  * One input that is too long or invalid must not drag the other items of the
  * batch down with it; it is isolated by halving the batch. With one item there
  * is nothing left to split and the error belongs to that item.
+ *
+ * A timeout splits too: each half gets a deadline of its own, so on slow
+ * hardware the batch shrinks until it fits in the deadline instead of failing
+ * whole. One text that still does not fit is that item's error.
  */
 export function maySplit(err: unknown, batchSize: number): boolean {
-  return batchSize > 1 && err instanceof ModelError && [400, 413, 422].includes(err.status ?? 0);
+  if (batchSize <= 1 || !(err instanceof ModelError)) return false;
+  return err.timedOut || [400, 413, 422].includes(err.status ?? 0);
 }
 
 /**
