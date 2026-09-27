@@ -9,7 +9,7 @@
  */
 import type { AppConfig, ChatEndpoint, EmbedEndpoint } from './config.js';
 import type { ChatMessage, Protocol, StreamSlot } from './model.js';
-import { ModelError, isCompleteFinish, unreachableHint, warnAboutContext } from './model.js';
+import { HostLine, ModelError, ModelOutputError, isCompleteFinish, unreachableHint, warnAboutContext } from './model.js';
 import * as ollama from './ollama.js';
 import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
@@ -338,6 +338,13 @@ export async function resolveEmbedModel(cfg: AppConfig): Promise<string> {
 }
 
 const embedQueues = new WeakMap<AppConfig, WorkQueue>();
+/** Per host, not per config: two configs on one server share its queue there. */
+const embedLines = new Map<string, HostLine>();
+function embedLine(host: string): HostLine {
+  let line = embedLines.get(host);
+  if (!line) { line = new HostLine(); embedLines.set(host, line); }
+  return line;
+}
 
 export async function embed(cfg: AppConfig, input: string[], signal?: AbortSignal, priority = 0): Promise<Float32Array[]> {
   signal?.throwIfAborted();
@@ -355,9 +362,24 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
     queue = new WorkQueue(cfg.server.embedConcurrency, cfg.server.maxQueuedRequests);
     embedQueues.set(cfg, queue);
   }
-  return queue.run(() => protocol === 'ollama'
-    ? ollama.embed(ep.host, ep.model, input, ep.keepAlive, signal)
-    : openai.embed(ep.host, ep.model, input, signal), signal, priority);
+  return queue.run(async () => {
+    // The deadline measures whether the host makes progress, not how long
+    // this request queued behind our others there; see `HostLine`.
+    const turn = embedLine(ep.host).enter();
+    let answered = false;
+    try {
+      const vectors = await (protocol === 'ollama'
+        ? ollama.embed(ep.host, ep.model, input, ep.keepAlive, signal, turn)
+        : openai.embed(ep.host, ep.model, input, signal, turn));
+      answered = true;
+      return vectors;
+    } catch (err) {
+      answered = err instanceof ModelOutputError || (err instanceof ModelError && err.status !== null);
+      throw err;
+    } finally {
+      turn.leave(answered);
+    }
+  }, signal, priority);
 }
 
 /* ---------------- chatting ---------------- */

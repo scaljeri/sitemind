@@ -1,5 +1,6 @@
 import type { AppConfig } from './config.js';
 import { embed, ModelError } from './provider.js';
+import { ModelOutputError } from './model.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 type Entry = {
@@ -21,6 +22,8 @@ class EmbedBatcher {
   private active = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Map<AbortSignal, { entries: Set<Entry>; abort: () => void }>();
+  /** Measured cost of the server per UTF-8 byte; see `batchByteLimit`. */
+  private msPerByte: number | null = null;
 
   constructor(private readonly cfg: AppConfig) {}
 
@@ -72,9 +75,9 @@ class EmbedBatcher {
   }
 
   private schedule() {
-    if (!this.pending.length || this.active >= this.cfg.server.embedConcurrency) return;
+    if (!this.pending.length || this.active >= documentSlots(this.cfg.server.embedConcurrency)) return;
     const wait = flushDelayMs(this.pending.length, this.pendingBytes,
-      this.cfg.server.embedBatchSize, this.cfg.server.embedBatchBytes);
+      this.cfg.server.embedBatchSize, this.byteLimit());
     if (wait === 0) {
       if (this.timer) { clearTimeout(this.timer); this.timer = null; }
       this.flush();
@@ -85,8 +88,8 @@ class EmbedBatcher {
   }
 
   private flush() {
-    while (this.pending.length && this.active < this.cfg.server.embedConcurrency) {
-      const entries = takeBatch(this.pending, this.cfg.server.embedBatchSize, this.cfg.server.embedBatchBytes);
+    while (this.pending.length && this.active < documentSlots(this.cfg.server.embedConcurrency)) {
+      const entries = takeBatch(this.pending, this.cfg.server.embedBatchSize, this.byteLimit());
       for (const e of entries) this.pendingBytes -= e.bytes;
       const batch = { entries, controller: new AbortController() };
       entries.forEach((e) => { e.batch = batch; });
@@ -106,13 +109,23 @@ class EmbedBatcher {
     }
   }
 
+  private byteLimit(): number {
+    return batchByteLimit(this.msPerByte, this.cfg.server.embedBatchBytes);
+  }
+
   private async execute(entries: Entry[], signal: AbortSignal): Promise<void> {
     const live = entries.filter((e) => !e.settled);
     if (!live.length) return;
     try {
       let vectors: Float32Array[] = [];
       for (let attempt = 0; ; attempt++) {
-        try { vectors = await embed(this.cfg, live.map((e) => e.text), signal, 1); break; }
+        const started = performance.now();
+        try {
+          vectors = await embed(this.cfg, live.map((e) => e.text), signal, 1);
+          this.msPerByte = nextMsPerByte(this.msPerByte, performance.now() - started,
+            live.reduce((sum, e) => sum + e.bytes, 0));
+          break;
+        }
         catch (err) {
           const wait = retryDelayMs(err, attempt, signal.aborted);
           if (wait === null) throw err;
@@ -129,6 +142,58 @@ class EmbedBatcher {
       } else live.forEach((e) => e.reject(err));
     }
   }
+}
+
+/**
+ * How many embed slots document batches may hold at once: all but one, so that
+ * a question always finds a free slot.
+ *
+ * Questions do have priority in the `WorkQueue`, but priority only reorders
+ * what *waits*, and the batcher filled every slot itself, so nothing ever
+ * waited that a question could overtake: during a bulk upload every search
+ * waited for a whole document batch (measured: p50 219 → 1807 ms with a batch
+ * of ~2 s). With one slot kept free the question goes straight to the server.
+ *
+ * With a single slot there is nothing to keep free, and taking it away would
+ * stop indexing altogether; there a question waits for at most one batch. That
+ * is also the honest limit on a CPU embedder whatever this says: it computes
+ * one request at a time, so a question sent in parallel waits inside the
+ * server for the running batch anyway. `batchByteLimit` keeps that batch short.
+ */
+export function documentSlots(embedConcurrency: number): number {
+  return embedConcurrency > 1 ? embedConcurrency - 1 : 1;
+}
+
+/** How long one document batch should take at most; see `batchByteLimit`. */
+export const BATCH_TARGET_MS = 2000;
+/** The first batch, before anything is measured. */
+export const FIRST_BATCH_BYTES = 8192;
+
+/**
+ * How many bytes of text the next document batch may carry: enough for about
+ * `BATCH_TARGET_MS` at the measured speed, never more than `embedBatchBytes`.
+ *
+ * A question waits for the batch that is running at the model server when it
+ * arrives — on a CPU embedder always, since that computes one request at a
+ * time whatever `documentSlots` keeps free. A full batch of 32 chunks of bge-m3
+ * on a Pi 5 is some 30 s, and questions during an upload waited that long
+ * (measured: p50 19-37 s, p95 75-79 s). On a CPU the batch size costs no
+ * throughput at all — measured with bge-m3 on the Pi 5: 819-886 ms per text
+ * for batches of 4, 8 and 32 alike — so the batch only has to be as large as
+ * a GPU needs. There a request of 32 texts takes tens of milliseconds and this
+ * limit never bites; it only shrinks batches on hardware where they are slow.
+ * Measured per byte and not per text, because chunk lengths vary. One text
+ * above the limit still goes on its own (`takeBatch`).
+ */
+export function batchByteLimit(msPerByte: number | null, maxBytes: number): number {
+  if (msPerByte === null) return Math.min(maxBytes, FIRST_BATCH_BYTES);
+  return Math.max(1, Math.min(maxBytes, Math.floor(BATCH_TARGET_MS / Math.max(msPerByte, 1e-9))));
+}
+
+/** Moving average of the server's cost per byte, so one slow batch does not swing it. */
+export function nextMsPerByte(previous: number | null, ms: number, bytes: number): number {
+  const sample = ms / Math.max(1, bytes);
+  return previous === null ? sample : previous * 0.7 + sample * 0.3;
 }
 
 /** How long a partial batch waits for company; see `flushDelayMs`. */
@@ -155,7 +220,9 @@ const BACKOFF_MS = [1000, 3000];
  *
  * Only if the model server said nothing (connection error), was busy (429) or
  * fell over itself (5xx). A 400 or 422 is about the input and comes back
- * exactly the same on a retry; that one belongs to `maySplit`.
+ * exactly the same on a retry; that one belongs to `maySplit`. So does a
+ * `ModelOutputError` (a vector count or dimension that is off): its status is
+ * `null` like a refused connection, but the server did answer.
  *
  * A timeout is not retried at the same size either. The server was working,
  * not gone — and is often still working on the abandoned request. Measured
@@ -165,7 +232,7 @@ const BACKOFF_MS = [1000, 3000];
  */
 export function retryDelayMs(err: unknown, attempt: number, aborted: boolean): number | null {
   if (aborted) return null;
-  if (!(err instanceof ModelError)) return null;
+  if (!(err instanceof ModelError) || err instanceof ModelOutputError) return null;
   if (err.timedOut) return null;
   if (!(err.status === null || err.status === 429 || err.status >= 500)) return null;
   return BACKOFF_MS[attempt] ?? null;

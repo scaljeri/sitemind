@@ -13,7 +13,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { ExtractionError } from './extract.js';
 import { QueueFullError } from './work-queue.js';
-import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError } from './model.js';
+import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError } from './model.js';
 import { ContextBudgetError, isAnswerLanguage } from './answer.js';
 import type { Source } from './config.js';
 
@@ -242,6 +242,11 @@ export function describeError(err: unknown): ClientError {
  * seconds old. If the status is already not-ok, there is nothing to report. If
  * it is not a `ModelError`, it does not come from the model server. And if that
  * server answered with a 4xx, then it is running and the request is at fault.
+ *
+ * A `ModelOutputError` is the fifth no: the server answered with a body that
+ * does not fit (a vector count or a dimension that is off). It carries no
+ * status, and that made it look exactly like a refused connection — one item
+ * with a dimension mismatch put the app offline for every visitor.
  */
 export function countsAsOutage(
   err: unknown,
@@ -251,6 +256,7 @@ export function countsAsOutage(
 ): err is ModelError {
   if (generation !== currentGeneration) return false;
   if (!statusIsOk || !(err instanceof ModelError)) return false;
+  if (err instanceof ModelOutputError) return false;
   return err.status === null || err.status >= 500;
 }
 

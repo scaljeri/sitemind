@@ -18,7 +18,8 @@ import { detectFormat, applyHeadingAnchors, splitHeadingAnchor, itemAsDocument, 
 import { extractPage, ExtractionError } from '../src/extract.js';
 import { ExtractPool, crashError, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
 import { jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
-import { BATCH_WAIT_MS, flushDelayMs } from '../src/embed-batcher.js';
+import { BATCH_WAIT_MS, flushDelayMs, embedDocuments } from '../src/embed-batcher.js';
+import { embed } from '../src/provider.js';
 import { loadConfig } from '../src/config.js';
 import { indexPage } from '../src/indexer.js';
 import { Store } from '../src/store.js';
@@ -245,7 +246,8 @@ parentPort.on('message', ({ id, job }) => {
       const cfgFile = join(dir, 'config.json');
       writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'index.db'),
         embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
-        server: { embedConcurrency: 2, embedBatchSize: 4 } }));
+        // Three slots: one stays free for questions (`documentSlots`).
+        server: { embedConcurrency: 3, embedBatchSize: 4 } }));
       const cfg = await loadConfig(cfgFile);
       const store = new Store(cfg.dbPath);
       try {
@@ -258,6 +260,39 @@ parentPort.on('message', ({ id, job }) => {
         assert.equal(peak, 2);
       } finally {
         store.close();
+        await close(model);
+      }
+    });
+
+    await t.test('A question embedding does not wait for a document batch during an upload', async () => {
+      // Priority only reorders waiters, and the batcher held every slot, so a
+      // question waited for a whole document batch (measured p50 219 → 1807
+      // ms). A stub that takes 40 ms per text: a batch of 16 is ~680 ms, the
+      // question alone ~40 ms.
+      const model = http.createServer(async (req, res) => {
+        let raw = '';
+        for await (const c of req) raw += c;
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'embed' }] }));
+        const input: string[] = JSON.parse(raw).input;
+        await new Promise((resolve) => setTimeout(resolve, 40 * input.length));
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 2, 3] })) }));
+      });
+      const port = await listen(model);
+      const cfgFile = join(dir, 'config-question.json');
+      writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'q.db'),
+        embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
+        server: { embedConcurrency: 2, embedBatchSize: 16 } }));
+      const cfg = await loadConfig(cfgFile);
+      try {
+        const documents = embedDocuments(cfg, Array.from({ length: 64 }, (_, i) => `document text ${i}`));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const started = performance.now();
+        await embed(cfg, ['a question']);
+        const took = performance.now() - started;
+        assert(took < 400, `the question took ${Math.round(took)} ms behind a ~680 ms document batch`);
+        assert.equal((await documents).length, 64);
+      } finally {
         await close(model);
       }
     });

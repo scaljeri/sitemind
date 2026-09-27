@@ -9,8 +9,8 @@
  * — the model is always loaded and `--max-model-len` is fixed when the server
  * starts.
  */
-import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
+import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
+import { ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
 
 /** The models this server serves. With vLLM that is exactly one. */
 export async function listModels(host: string): Promise<string[]> {
@@ -20,13 +20,19 @@ export async function listModels(host: string): Promise<string[]> {
   return (data.data ?? []).map((m) => m.id).filter((id): id is string => !!id);
 }
 
-export async function embed(host: string, model: string, input: string[], signal?: AbortSignal): Promise<Float32Array[]> {
-  const data = (await postJson(host, '/v1/embeddings', { model, input }, 'openai', signal)) as {
+export async function embed(
+  host: string,
+  model: string,
+  input: string[],
+  signal?: AbortSignal,
+  turn?: LineTurn,
+): Promise<Float32Array[]> {
+  const data = (await postJson(host, '/v1/embeddings', { model, input }, 'openai', { signal, turn })) as {
     data?: { embedding?: number[]; index?: number }[];
   };
   const rows = data.data ?? [];
   if (rows.length !== input.length) {
-    throw new ModelError(
+    throw new ModelOutputError(
       `The model server gave ${rows.length} embeddings for ${input.length} texts.`,
       'Does this server actually serve an embedding model? A server that was started for generation has no /v1/embeddings.',
     );
@@ -38,7 +44,7 @@ export async function embed(host: string, model: string, input: string[], signal
   rows.forEach((row, i) => {
     const at = row.index ?? i;
     if (!Number.isInteger(at) || at < 0 || at >= input.length || vectors[at] || !row.embedding?.length || !row.embedding.every(Number.isFinite)) {
-      throw new ModelError(`Embedding ${at} came back without a valid, unique vector.`);
+      throw new ModelOutputError(`Embedding ${at} came back without a valid, unique vector.`);
     }
     vectors[at] = normalize(Float32Array.from(row.embedding));
   });
@@ -47,7 +53,7 @@ export async function embed(host: string, model: string, input: string[], signal
   // dimensions can then end up spread over two documents and look consistent
   // per document, after which the check in `indexPage` sees nothing.
   if (vectors.some((v) => v.length !== vectors[0]!.length)) {
-    throw new ModelError('The model server gave vectors with different dimensions within one batch.');
+    throw new ModelOutputError('The model server gave vectors with different dimensions within one batch.');
   }
   return vectors;
 }

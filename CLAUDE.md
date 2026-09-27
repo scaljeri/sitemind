@@ -901,6 +901,17 @@ there you do not start anything with `ollama serve`. And `chatStream` sends
 `think: false` only to Ollama models that have the `thinking` capability;
 sending it blindly gives HTTP 400.
 
+A server that *answered* with something unusable — the wrong number of
+vectors, vectors of differing length, a dimension that no longer matches the
+index — throws `ModelOutputError`, a subclass with status `null`. Before, those
+were plain `ModelError`s with status `null`, the shape of a refused connection:
+one item with a dimension mismatch put the app offline for every visitor and
+started a reconnect that could not fix anything. `countsAsOutage` says no to
+it, and the batcher neither retries nor splits it. The HTTP hint also depends
+on the kind of call (`hintForStatus(status, protocol, 'embed')`): an embed 400
+carried the chat hint about Gemma's system role, while there it is the input
+(too long for the embedding model's window).
+
 **Two protocols, one seam.** `src/provider.ts` is the only place that knows
 which server does what; `src/ollama.ts` and `src/openai.ts` are bare protocol
 and `src/model.ts` is the shared HTTP work. The rest of the app calls `embed()`
@@ -1391,7 +1402,11 @@ in one of the two — two places that claim the same thing drift apart.
   bge-m3 on a busy Pi 5 needed 882 s for one 86-chunk page. Nothing is wrong
   with that, but every deadline between the uploader and the embedder was
   written for a GPU. The uploader's `--timeout` has to be raised for such a
-  setup; the app itself now halves a batch that misses the embed deadline.
+  setup; the app itself now halves a batch that misses the embed deadline,
+  keeps its batches to about two seconds of work (`batchByteLimit`), and does
+  not count the time a request waits behind its own siblings inside the
+  server (`HostLine`). Keep `embedConcurrency` at 2 on a CPU; it is the knob a
+  GPU user raises.
 - **What has *not* been seen:** the source picker in the UI with more than one
   source (headless Chrome could not load pages over HTTP in that session, so no
   screenshot), and page mode with a reasoning model — the llama.cpp server ran
@@ -1419,7 +1434,10 @@ in one of the two — two places that claim the same thing drift apart.
   incomplete, not a successful generation and not a global model outage.
 - Question embeddings share a bounded cache. Cancellation only stops shared work
   once the last consumer is gone. Queues bound concurrency and give questions
-  priority over waiting document embeddings.
+  priority over waiting document embeddings. Priority alone did nothing during
+  an upload: the batcher held every embed slot, so nothing waited that a
+  question could overtake (measured p50 219 → 1807 ms). Document batches now
+  hold `documentSlots()` = `embedConcurrency − 1` (at least 1).
 - `minVectorScore` filters cosine before RRF; the default of 0.35 is a starting
   value, not a universal calibration. Use `npm run evaluate` with expectations of
   your own.
@@ -1441,6 +1459,22 @@ in one of the two — two places that claim the same thing drift apart.
   once; only a partial one waits 5 ms for company (`flushDelayMs`). `indexPage`
   hands all texts of a page over in one call — slicing them itself kept one
   request in flight whatever `embedConcurrency` said.
+- On a CPU embedder a question still waits for the batch running at the
+  server, whatever slot is free: the server computes one request at a time. So
+  `batchByteLimit()` sizes document batches to about `BATCH_TARGET_MS` (2 s) at
+  the measured cost per byte. Measured with bge-m3 on the Pi 5: 819-886 ms per
+  text for batches of 4, 8 and 32 alike — batch size costs a CPU nothing. On a
+  GPU the limit never bites.
+- The embed deadline is restarted whenever the host answers another of our
+  requests (`HostLine` in `model.ts`), a bounded number of times. From the
+  moment of sending, a request that queued inside a serial server timed out
+  without having started, was split, and was computed again. "Start the clock
+  once the earlier-sent requests are done" was tried and is wrong: requests
+  sent in the same tick reach the server in either order (a reused keep-alive
+  socket beats a new connection).
+- Parsing embed responses was measured (32 × 1024 floats): `JSON.parse` plus
+  `Float32Array.from` 3.4-5.2 ms per batch, a hand-written scanner straight into
+  `Float32Array` 6.2 ms. V8's native parser wins; do not replace it.
 - `input_hash` is a separate, versioned transport fingerprint, alongside the
   existing content hash. Only the server computes the stored hash from a real
   upload. Checks are read-only and also compare URL, date and model. This keeps

@@ -16,11 +16,12 @@ export class WorkQueue {
    * their priority: the limit is there to bound memory, and displacing someone
    * would still let a waiter fail after it had been promised a slot.
    *
-   * That does not hollow out the priority. The embed batcher already bounds
-   * itself at `embedConcurrency` concurrent `embed()` calls, and that is
-   * exactly the `concurrency` of this queue — document batches therefore never
-   * end up in the queue, however many uploads run concurrently. The sort below
-   * arranges the priority for the cases that do end up in it.
+   * That does not hollow out the priority. The embed batcher bounds itself at
+   * one slot fewer than the `concurrency` of this queue (`documentSlots`), so
+   * document batches never end up in the queue and a question finds a free
+   * slot. Priority alone could not arrange that: it only reorders waiters, and
+   * with every slot held by a batch the question waited for a whole batch. The
+   * sort below arranges the priority for the cases that do end up in it.
    */
   run<T>(work: () => Promise<T>, signal?: AbortSignal, priority = 0): Promise<T> {
     signal?.throwIfAborted();

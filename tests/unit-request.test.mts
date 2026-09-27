@@ -18,7 +18,7 @@ import {
 } from '../src/request.js';
 import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
-import { IncompleteAnswerError, ModelError } from '../src/model.js';
+import { IncompleteAnswerError, ModelError, ModelOutputError } from '../src/model.js';
 import { ContextBudgetError } from '../src/answer.js';
 
 test('Unit — src/request.ts', async (t) => {
@@ -253,6 +253,16 @@ test('Unit — src/request.ts', async (t) => {
     // If the server answered with a status, then it is running: then the
     // request is at fault.
     assert.equal(countsAsOutage(new TypeError('something else'), 1, 1, true), false);
+  });
+
+  await t.test('countsAsOutage: a dimension or count mismatch does not put the app offline', () => {
+    // Status null, like a refused connection — but the server answered. One
+    // item with a mismatched dimension marked the model server offline for
+    // every visitor and started a reconnect that could not fix anything.
+    const mismatch = new ModelOutputError('Model "embed" now yields 768 dimensions while the index contains 1024.');
+    assert.equal(mismatch instanceof ModelError, true);
+    assert.equal(countsAsOutage(mismatch, 1, 1, true), false);
+    assert.equal(outageVerdict(mismatch, 1, 1, true, null), 'none');
   });
 
   await t.test('countsAsOutage: an error from an older connection no longer counts', () => {
