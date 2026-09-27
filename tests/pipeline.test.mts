@@ -1,8 +1,8 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { ingestItem } from '../src/ingest.js';
@@ -12,9 +12,8 @@ import { extractPage, ExtractionError } from '../src/extract.js';
 import { search } from '../src/search.js';
 import { embedDocuments } from '../src/embed-batcher.js';
 import { normalize } from '../src/model.js';
-import { assertSameTopK } from './harness.mjs';
+import { assertSameTopK } from './helpers.mjs';
 
-type Check = (name: string, ok: boolean, detail?: string) => void;
 async function fixture(work: (cfg: Awaited<ReturnType<typeof loadConfig>>, store: Store) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-deep-fixes-'));
   const file = join(dir, 'config.json');
@@ -244,12 +243,6 @@ const cases: [string, () => Promise<void>][] = [
   ['4: a bounded vector cache and exact search results, including invalidation and early cancellation', vectorCache],
   ['5: JSON input streams with an exact count, backpressure, Unicode and error isolation', streamingInput],
 ];
-export async function testDeepFixes(check: Check, only?: number) {
-  for (const [i, [name, work]] of cases.entries()) {
-    if (only && only !== i + 1) continue;
-    try { await work(); check(name, true); } catch (err) { check(name, false, (err as Error).stack); }
-  }
-}
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await testDeepFixes((name, ok, detail) => { console.log(ok ? 'PASS' : 'FAIL', name, detail ?? ''); if (!ok) process.exitCode = 1; }, Number(process.argv[2]) || undefined);
-}
+test('Pipeline — fidelity, retrieval, cancellation, vector cache, streaming input', async (t) => {
+  for (const [name, work] of cases) await t.test(name, work);
+});

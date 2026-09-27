@@ -5,7 +5,7 @@
 
   They are answered against the fixture corpus in docs/MCP.md, not against live
   content: a question whose answer moves with tomorrow's upload measures nothing.
-  tests/audit-mcp.mts reads both files, uploads the corpus and solves all ten
+  tests/mcp-evaluation.test.mts reads both files, uploads the corpus and solves all ten
   through POST /mcp, so this file cannot drift away from what the tools return.
 -->
 <evaluation>

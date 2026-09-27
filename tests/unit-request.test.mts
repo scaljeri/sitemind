@@ -7,6 +7,7 @@
  * error message may reach the browser, when an upload gets a 429, and when
  * "all sources selected" is the same thing as "no filter".
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AppError, MAX_QUESTION_CHARS, QuestionTooLong, announcedBytes, bearerToken, describeError,
@@ -19,14 +20,12 @@ import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
 import { IncompleteAnswerError, ModelError } from '../src/model.js';
 import { ContextBudgetError } from '../src/answer.js';
-import { type Check, runner } from './harness.mjs';
 
-export async function testUnitRequest(check: Check): Promise<void> {
-  const run = runner(check);
+test('Unit — src/request.ts', async (t) => {
 
   /* ---------------- the question ---------------- */
 
-  await run('readQuestion: trims, and a missing or odd value is the empty question', () => {
+  await t.test('readQuestion: trims, and a missing or odd value is the empty question', () => {
     assert.equal(readQuestion('  how do I request leave?  '), 'how do I request leave?');
     assert.equal(readQuestion(undefined), '');
     assert.equal(readQuestion(null), '');
@@ -35,13 +34,13 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(readQuestion('   '), '');
   });
 
-  await run('readQuestion: a duplicate ?q= is an array and then the first one counts', () => {
+  await t.test('readQuestion: a duplicate ?q= is an array and then the first one counts', () => {
     // Fastify makes an array of it here; without this the app read "[object Object]".
     assert.equal(readQuestion(['first', 'second']), 'first');
     assert.equal(readQuestion([]), '');
   });
 
-  await run('readQuestion: too long is an error and not a silent truncation', () => {
+  await t.test('readQuestion: too long is an error and not a silent truncation', () => {
     // Truncating meant: a question of 1500 characters got an answer to the first
     // 1000, and the visitor did not see that half of it was gone.
     assert.equal(readQuestion('a'.repeat(MAX_QUESTION_CHARS)).length, MAX_QUESTION_CHARS);
@@ -53,7 +52,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     });
   });
 
-  await run('readQuestion: counting happens on code points, not on .length', () => {
+  await t.test('readQuestion: counting happens on code points, not on .length', () => {
     // An emoji is two UTF-16 units. Counting on `.length` makes the limit a
     // different one per language, and a Japanese question would fall over
     // sooner than an English one.
@@ -67,7 +66,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   const knownIds = ['a', 'b', 'c'];
 
-  await run('readSourceFilter: no parameter means everything, and that is null', () => {
+  await t.test('readSourceFilter: no parameter means everything, and that is null', () => {
     // null is deliberately something other than an empty set: nobody means
     // "search in nothing" by selecting nothing.
     assert.equal(readSourceFilter(undefined, knownIds), null);
@@ -76,7 +75,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(readSourceFilter(7, knownIds), null);
   });
 
-  await run('readSourceFilter: everything selected is the same as no filter', () => {
+  await t.test('readSourceFilter: everything selected is the same as no filter', () => {
     // Otherwise a shared link freezes today's source list and a new source
     // never counts along.
     assert.equal(readSourceFilter('a,b,c', knownIds), null);
@@ -84,21 +83,21 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.deepEqual(readSourceFilter('a,b', knownIds), new Set(['a', 'b']));
   });
 
-  await run('readSourceFilter: an unknown id drops out instead of giving zero results', () => {
+  await t.test('readSourceFilter: an unknown id drops out instead of giving zero results', () => {
     // Sources come and go, shared links stay.
     assert.deepEqual(readSourceFilter('a,vanished', knownIds), new Set(['a']));
     // If nothing is left, that is everything — not nothing.
     assert.equal(readSourceFilter('vanished,also-gone', knownIds), null);
   });
 
-  await run('readSourceFilter: whitespace and duplicate ids do not matter', () => {
+  await t.test('readSourceFilter: whitespace and duplicate ids do not matter', () => {
     assert.deepEqual(readSourceFilter(' a , a , b ', knownIds), new Set(['a', 'b']));
     assert.deepEqual(readSourceFilter(['a,b'], knownIds), new Set(['a', 'b']));
   });
 
   /* ---------------- the language ---------------- */
 
-  await run('readLanguage: unknown codes are ignored, not passed on', () => {
+  await t.test('readLanguage: unknown codes are ignored, not passed on', () => {
     // This value ends up in the system prompt; it comes from outside.
     assert.equal(readLanguage('fr'), 'fr');
     assert.equal(readLanguage(['de']), 'de');
@@ -110,7 +109,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- tokens ---------------- */
 
-  await run('bearerToken: only a real Bearer header yields a token', () => {
+  await t.test('bearerToken: only a real Bearer header yields a token', () => {
     assert.equal(bearerToken('Bearer secret'), 'secret');
     assert.equal(bearerToken('bearer secret'), 'secret');
     assert.equal(bearerToken('  Bearer   secret  '), 'secret');
@@ -121,14 +120,14 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(bearerToken(['Bearer secret']), null);
   });
 
-  await run('tokenMatches: with no token configured nothing matches', () => {
+  await t.test('tokenMatches: with no token configured nothing matches', () => {
     // Off, not open: this is the only write path of the app.
     assert.equal(tokenMatches('whatever', null), false);
     assert.equal(tokenMatches('', null), false);
     assert.equal(tokenMatches('', ''), false);
   });
 
-  await run('tokenMatches: a prefix of the real token does not match', () => {
+  await t.test('tokenMatches: a prefix of the real token does not match', () => {
     assert.equal(tokenMatches('secret', 'secret'), true);
     assert.equal(tokenMatches('secre', 'secret'), false);
     assert.equal(tokenMatches('secrets', 'secret'), false);
@@ -136,7 +135,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(tokenMatches(null, 'secret'), false);
   });
 
-  await run('authorized: the write token and the MCP token share one guard', () => {
+  await t.test('authorized: the write token and the MCP token share one guard', () => {
     // These were written out separately in app.ts; two copies of one line
     // drift apart.
     assert.equal(authorized('Bearer write', 'write'), true);
@@ -148,7 +147,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- upload bytes ---------------- */
 
-  await run('announcedBytes: being absent or lying becomes zero, not NaN', () => {
+  await t.test('announcedBytes: being absent or lying becomes zero, not NaN', () => {
     assert.equal(announcedBytes('1024'), 1024);
     assert.equal(announcedBytes(undefined), 0);
     assert.equal(announcedBytes('nonsense'), 0);
@@ -161,13 +160,13 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(announcedBytes(['1024']), 1024);
   });
 
-  await run('mayAdmit: limits what sits in memory at the same time', () => {
+  await t.test('mayAdmit: limits what sits in memory at the same time', () => {
     assert.equal(mayAdmit(0, 100, 1000), true);
     assert.equal(mayAdmit(900, 100, 1000), true);
     assert.equal(mayAdmit(901, 100, 1000), false);
   });
 
-  await run('mayAdmit: one oversized request must never get stranded for good', () => {
+  await t.test('mayAdmit: one oversized request must never get stranded for good', () => {
     // Without the `inflight > 0` escape hatch the app would accept nothing at
     // all after such a request. `bodyLimit` rejects this request, not this
     // counter.
@@ -179,12 +178,12 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- SSE ---------------- */
 
-  await run('sseFrame: two lines and a blank line, exactly as the protocol wants', () => {
+  await t.test('sseFrame: two lines and a blank line, exactly as the protocol wants', () => {
     assert.equal(sseFrame('token', { t: 'hi' }), 'event: token\ndata: {"t":"hi"}\n\n');
     assert.equal(sseComment('heartbeat'), ': heartbeat\n\n');
   });
 
-  await run('sseFrame: a newline in the content does not break the frame', () => {
+  await t.test('sseFrame: a newline in the content does not break the frame', () => {
     // JSON escapes the newline; if it did not, the client would read the second
     // half as a new field.
     const frame = sseFrame('token', { t: 'line1\nline2' });
@@ -194,7 +193,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- error translation ---------------- */
 
-  await run('describeError: unknown errors leak nothing to the browser', () => {
+  await t.test('describeError: unknown errors leak nothing to the browser', () => {
     // The text of a TypeError or of SQLite names paths, table names and
     // sometimes a piece of a query. You do not hand that to the internet.
     for (const err of [new TypeError('cannot read x of undefined at /Users/luca/dev/ai-site/src/store.ts:812'),
@@ -206,7 +205,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     }
   });
 
-  await run('describeError: recognized errors keep their code for the translation', () => {
+  await t.test('describeError: recognized errors keep their code for the translation', () => {
     assert.deepEqual(describeError(new QueueFullError()),
       { message: new QueueFullError().message, code: new QueueFullError().code, intern: false });
     const budget = describeError(new ContextBudgetError());
@@ -217,21 +216,21 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(incomplete.code, 'error.incomplete');
   });
 
-  await run('describeError: an AppError carries its values along', () => {
+  await t.test('describeError: an AppError carries its values along', () => {
     const out = describeError(new AppError('error.toolong', 'Your question is 1500 characters.', { n: 1500, max: 1000 }));
     assert.equal(out.intern, false);
     assert.equal(out.code, 'error.toolong');
     assert.deepEqual(out.values, { n: 1500, max: 1000 });
   });
 
-  await run('describeError: an extraction error may simply be read', () => {
+  await t.test('describeError: an extraction error may simply be read', () => {
     const out = describeError(new ExtractionError('the page contains no text'));
     assert.equal(out.intern, false);
     assert.equal(out.code, undefined);
     assert.equal(out.message, 'the page contains no text');
   });
 
-  await run('describeError: a ModelError carries its hint and no code', () => {
+  await t.test('describeError: a ModelError carries its hint and no code', () => {
     // Those messages name a host and sometimes a command; translating them
     // makes the next step unrecognizable.
     const withHint = describeError(new ModelError('cannot connect', 'start `ollama serve`'));
@@ -246,7 +245,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   const outage = () => new ModelError('broken', undefined, 503);
 
-  await run('countsAsOutage: only a connection error or a 5xx puts the app offline', () => {
+  await t.test('countsAsOutage: only a connection error or a 5xx puts the app offline', () => {
     assert.equal(countsAsOutage(new ModelError('gone', undefined, null), 1, 1, true), true);
     assert.equal(countsAsOutage(new ModelError('broken', undefined, 500), 1, 1, true), true);
     assert.equal(countsAsOutage(new ModelError('bad request', undefined, 400), 1, 1, true), false);
@@ -256,7 +255,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(countsAsOutage(new TypeError('something else'), 1, 1, true), false);
   });
 
-  await run('countsAsOutage: an error from an older connection no longer counts', () => {
+  await t.test('countsAsOutage: an error from an older connection no longer counts', () => {
     // A question that ran into its deadline after 120 s while the reconnect at
     // t=15 s had already succeeded would otherwise still put the app offline
     // for everyone.
@@ -264,25 +263,25 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(countsAsOutage(outage(), 2, 2, true), true);
   });
 
-  await run('countsAsOutage: if the status is already not-ok there is nothing to report', () => {
+  await t.test('countsAsOutage: if the status is already not-ok there is nothing to report', () => {
     assert.equal(countsAsOutage(outage(), 1, 1, false), false);
   });
 
   const timeout = () => new ModelError('no first token', undefined, null, true);
 
-  await run('outageVerdict: a chat timeout while another answer streams does not put the app offline', () => {
+  await t.test('outageVerdict: a chat timeout while another answer streams does not put the app offline', () => {
     // A long prompt on a CPU ran into its deadline while another visitor's
     // answer was streaming fine; the null status put the app offline for all.
     assert.equal(outageVerdict(timeout(), 1, 1, true, 5_000), 'none');
     assert.equal(outageVerdict(timeout(), 1, 1, true, RECENT_PROGRESS_MS - 1), 'none');
   });
 
-  await run('outageVerdict: a timeout without recent progress asks for a liveness check first', () => {
+  await t.test('outageVerdict: a timeout without recent progress asks for a liveness check first', () => {
     assert.equal(outageVerdict(timeout(), 1, 1, true, null), 'check');
     assert.equal(outageVerdict(timeout(), 1, 1, true, RECENT_PROGRESS_MS), 'check');
   });
 
-  await run('outageVerdict: a refused connection or a 5xx stays an outage at once', () => {
+  await t.test('outageVerdict: a refused connection or a 5xx stays an outage at once', () => {
     assert.equal(outageVerdict(new ModelError('gone'), 1, 1, true, 5_000), 'outage');
     assert.equal(outageVerdict(outage(), 1, 1, true, 5_000), 'outage');
     // And everything `countsAsOutage` rejects stays rejected, timeouts included.
@@ -291,7 +290,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(outageVerdict(new ModelError('bad', undefined, 400), 1, 1, true, null), 'none');
   });
 
-  await run('outageAfterCheck: only a server that does not answer, on the same healthy connection', () => {
+  await t.test('outageAfterCheck: only a server that does not answer, on the same healthy connection', () => {
     assert.equal(outageAfterCheck(false, 1, 1, true), true);
     assert.equal(outageAfterCheck(true, 1, 1, true), false);
     // The probe takes time: a reconnect in between makes the old error moot.
@@ -307,7 +306,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     return { schedule: (fn: () => void) => void queue.push(fn), tick: () => queue.splice(0).forEach((fn) => fn()) };
   };
 
-  await run('tokenCoalescer: the tokens of one tick become one frame, in order', async () => {
+  await t.test('tokenCoalescer: the tokens of one tick become one frame, in order', async () => {
     // Every token was its own `token` event: 200 frames for one burst.
     const written: string[] = [];
     const ticks = manualTicks();
@@ -321,7 +320,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.deepEqual(written, ['abc', 'd']);
   });
 
-  await run('tokenCoalescer: flush writes what is pending before the next event, and only once', async () => {
+  await t.test('tokenCoalescer: flush writes what is pending before the next event, and only once', async () => {
     const written: string[] = [];
     const ticks = manualTicks();
     const tokens = tokenCoalescer(async (text) => { written.push(text); }, ticks.schedule);
@@ -332,7 +331,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.deepEqual(written, ['x']);
   });
 
-  await run('tokenCoalescer: push waits while a frame waits for drain', async () => {
+  await t.test('tokenCoalescer: push waits while a frame waits for drain', async () => {
     // Backpressure: the model stream must not be read faster than the visitor
     // reads, otherwise the 30 s drain deadline never sees a slow consumer.
     let release!: () => void;
@@ -349,7 +348,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(pushed, true);
   });
 
-  await run('tokenCoalescer: a failed frame fails the next push instead of an unhandled rejection', async () => {
+  await t.test('tokenCoalescer: a failed frame fails the next push instead of an unhandled rejection', async () => {
     // An unhandled rejection ends the process.
     const ticks = manualTicks();
     const tokens = tokenCoalescer(async () => { throw new Error('drain timeout'); }, ticks.schedule);
@@ -361,7 +360,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- texts ---------------- */
 
-  await run('ageLabel: minutes, hours, then days', () => {
+  await t.test('ageLabel: minutes, hours, then days', () => {
     assert.equal(ageLabel(0), '0 min');
     assert.equal(ageLabel(59 * 60_000), '59 min');
     assert.equal(ageLabel(60 * 60_000), '1 hr');
@@ -370,7 +369,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(ageLabel(10 * 24 * 3600_000), '10 days');
   });
 
-  await run('emptyIndexHint: names the source you push to first', () => {
+  await t.test('emptyIndexHint: names the source you push to first', () => {
     // "The index is empty" is a dead end.
     const sources = [{ id: 'jira', title: 'Jira' }, { id: 'wiki', title: 'Wiki' }];
     const text = emptyIndexHint(sources, (id) => (id === 'jira' ? 12 : 0), true);
@@ -379,17 +378,17 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.doesNotMatch(text, /SITEMIND_ACCESS_TOKEN/);
   });
 
-  await run('emptyIndexHint: without a token it names the token first', () => {
+  await t.test('emptyIndexHint: without a token it names the token first', () => {
     // Otherwise you send someone to a route that does not exist.
     const text = emptyIndexHint([{ id: 'jira', title: 'Jira' }], () => 0, false);
     assert.match(text, /and set SITEMIND_ACCESS_TOKEN first/);
   });
 
-  await run('emptyIndexHint: without sources a readable example remains', () => {
+  await t.test('emptyIndexHint: without sources a readable example remains', () => {
     assert.match(emptyIndexHint([], () => 0, true), /--source <source>/);
   });
 
-  await run('ftsWarning: only if FTS5 is missing, and with the Node version in it', () => {
+  await t.test('ftsWarning: only if FTS5 is missing, and with the Node version in it', () => {
     assert.equal(ftsWarning(true, 'v26.0.0'), null);
     const warning = ftsWarning(false, 'v26.0.0')!;
     assert.match(warning, /v26\.0\.0/);
@@ -398,7 +397,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
 
   /* ---------------- the second port ---------------- */
 
-  await run('readPort: empty is not set, nonsense is an error', () => {
+  await t.test('readPort: empty is not set, nonsense is an error', () => {
     assert.equal(readPort(undefined, 'SITEMIND_MCP_PORT'), null);
     assert.equal(readPort('', 'SITEMIND_MCP_PORT'), null);
     assert.equal(readPort('   ', 'SITEMIND_MCP_PORT'), null);
@@ -407,7 +406,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(readPort('65535', 'SITEMIND_MCP_PORT'), 65535);
   });
 
-  await run('readPort: an impossible port does not fall back to the default', () => {
+  await t.test('readPort: an impossible port does not fall back to the default', () => {
     // Silently putting everything on one port while you asked for a second one
     // is half a protection, and you only find that out once someone found it.
     for (const raw of ['0', '65536', '-1', '80.5', 'eight', 'NaN']) {
@@ -415,7 +414,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     }
   });
 
-  await run('errorReply: every 429 carries Retry-After, whichever route sends it', () => {
+  await t.test('errorReply: every 429 carries Retry-After, whichever route sends it', () => {
     // Four copies had drifted: DELETE and /api/search sent their 429 without it.
     const busy = errorReply(new QueueFullError());
     assert.equal(busy.status, 429);
@@ -424,7 +423,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(errorReply(new QueueFullError(), 502).status, 429, 'the fallback does not override a 429');
   });
 
-  await run('errorReply: the fallback status, and internals stay out of the body', () => {
+  await t.test('errorReply: the fallback status, and internals stay out of the body', () => {
     const internal = errorReply(new Error('SQLITE_CORRUPT at /data/index.db'));
     assert.equal(internal.status, 500);
     assert.deepEqual(internal.headers, {});
@@ -437,7 +436,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(tooLong.body.code, 'error.toolong');
   });
 
-  await run('machineGuard: which token a routed path demands', () => {
+  await t.test('machineGuard: which token a routed path demands', () => {
     assert.equal(machineGuard('/mcp'), 'mcp');
     assert.equal(machineGuard('/api/upload'), 'upload');
     assert.equal(machineGuard('/api/upload/:source'), 'upload');
@@ -449,7 +448,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(machineGuard('/mcpx'), null);
   });
 
-  await run('instanceOptions: timeouts on, and no instance-wide bodyLimit', () => {
+  await t.test('instanceOptions: timeouts on, and no instance-wide bodyLimit', () => {
     // The machine port was built from a copy without the timeouts, and the
     // instance-wide 8 MB bodyLimit applied to every 404 on the public port.
     const options = instanceOptions(undefined);
@@ -463,7 +462,7 @@ export async function testUnitRequest(check: Check): Promise<void> {
     assert.equal(SECURITY_HEADERS['x-content-type-options'], 'nosniff');
   });
 
-  await run('machineBanner: says which routes live on that port', () => {
+  await t.test('machineBanner: says which routes live on that port', () => {
     assert.match(machineBanner('0.0.0.0', 8000, true, true), /\(\/api\/upload, \/mcp\) → http:\/\/0\.0\.0\.0:8000/);
     assert.match(machineBanner('0.0.0.0', 8000, true, false), /\(\/api\/upload\)/);
     assert.match(machineBanner('0.0.0.0', 8000, false, true), /\(\/mcp\)/);
@@ -471,4 +470,4 @@ export async function testUnitRequest(check: Check): Promise<void> {
     // belongs on screen and should not stay silent.
     assert.match(machineBanner('0.0.0.0', 8000, false, false), /empty: no SITEMIND_ACCESS_TOKEN/);
   });
-}
+});

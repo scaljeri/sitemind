@@ -10,6 +10,7 @@
  * This is not a unit test: there is a real HTTP server on the other side. That
  * is the point here — what is being checked *is* the protocol.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -20,7 +21,7 @@ import { chatStream, connect, embed, detectProtocol, preloadChat } from '../src/
 import { chatProbe } from '../src/ollama.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ModelError, REQUEST_TIMEOUT_MS } from '../src/model.js';
-import { type Check, close, listen, runner } from './harness.mjs';
+import { close, listen } from './helpers.mjs';
 
 interface Options {
   /** Makes `/api/chat` fail, like a model that cannot be loaded. */
@@ -93,8 +94,7 @@ function fakeOllama(options: Options = {}) {
   return { server, seen, chats, abandoned: () => abandoned };
 }
 
-export async function testOllamaProtocol(check: Check): Promise<void> {
-  const run = runner(check);
+test('Ollama protocol', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-ollama-'));
 
   const configFor = async (host: string, extra: Record<string, unknown> = {}) => {
@@ -109,7 +109,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
   };
 
   try {
-    await run('detectProtocol picks ollama because /api/version comes before /v1/models', async () => {
+    await t.test('detectProtocol picks ollama because /api/version comes before /v1/models', async () => {
       // Ollama serves an OpenAI layer as well. If detection guesses "openai"
       // there, nothing breaks — only `keep_alive` and the thinking capability
       // disappear, and nobody notices that until a reasoning model leaves the
@@ -122,7 +122,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('ollama.embed delivers normalized vectors through the provider', async () => {
+    await t.test('ollama.embed delivers normalized vectors through the provider', async () => {
       const { server, seen } = fakeOllama({ dims: 3 });
       const port = await listen(server);
       try {
@@ -141,7 +141,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('ollama.embed rejects a response that does not add up', async () => {
+    await t.test('ollama.embed rejects a response that does not add up', async () => {
       // Fewer vectors than texts would shift the chunks: every chunk then gets
       // the vector of its neighbor.
       for (const options of [{ tooFew: true }, { broken: true }, { dims: 0 }]) {
@@ -154,7 +154,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       }
     });
 
-    await run('connect runs the Ollama probe and reports the version', async () => {
+    await t.test('connect runs the Ollama probe and reports the version', async () => {
       const { server, seen } = fakeOllama();
       const port = await listen(server);
       try {
@@ -168,7 +168,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('connect catches a chat model that fails on every request', async () => {
+    await t.test('connect catches a chat model that fails on every request', async () => {
       // Without the probe that only surfaces at the first visitor, and by then
       // the status bar is green.
       const { server } = fakeOllama({ chatStatus: 500 });
@@ -186,7 +186,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('Probe, preload and answer send the same num_ctx, so Ollama does not reload the model', async () => {
+    await t.test('Probe, preload and answer send the same num_ctx, so Ollama does not reload the model', async () => {
       // The probe left `num_ctx` out: Ollama loaded the model with its default
       // window at startup, reloaded it with ours at the first real question,
       // and again after every reconnect.
@@ -209,7 +209,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('connect asks /api/version and /api/tags once, even with chat and embed on one host', async () => {
+    await t.test('connect asks /api/version and /api/tags once, even with chat and embed on one host', async () => {
       // Detection read the version and `connect` asked again; the model check,
       // the thinking capability and the embed check each fetched the tags.
       const { server, seen } = fakeOllama();
@@ -224,7 +224,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(server); }
     });
 
-    await run('A probe releases the response body instead of leaving it hanging', async () => {
+    await t.test('A probe releases the response body instead of leaving it hanging', async () => {
       // The probe only needs the status. Its unread body kept the connection
       // out of the pool until the garbage collector got to it.
       const fake = fakeOllama({ hangingBody: true });
@@ -236,7 +236,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       } finally { await close(fake.server); }
     });
 
-    await run('A JSON call clears its deadline instead of leaving a 120 s timer behind', async () => {
+    await t.test('A JSON call clears its deadline instead of leaving a 120 s timer behind', async () => {
       // Every embed batch left a timer plus an `AbortSignal.any` alive for the
       // full deadline; during a bulk upload that was thousands of them.
       const { server } = fakeOllama();
@@ -265,7 +265,7 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
       }
     });
 
-    await run('An unknown tag is rejected before the first question', async () => {
+    await t.test('An unknown tag is rejected before the first question', async () => {
       // `qwen2.5:32b` must not be approved by the requested `qwen2.5:7b`.
       const { server } = fakeOllama();
       const port = await listen(server);
@@ -280,4 +280,4 @@ export async function testOllamaProtocol(check: Check): Promise<void> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});

@@ -6,6 +6,7 @@
  * `app.inject` elsewhere. The stub keeps its streaming answers open on a gate,
  * so a test can hold two answers "in generation" for as long as it needs.
  */
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,7 +17,7 @@ import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
 import { chatStream } from '../src/provider.js';
 import { ModelError } from '../src/model.js';
-import { type Check, close, listen, runner } from './harness.mjs';
+import { close, listen } from './helpers.mjs';
 
 type ChatMode = 'gate' | 'burst' | 'stall';
 
@@ -117,9 +118,8 @@ function fakeOpenAi() {
   return { server, bodies };
 }
 
-export async function testAnswerModel(check: Check): Promise<void> {
-  const run = runner(check);
-  await testOpenAiSide(run);
+test('Answer path — queues, first token, preload, SSE frames', async (t) => {
+  await testOpenAiSide(t);
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-answer-'));
   const fake = fakeOllama();
   const port = await listen(fake.server);
@@ -142,7 +142,7 @@ export async function testAnswerModel(check: Check): Promise<void> {
     });
     assert.equal(pushed.json().new, 1, pushed.body);
 
-    await run('A search completes while two answers are streaming', async () => {
+    await t.test('A search completes while two answers are streaming', async () => {
       // The `questions` slot was held for the whole generation: with two
       // answers of a few minutes each, /api/search and every MCP call waited
       // minutes for a retrieval of milliseconds.
@@ -161,7 +161,7 @@ export async function testAnswerModel(check: Check): Promise<void> {
       for (const done of await Promise.all(asks)) assert.match(done.body, /event: done/);
     });
 
-    await run('A question starts loading the chat model while it searches, unless preload is off', async () => {
+    await t.test('A question starts loading the chat model while it searches, unless preload is off', async () => {
       // An Ollama model unloaded after keepAlive was only loaded after the
       // search, adding the load time to every first question.
       const before = fake.state.preloads;
@@ -175,7 +175,7 @@ export async function testAnswerModel(check: Check): Promise<void> {
       } finally { cfg.chat.preload = true; }
     });
 
-    await run('A missing first token is a timeout error, not an outage while the server answers', async () => {
+    await t.test('A missing first token is a timeout error, not an outage while the server answers', async () => {
       // On a CPU a long prompt takes minutes before Ollama sends its first
       // token (and with it the headers). That was a null-status timeout after
       // 120 s, and it put the app offline for every visitor while the server
@@ -196,7 +196,7 @@ export async function testAnswerModel(check: Check): Promise<void> {
       } finally { fake.state.mode = 'burst'; }
     });
 
-    await run('Tokens from one read of the model stream leave as one SSE frame, in order', async () => {
+    await t.test('Tokens from one read of the model stream leave as one SSE frame, in order', async () => {
       // One `token` event per token: ~40 bytes of frame around a token of
       // four, 200 times, and 200 events for the browser to parse.
       const address = await app.listen({ port: 0, host: '127.0.0.1' });
@@ -217,9 +217,9 @@ export async function testAnswerModel(check: Check): Promise<void> {
     await close(fake.server);
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});
 
-async function testOpenAiSide(run: ReturnType<typeof runner>): Promise<void> {
+async function testOpenAiSide(t: TestContext): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-openai-'));
   const fake = fakeOpenAi();
   const port = await listen(fake.server);
@@ -239,7 +239,7 @@ async function testOpenAiSide(run: ReturnType<typeof runner>): Promise<void> {
     return text;
   };
   try {
-    await run('Folding the system role is remembered per endpoint, not for the whole process', async () => {
+    await t.test('Folding the system role is remembered per endpoint, not for the whole process', async () => {
       // One 400 from a Gemma template switched folding on process-wide, so
       // every other endpoint lost its system role too.
       assert.equal(await talk(await configFor('gemma')), 'Hi');
@@ -250,11 +250,11 @@ async function testOpenAiSide(run: ReturnType<typeof runner>): Promise<void> {
       assert(sent[0]!.messages.some((m) => m.role === 'system'), JSON.stringify(sent[0]!.messages));
     });
 
-    await run('A TGI answer ending on eos_token is complete, not error.incomplete', async () => {
+    await t.test('A TGI answer ending on eos_token is complete, not error.incomplete', async () => {
       assert.equal(await talk(await configFor('tgi')), 'Hi');
     });
 
-    await run('The first-token budget keeps running after early headers and a role-only delta', async () => {
+    await t.test('The first-token budget keeps running after early headers and a role-only delta', async () => {
       // vLLM sends its headers at once and evaluates the prompt afterwards: the
       // wait for the first token must be bounded by the first-token budget,
       // not by a fresh idle clock that starts at the headers.

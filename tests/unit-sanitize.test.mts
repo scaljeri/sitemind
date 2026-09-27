@@ -12,6 +12,7 @@
  * not there, these tests skip themselves instead of failing — just like the
  * tests that need a model server.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,7 +20,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { type Check, runner } from './harness.mjs';
 
 const CHROME = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -117,11 +117,10 @@ document.getElementById('out').textContent = JSON.stringify(out);
   }
 }
 
-export async function testUnitSanitize(check: Check, skip: () => void): Promise<void> {
+test('Unit — sanitizer (headless Chrome)', async (t) => {
   const chrome = findChrome();
   if (!chrome) {
-    console.log('  – sanitizer: no Chrome found (set CHROME_PATH); skipped');
-    skip();
+    t.skip('no Chrome found (set CHROME_PATH)');
     return;
   }
 
@@ -156,7 +155,6 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
   ];
 
   const out = await sanitizeInChrome(chrome, cases);
-  const run = runner(check);
   const got = (name: string) => {
     const value = out[name];
     assert(value !== undefined, `no result for "${name}"`);
@@ -164,14 +162,14 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     return value;
   };
 
-  await run('sanitize: script, style, iframe and svg disappear along with their content', () => {
+  await t.test('sanitize: script, style, iframe and svg disappear along with their content', () => {
     assert.equal(got('script'), '<p>before</p><p>after</p>');
     assert.equal(got('style'), '<p>text</p>');
     assert.equal(got('iframe'), '<p>text</p>');
     assert.equal(got('svg'), '<p>text</p>');
   });
 
-  await run('sanitize: not a single event handler survives', () => {
+  await t.test('sanitize: not a single event handler survives', () => {
     assert.equal(got('onerror'), '<p>text</p>');
     // `<img>` is not in the allowlist; its content (nothing) is what remains.
     const img = got('img');
@@ -179,12 +177,12 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.match(img, /before/);
   });
 
-  await run('sanitize: an unknown tag disappears, its content stays', () => {
+  await t.test('sanitize: an unknown tag disappears, its content stays', () => {
     // The content may well be fine, the wrapper is not.
     assert.equal(got('unknownTag'), '<p>content survives</p>');
   });
 
-  await run('sanitize: only classes from the markup vocabulary stay', () => {
+  await t.test('sanitize: only classes from the markup vocabulary stay', () => {
     // The class check keeps page.css, page-render.md and this allowlist in
     // sync: an invented class visibly does nothing instead of seeping through
     // unnoticed.
@@ -192,7 +190,7 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.equal(got('noClassLeft'), '<div>x</div>');
   });
 
-  await run('sanitize: only https and #source-N survive as an href', () => {
+  await t.test('sanitize: only https and #source-N survive as an href', () => {
     assert.equal(got('hrefJavascript'), '<a>click</a>');
     assert.equal(got('hrefData'), '<a>click</a>');
     assert.match(got('hrefHttps'), /href="https:\/\/wiki\.test\/a"/);
@@ -200,14 +198,14 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.match(got('hrefCitation'), /class="ref"/);
   });
 
-  await run('sanitize: every other anchor goes out, because it fires popstate', () => {
+  await t.test('sanitize: every other anchor goes out, because it fires popstate', () => {
     // `#somewhere` goes nowhere (ids are stripped) but does produce a fragment
     // navigation, and then the whole question is put again.
     assert.equal(got('hrefOtherAnchor'), '<a>click</a>');
     assert.equal(got('idGone'), '<p>x</p>');
   });
 
-  await run('sanitize: target and rel are set after the attribute loop', () => {
+  await t.test('sanitize: target and rel are set after the attribute loop', () => {
     // The loop runs over a snapshot, so a `target` that stood in the tag after
     // the href wiped the value it had just set itself.
     for (const name of ['targetBeforeHref', 'targetAfterHref']) {
@@ -221,7 +219,7 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.equal(got('targetOnSpan'), '<span>x</span>');
   });
 
-  await run('sanitize: colspan and rowspan only on cells and only as a number', () => {
+  await t.test('sanitize: colspan and rowspan only on cells and only as a number', () => {
     assert.match(got('spans'), /colspan="2"/);
     assert.match(got('spans'), /rowspan="3"/);
     const nonsense = got('spansNonsense');
@@ -230,11 +228,11 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.equal(got('spansOnP'), '<p>x</p>');
   });
 
-  await run('sanitize: unfinished HTML works, because that is every moment during streaming', () => {
+  await t.test('sanitize: unfinished HTML works, because that is every moment during streaming', () => {
     assert.equal(got('unfinished'), '<p>half sentence <strong>bold</strong></p>');
   });
 
-  await run('sanitize: an attribute name that setAttribute refuses does not bring the render down', () => {
+  await t.test('sanitize: an attribute name that setAttribute refuses does not bring the render down', () => {
     // `<span>3<span 4</span>` yields an attribute literally called `4<`, and
     // that gives an InvalidCharacterError.
     const html = got('brokenAttribute');
@@ -242,13 +240,13 @@ export async function testUnitSanitize(check: Check, skip: () => void): Promise<
     assert.doesNotMatch(html, /4&lt;|4</);
   });
 
-  await run('sanitize: empty stays empty, and text stays text', () => {
+  await t.test('sanitize: empty stays empty, and text stays text', () => {
     assert.equal(got('empty'), '');
     // Already escaped text must not be read as HTML after all.
     assert.equal(got('textEscaped'), '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>');
   });
 
-  await run('sanitize: h4 is not in the allowlist, h2 is', () => {
+  await t.test('sanitize: h4 is not in the allowlist, h2 is', () => {
     // H4 was listed here but not in page.css: it survived with bare browser
     // styling in the middle of a page with a style of its own.
     const html = got('h4');
@@ -361,32 +359,32 @@ out = res;
   const patchResult = await inChrome(chrome, { patch: 'dom-patch.js' }, patchBody) as Record<string, unknown>;
   assert(!patchResult.threw, String(patchResult.threw));
 
-  await run('patchChildren: the outcome is the fresh render, for every kind of difference', () => {
+  await t.test('patchChildren: the outcome is the fresh render, for every kind of difference', () => {
     for (const outcome of patchResult.pairs as string[]) assert.equal(outcome, 'ok');
   });
 
-  await run('patchChildren: random trees always end up equal to the target', () => {
+  await t.test('patchChildren: random trees always end up equal to the target', () => {
     assert.equal(patchResult.randomBad, 0, JSON.stringify([patchResult.random1, patchResult.random2]));
   });
 
-  await run('patchChildren: growth at the tail keeps the nodes in front of it', () => {
+  await t.test('patchChildren: growth at the tail keeps the nodes in front of it', () => {
     // Replacing everything cost 133 ms per render on an 18 KB page answer, and
     // threw away the node under the visitor's focus ten times a second.
     assert.deepEqual(patchResult.kept, [true, true, true]);
   });
 
-  await run('patchChildren: a focused citation chip and a selection survive a streaming render', () => {
+  await t.test('patchChildren: a focused citation chip and a selection survive a streaming render', () => {
     assert.equal(patchResult.focus, true);
     assert.equal(patchResult.selection, 'beta');
   });
 
-  await run('patchChildren: a selection before a change inside the same text node keeps its place', () => {
+  await t.test('patchChildren: a selection before a change inside the same text node keeps its place', () => {
     // Assigning `nodeValue` moves every range boundary in the node back to 0;
     // `replaceData` from the first differing character leaves the front alone.
     assert.equal(patchResult.selectionInChangedText, 'beta');
   });
 
-  await run('patchChildren: attributes follow on an element that is kept', () => {
+  await t.test('patchChildren: attributes follow on an element that is kept', () => {
     assert.deepEqual(patchResult.attrs, [true, '#source-2', 'new', false]);
   });
-}
+});

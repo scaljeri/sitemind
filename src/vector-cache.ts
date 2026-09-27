@@ -98,7 +98,7 @@ export function mayCache(used: number, pageBytes: number, maxBytes: number): boo
  *
  * On this function itself, 100,000 vectors at 1024 dimensions: 78.3 ms with the
  * bound against 65.8 ms without at K = 60, and an identical top-K at K = 8, 60,
- * 500 and 4096 — which is what `tests/audit-store.mts` keeps checking against a
+ * 500 and 4096 — which is what `tests/store.test.mts` keeps checking against a
  * full sort, because a bound that comes out too low drops correct hits without
  * any error: just a worse answer.
  *

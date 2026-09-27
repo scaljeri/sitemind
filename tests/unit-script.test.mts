@@ -11,6 +11,7 @@
  * that the script imports nothing from `src/` still holds and is checked
  * elsewhere.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
@@ -18,7 +19,6 @@ import {
   parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
   snapshotDue, validate,
 } from '../scripts/upload.js';
-import { type Check, runner } from './harness.mjs';
 
 /** A stream that remembers what was written to it, instead of a terminal. */
 function fakeStream(options: { isTTY?: boolean; columns?: number } = {}) {
@@ -35,12 +35,11 @@ function fakeStream(options: { isTTY?: boolean; columns?: number } = {}) {
 
 const valid = () => ({ id: 'a1', url: 'https://example.test/a', body: 'Content that is there.' });
 
-export async function testUnitScript(check: Check): Promise<void> {
-  const run = runner(check);
+test('Unit — scripts/upload.js', async (t) => {
 
   /* ---------------- parseArgs ---------------- */
 
-  await run('parseArgs: the defaults are fixed', () => {
+  await t.test('parseArgs: the defaults are fixed', () => {
     const args = parseArgs([]);
     assert.deepEqual(args.paths, []);
     assert.equal(args.batchSize, 50);
@@ -52,7 +51,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(args.concurrencyExplicit, undefined);
   });
 
-  await run('parseArgs: flags and a single path', () => {
+  await t.test('parseArgs: flags and a single path', () => {
     const args = parseArgs(['--source', 'jira', './export', '--force', '--dry-run', '--no-check', '-y', '-v']);
     assert.equal(args.source, 'jira');
     assert.deepEqual(args.paths, ['./export']);
@@ -63,7 +62,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(args.verbose, true);
   });
 
-  await run('parseArgs: --help is a result, not a process.exit', () => {
+  await t.test('parseArgs: --help is a result, not a process.exit', () => {
     // This used to be `process.exit(0)`, and then the parser cannot be tested
     // and it terminates the process of whoever imports it.
     const args = parseArgs(['--source', 'jira', '--help', '--nonsense']);
@@ -71,12 +70,12 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(args.source, 'jira');
   });
 
-  await run('parseArgs: an explicit --concurrency later wins over the server', () => {
+  await t.test('parseArgs: an explicit --concurrency later wins over the server', () => {
     assert.equal(parseArgs(['--concurrency', '8']).concurrencyExplicit, true);
     assert.equal(parseArgs([]).concurrencyExplicit, undefined);
   });
 
-  await run('parseArgs: numbers are bounded and not silently truncated', () => {
+  await t.test('parseArgs: numbers are bounded and not silently truncated', () => {
     for (const argv of [['--batch-size', '0'], ['--batch-size', '1001'], ['--batch-size', '1.5'],
       ['--batch-size', 'many'], ['--concurrency', '33'], ['--concurrency', '0'], ['--batch-bytes', '0']]) {
       assert.throws(() => parseArgs(argv), /expects an integer from 1 to/, argv.join(' '));
@@ -85,7 +84,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(parseArgs(['--concurrency', '32']).concurrency, 32);
   });
 
-  await run('parseArgs: --timeout is in seconds and becomes milliseconds', () => {
+  await t.test('parseArgs: --timeout is in seconds and becomes milliseconds', () => {
     assert.equal(parseArgs(['--timeout', '5']).timeoutMs, 5000);
     assert.equal(parseArgs(['--timeout', '0.5']).timeoutMs, 500);
     assert.throws(() => parseArgs(['--timeout', '0']), /number of seconds/);
@@ -93,12 +92,12 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.throws(() => parseArgs(['--timeout', 'long']), /number of seconds/);
   });
 
-  await run('parseArgs: --format knows exactly three values', () => {
+  await t.test('parseArgs: --format knows exactly three values', () => {
     for (const f of ['text', 'markdown', 'html']) assert.equal(parseArgs(['--format', f]).format, f);
     assert.throws(() => parseArgs(['--format', 'json']), /must be one of text, markdown, html/);
   });
 
-  await run('parseArgs: rejects what cannot be right', () => {
+  await t.test('parseArgs: rejects what cannot be right', () => {
     assert.throws(() => parseArgs(['--source']), /--source expects a value/);
     assert.throws(() => parseArgs(['./a', './b']), /Give one file or one folder, not 2/);
     assert.throws(() => parseArgs(['--verbose', '--quiet']), /contradict/);
@@ -109,7 +108,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- validate ---------------- */
 
-  await run('validate: a complete item is fine', () => {
+  await t.test('validate: a complete item is fine', () => {
     assert.equal(validate(valid()), null);
     assert.equal(validate({ ...valid(), title: 'Title', format: 'markdown', lastUpdated: '2026-03-11T09:14:00Z' }), null);
     assert.equal(validate({ ...valid(), lastUpdated: null }), null);
@@ -117,7 +116,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(validate({ ...valid(), labels: ['a'], project: { key: 'X' } }), null);
   });
 
-  await run('validate: id and url and body are required', () => {
+  await t.test('validate: id and url and body are required', () => {
     assert.match(validate({ ...valid(), id: undefined })!, /"id" is missing/);
     assert.match(validate({ ...valid(), id: '   ' })!, /"id" is missing/);
     assert.match(validate({ ...valid(), id: 7 })!, /"id" is missing/);
@@ -126,19 +125,19 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(validate({ ...valid(), body: '   ' })!, /"body" is missing or empty/);
   });
 
-  await run('validate: not an object gets a message of its own', () => {
+  await t.test('validate: not an object gets a message of its own', () => {
     assert.match(validate(null)!, /not an object \(got: object\)/);
     assert.match(validate([valid()])!, /not an object \(got: an array\)/);
     assert.match(validate('text')!, /not an object \(got: string\)/);
   });
 
-  await run('validate: the url denylist rejects what a browser would execute', () => {
+  await t.test('validate: the url denylist rejects what a browser would execute', () => {
     for (const url of ['javascript:alert(1)', 'data:text/html,<p>', 'vbscript:msgbox', 'blob:https://x/y']) {
       assert.match(validate({ ...valid(), url })!, /a browser would execute/, url);
     }
   });
 
-  await run('validate: a custom scheme is a perfectly good link', () => {
+  await t.test('validate: a custom scheme is a perfectly good link', () => {
     // A denylist and no http allowlist: a second brain addresses its notes with
     // obsidian:// and you would otherwise shut that source out.
     for (const url of ['obsidian://open?vault=work&file=Note', 'file:///Users/x/a.md', 'ftp://host/a']) {
@@ -147,7 +146,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(validate({ ...valid(), url: '/path/without/scheme' })!, /is not absolute/);
   });
 
-  await run('validate: the old html field is rejected by name', () => {
+  await t.test('validate: the old html field is rejected by name', () => {
     // "field body is missing" would send you looking for a typo in a file that
     // simply predates that change.
     const error = validate({ id: 'a', url: 'https://x.test/a', html: '<p>hi</p>' })!;
@@ -156,7 +155,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(validate({ ...valid(), html: '<p>old</p>' }), null);
   });
 
-  await run('validate: title, format and lastUpdated are checked', () => {
+  await t.test('validate: title, format and lastUpdated are checked', () => {
     assert.match(validate({ ...valid(), title: 7 })!, /"title" must be a string/);
     assert.match(validate({ ...valid(), format: 'json' })!, /must be "text", "markdown" or "html"/);
     assert.match(validate({ ...valid(), lastUpdated: 'yesterday' })!, /not a readable date/);
@@ -166,19 +165,19 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- retryDelay ---------------- */
 
-  await run('retryDelay: retry-after in seconds wins over the backoff', () => {
+  await t.test('retryDelay: retry-after in seconds wins over the backoff', () => {
     const res = { headers: new Headers({ 'retry-after': '3' }) };
     const ms = retryDelay(res, 0);
     assert(ms >= 3000 && ms < 3100, String(ms));
   });
 
-  await run('retryDelay: retry-after as an HTTP date works too', () => {
+  await t.test('retryDelay: retry-after as an HTTP date works too', () => {
     const res = { headers: new Headers({ 'retry-after': new Date(Date.now() + 2000).toUTCString() }) };
     const ms = retryDelay(res, 0);
     assert(ms >= 1000 && ms < 3100, String(ms));
   });
 
-  await run('retryDelay: without the header the attempt backoff counts', () => {
+  await t.test('retryDelay: without the header the attempt backoff counts', () => {
     const empty = { headers: new Headers() };
     for (const [attempt, base] of [[0, 1000], [1, 3000], [2, 8000]] as const) {
       const ms = retryDelay(empty, attempt);
@@ -188,7 +187,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert(retryDelay(undefined, 1) >= 3000);
   });
 
-  await run('retryDelay: never negative and never over a minute', () => {
+  await t.test('retryDelay: never negative and never over a minute', () => {
     const far = { headers: new Headers({ 'retry-after': '3600' }) };
     assert(retryDelay(far, 0) <= 60_100);
     const past = { headers: new Headers({ 'retry-after': new Date(Date.now() - 60_000).toUTCString() }) };
@@ -201,7 +200,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- fingerprint ---------------- */
 
-  await run('fingerprint: covers body, title and format, and nothing else', () => {
+  await t.test('fingerprint: covers body, title and format, and nothing else', () => {
     const base = { ...valid(), title: 'T', format: 'markdown' };
     assert.equal(fingerprint(base), fingerprint({ ...base }));
     // The url and the date do not determine the chunks, so they do not belong in it.
@@ -211,13 +210,13 @@ export async function testUnitScript(check: Check): Promise<void> {
     }
   });
 
-  await run('fingerprint: missing and explicitly undefined are the same', () => {
+  await t.test('fingerprint: missing and explicitly undefined are the same', () => {
     assert.equal(fingerprint({ body: 'x' }), fingerprint({ body: 'x', title: undefined, format: undefined }));
     // But an empty title is something else than no title.
     assert.notEqual(fingerprint({ body: 'x' }), fingerprint({ body: 'x', title: '' }));
   });
 
-  await run('fingerprint: version 1 is part of the hash', () => {
+  await t.test('fingerprint: version 1 is part of the hash', () => {
     // The fingerprint is versioned; if the shape changes, the value should
     // change along with it and not silently stay the same.
     assert.equal(fingerprint({ body: 'x' }).length, 64);
@@ -226,7 +225,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- formatDuration ---------------- */
 
-  await run('formatDuration: leaves out empty units', () => {
+  await t.test('formatDuration: leaves out empty units', () => {
     assert.equal(formatDuration(0), '0s');
     assert.equal(formatDuration(45), '45s');
     assert.equal(formatDuration(60), '1m0s');
@@ -238,14 +237,14 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- normalizeBase / pickSource / probeError ---------------- */
 
-  await run('normalizeBase: strips slashes and whitespace', () => {
+  await t.test('normalizeBase: strips slashes and whitespace', () => {
     assert.equal(normalizeBase('http://localhost:4173/'), 'http://localhost:4173');
     assert.equal(normalizeBase('http://localhost:4173///'), 'http://localhost:4173');
     assert.equal(normalizeBase('  http://x.test/path  '), 'http://x.test/path');
     assert.equal(normalizeBase('http://x.test'), 'http://x.test');
   });
 
-  await run('normalizeBase: an address without a scheme is an error', () => {
+  await t.test('normalizeBase: an address without a scheme is an error', () => {
     // `new URL('localhost:4173')` just parses — scheme `localhost:` — and that
     // is exactly the typo you make here. Without a protocol check it slipped
     // through and only the first request failed, with an unrecognizable error.
@@ -256,7 +255,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(normalizeBase('https://sitemind.internal'), 'https://sitemind.internal');
   });
 
-  await run('pickSource: a number from the list or an id, and nothing else', () => {
+  await t.test('pickSource: a number from the list or an id, and nothing else', () => {
     const sources = [{ id: 'jira', title: 'Jira' }, { id: 'wiki', title: 'Wiki' }];
     assert.equal(pickSource('1', sources), 'jira');
     assert.equal(pickSource('2', sources), 'wiki');
@@ -268,7 +267,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(pickSource('confluence', sources), null);
   });
 
-  await run('probeError: 404 says what you can do about it', () => {
+  await t.test('probeError: 404 says what you can do about it', () => {
     assert.match(probeError(404)!, /SITEMIND_ACCESS_TOKEN unset on the app/);
     assert.equal(probeError(401), 'the token is not accepted');
     assert.equal(probeError(500), 'HTTP 500');
@@ -278,7 +277,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- report and newSeen ---------------- */
 
-  await run('report: the glyph belongs to the status and the file is named only on a failure', () => {
+  await t.test('report: the glyph belongs to the status and the file is named only on a failure', () => {
     const item = { id: 'PROJ-1', url: 'https://x.test/a' };
     assert.match(report('new', 'a.json', item, ''), /^ {3}\+ new {5}PROJ-1 {2}https:\/\/x\.test\/a$/);
     assert.match(report('updated', 'a.json', item, ''), /~ updated/);
@@ -291,7 +290,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.doesNotMatch(report('new', 'a.json', item, ''), /in a\.json/);
   });
 
-  await run('newSeen: two separate registers, because id and url are not the same thing', () => {
+  await t.test('newSeen: two separate registers, because id and url are not the same thing', () => {
     const seen = newSeen();
     assert(seen.id instanceof Map);
     assert(seen.url instanceof Map);
@@ -300,7 +299,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- progress ---------------- */
 
-  await run('progress: --quiet writes nothing, not even on finish', () => {
+  await t.test('progress: --quiet writes nothing, not even on finish', () => {
     const stream = fakeStream();
     const bar = progress(true, stream, () => 0);
     bar.update(3, 10, { new: 1, updated: 1, skipped: 1, failed: 0 });
@@ -309,7 +308,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(stream.text(), '');
   });
 
-  await run('progress: the bar shows the percentage, the counts and the four tallies', () => {
+  await t.test('progress: the bar shows the percentage, the counts and the four tallies', () => {
     let clock = 0;
     const stream = fakeStream();
     const bar = progress(false, stream, () => clock);
@@ -327,7 +326,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(output, /ETA: ~/);
   });
 
-  await run('progress: an unfinished upload is never rounded up to 100%', () => {
+  await t.test('progress: an unfinished upload is never rounded up to 100%', () => {
     const stream = fakeStream();
     const bar = progress(false, stream, () => 0);
     bar.update(199, 200, { new: 199, updated: 0, skipped: 0, failed: 0 });
@@ -336,7 +335,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.doesNotMatch(stream.text(), /100%/);
   });
 
-  await run('progress: an unknown total shows --% and a question mark', () => {
+  await t.test('progress: an unknown total shows --% and a question mark', () => {
     // A FIFO is not opened up front, so its total is unknown.
     const stream = fakeStream();
     const bar = progress(false, stream, () => 0);
@@ -346,7 +345,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(stream.text(), /ETA: --/);
   });
 
-  await run('progress: the counting phase names itself and counts files', () => {
+  await t.test('progress: the counting phase names itself and counts files', () => {
     const stream = fakeStream();
     const bar = progress(false, stream, () => 0);
     bar.counting(2, 9);
@@ -355,7 +354,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(stream.text(), /\(2 out of 9 files\)/);
   });
 
-  await run('progress: redirected output uses no cursor codes', () => {
+  await t.test('progress: redirected output uses no cursor codes', () => {
     let clock = 0;
     const stream = fakeStream({ isTTY: false });
     const bar = progress(false, stream, () => clock);
@@ -367,7 +366,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(stream.text(), /~ updated {2}PROJ-1/);
   });
 
-  await run('progress: a terminal clears its previous lines before the next ones', () => {
+  await t.test('progress: a terminal clears its previous lines before the next ones', () => {
     let clock = 0;
     const stream = fakeStream({ isTTY: true, columns: 80 });
     const bar = progress(false, stream, () => clock);
@@ -379,7 +378,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(stream.text(), /\x1b\[1A/);
   });
 
-  await run('progress: a narrow terminal wraps without invisible line breaks', () => {
+  await t.test('progress: a narrow terminal wraps without invisible line breaks', () => {
     const stream = fakeStream({ isTTY: true, columns: 12 });
     const bar = progress(false, stream, () => 0);
     bar.update(5, 10, { new: 5, updated: 0, skipped: 0, failed: 0 });
@@ -398,7 +397,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- BatchUploader ---------------- */
 
-  await run('BatchUploader: batches up to batchSize and sends the rest on finish', async () => {
+  await t.test('BatchUploader: batches up to batchSize and sends the rest on finish', async () => {
     const batches: number[] = [];
     const uploader = new BatchUploader({ batchSize: 3, batchBytes: 1e9, concurrency: 4 },
       async (batch: unknown[]) => { batches.push(batch.length); });
@@ -407,7 +406,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.deepEqual(batches, [3, 3, 1]);
   });
 
-  await run('BatchUploader: a large batch is cut on bytes and not only on count', async () => {
+  await t.test('BatchUploader: a large batch is cut on bytes and not only on count', async () => {
     const batches: number[] = [];
     const item = { id: 'a', body: 'x'.repeat(400) };
     const bytes = Buffer.byteLength(JSON.stringify(item));
@@ -420,7 +419,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(batches.reduce((a, b) => a + b, 0), 6);
   });
 
-  await run('BatchUploader: never more requests at once than concurrency', async () => {
+  await t.test('BatchUploader: never more requests at once than concurrency', async () => {
     let active = 0, peak = 0;
     const uploader = new BatchUploader({ batchSize: 1, batchBytes: 1e9, concurrency: 2 }, async () => {
       active += 1; peak = Math.max(peak, active);
@@ -433,7 +432,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(active, 0);
   });
 
-  await run('BatchUploader: finish waits until everything has landed', async () => {
+  await t.test('BatchUploader: finish waits until everything has landed', async () => {
     let completed = 0;
     const uploader = new BatchUploader({ batchSize: 2, batchBytes: 1e9, concurrency: 2 }, async (batch: unknown[]) => {
       await new Promise((r) => setTimeout(r, 10));
@@ -444,7 +443,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(completed, 9);
   });
 
-  await run('BatchUploader: a single item goes out too, without waiting for a timer', async () => {
+  await t.test('BatchUploader: a single item goes out too, without waiting for a timer', async () => {
     const batches: unknown[][] = [];
     const uploader = new BatchUploader({ batchSize: 50, batchBytes: 1e9, concurrency: 4 },
       async (batch: unknown[]) => { batches.push(batch); });
@@ -473,7 +472,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     '["\\"","\\\\","\\/","\\b\\f\\n\\r\\t","\\ud83d\\ude00"]',
   ];
 
-  await run('parseJsonItems: the string skip frames escapes and brackets inside strings exactly', async () => {
+  await t.test('parseJsonItems: the string skip frames escapes and brackets inside strings exactly', async () => {
     for (const json of tricky) {
       const expected = JSON.parse(json);
       const values = (await frames([json])).map((f) => f.value);
@@ -481,7 +480,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     }
   });
 
-  await run('parseJsonItems: a chunk boundary anywhere, also inside an escape or on a quote, changes nothing', async () => {
+  await t.test('parseJsonItems: a chunk boundary anywhere, also inside an escape or on a quote, changes nothing', async () => {
     // The skip jumps to the next quote or backslash within one chunk; a
     // boundary right after a backslash or right on a quote is where a jump
     // could land wrong.
@@ -501,7 +500,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     }
   });
 
-  await run('parseJsonItems: every frame carries the UTF-8 size of its own JSON text', async () => {
+  await t.test('parseJsonItems: every frame carries the UTF-8 size of its own JSON text', async () => {
     const items = [{ id: 'é', body: '😀 "x"' }, { id: 'b', body: '' }];
     const json = `[${items.map((i) => JSON.stringify(i)).join(',')}]`;
     const got = await frames([json]);
@@ -510,7 +509,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- stopping when the app is gone ---------------- */
 
-  await run('reachability: three batches in a row without any response stop the run', () => {
+  await t.test('reachability: three batches in a row without any response stop the run', () => {
     const none = [{ noResponse: true }, { noResponse: true }];
     let verdict = { streak: 0, stop: false };
     for (let i = 1; i <= 2; i++) {
@@ -521,19 +520,19 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(UNREACHABLE_AFTER, 3);
   });
 
-  await run('reachability: any answer resets the streak, an HTTP error included', () => {
+  await t.test('reachability: any answer resets the streak, an HTTP error included', () => {
     // A 500 or a timeout means the app is there; only silence counts.
     assert.deepEqual(reachability(2, [{ noResponse: true }, { status: 'failed', reason: 'HTTP 500' }]), { streak: 0, stop: false });
     assert.deepEqual(reachability(2, [{ status: 'failed', timedOut: true }]), { streak: 0, stop: false });
     assert.deepEqual(reachability(2, [{ status: 'new' }]), { streak: 0, stop: false });
   });
 
-  await run('reachability: a batch cut short by Ctrl+C counts neither way', () => {
+  await t.test('reachability: a batch cut short by Ctrl+C counts neither way', () => {
     assert.deepEqual(reachability(2, [{ interrupted: true }]), { streak: 2, stop: false });
     assert.deepEqual(reachability(1, []), { streak: 1, stop: false });
   });
 
-  await run('BatchUploader: stop() drops what is waiting and takes nothing new', async () => {
+  await t.test('BatchUploader: stop() drops what is waiting and takes nothing new', async () => {
     const batches: number[] = [];
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -549,7 +548,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.deepEqual(batches, [2]);
   });
 
-  await run('BatchUploader: uses the scanner byte count instead of serialising again', async () => {
+  await t.test('BatchUploader: uses the scanner byte count instead of serialising again', async () => {
     const batches: number[] = [];
     const uploader = new BatchUploader({ batchSize: 1000, batchBytes: 1000, concurrency: 4 },
       async (batch: unknown[]) => { batches.push(batch.length); });
@@ -562,7 +561,7 @@ export async function testUnitScript(check: Check): Promise<void> {
 
   /* ---------------- redirected progress ---------------- */
 
-  await run('snapshotDue: a terminal every 100 ms, redirected output every 10 s or every 5%', () => {
+  await t.test('snapshotDue: a terminal every 100 ms, redirected output every 10 s or every 5%', () => {
     const base = { completed: 0, lastCompleted: 0, total: 1000 };
     assert.equal(snapshotDue({ ...base, terminal: true, sinceMs: 99 }), false);
     assert.equal(snapshotDue({ ...base, terminal: true, sinceMs: 100 }), true);
@@ -575,7 +574,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.equal(snapshotDue({ terminal: false, sinceMs: 1, completed: 5000, lastCompleted: 0, total: null }), false);
   });
 
-  await run('progress: redirected output writes a line per 10 s or 5%, not one per second', () => {
+  await t.test('progress: redirected output writes a line per 10 s or 5%, not one per second', () => {
     // Once a second made a log of 3,600 progress lines per hour of upload.
     let clock = 0;
     const stream = fakeStream({ isTTY: false });
@@ -590,7 +589,7 @@ export async function testUnitScript(check: Check): Promise<void> {
     assert.match(stream.text().trimEnd().split('\n').slice(-3)[0]!, /\(120 out of 100000\)/);
   });
 
-  await run('The script imports nothing from src/ and so stays copyable on its own', () => {
+  await t.test('The script imports nothing from src/ and so stays copyable on its own', () => {
     const require = createRequire(import.meta.url);
     const source = require('node:fs').readFileSync(new URL('../scripts/upload.js', import.meta.url), 'utf8');
     const imports = [...source.matchAll(/^import .*? from ['"](.+?)['"];/gm)].map((m) => m[1]!);
@@ -599,4 +598,4 @@ export async function testUnitScript(check: Check): Promise<void> {
       assert(spec.startsWith('node:'), `scripts/upload.js imports ${spec}; only node: is allowed`);
     }
   });
-}
+});

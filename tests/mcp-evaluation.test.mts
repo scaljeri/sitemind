@@ -19,13 +19,14 @@
  * at all are the same failure here, deliberately: "the tools cannot get there"
  * is exactly the finding this file exists to surface.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
-import { type Check, runner, listen, close, fakeModel } from './harness.mjs';
+import { listen, close, fakeModel } from './helpers.mjs';
 
 /** One passage, as the tool hands it over. Only the fields a solver may use. */
 interface Passage {
@@ -154,7 +155,7 @@ async function allPassages(tools: Tools, query: string, sources?: string[]): Pro
  *
  * Several phrasings, tried in order, because that is what an agent does when
  * the first search misses — and because it has to here: these tests run against
- * the stub embedder from `harness.mts`, whose vectors carry no meaning at all,
+ * the stub embedder from `helpers.mts`, whose vectors carry no meaning at all,
  * so only the BM25 half of the hybrid does any real work. That makes this an
  * answerability test and emphatically not a retrieval-quality test.
  */
@@ -292,7 +293,7 @@ const SOLVERS: ((tools: Tools) => Promise<string>)[] = [
   },
 ];
 
-export async function testAuditMcp(check: Check): Promise<void> {
+test('MCP contract — fixture corpus and evaluation questions', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-audit-mcp-'));
   const model = fakeModel();
   const modelPort = await listen(model);
@@ -347,13 +348,11 @@ export async function testAuditMcp(check: Check): Promise<void> {
     listSources: async () =>
       ((await callTool('sitemind_list_sources', {})).sources as { id: string; title: string; pages: number }[]),
   };
-
-  const run = runner(check);
   try {
     const fixture = readFixture();
     const evaluation = readEvaluation();
 
-    await run('The fixture corpus in docs/MCP.md uploads without a single failure', async () => {
+    await t.test('The fixture corpus in docs/MCP.md uploads without a single failure', async () => {
       const bySource = new Map<string, Record<string, unknown>[]>();
       for (const { source, ...item } of fixture) {
         // `source` is how the fixture says where an item belongs; the real API
@@ -371,7 +370,7 @@ export async function testAuditMcp(check: Check): Promise<void> {
       }
     });
 
-    await run('docs/mcp-evaluation.xml holds exactly ten question/answer pairs', () => {
+    await t.test('docs/mcp-evaluation.xml holds exactly ten question/answer pairs', () => {
       assert.equal(evaluation.length, 10, `${evaluation.length} pairs`);
       for (const { question, answer } of evaluation) {
         assert(question.length > 20, `question too short to be one: ${question}`);
@@ -383,14 +382,14 @@ export async function testAuditMcp(check: Check): Promise<void> {
       for (const { answer } of evaluation) assert(doc.includes(`\`${answer}\``), `docs/MCP.md misses answer ${answer}`);
     });
 
-    await run('The questions and the solvers have not drifted apart', () => {
+    await t.test('The questions and the solvers have not drifted apart', () => {
       assert.equal(SOLVERS.length, evaluation.length, `${SOLVERS.length} solvers for ${evaluation.length} questions`);
     });
 
     for (const [index, solve] of SOLVERS.entries()) {
       const { question, answer } = evaluation[index]!;
       const short = question.length > 74 ? `${question.slice(0, 71)}...` : question;
-      await run(`Q${index + 1} is answerable through the tools: ${short}`, async () => {
+      await t.test(`Q${index + 1} is answerable through the tools: ${short}`, async () => {
         const got = await solve(tools);
         assert.equal(got, answer, `expected "${answer}", the tools gave "${got}"`);
       });
@@ -400,4 +399,4 @@ export async function testAuditMcp(check: Check): Promise<void> {
     await close(model);
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});

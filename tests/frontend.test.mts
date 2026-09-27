@@ -15,6 +15,7 @@
  * survives a `file://` origin — `/api/config` fails, the `catch` around it is
  * there for exactly that, and the home screen builds itself anyway.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,7 +25,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { finishState, safeSourceHref } from '../public/view-state.js';
 import { groupByPage } from '../public/citations.js';
-import { type Check, runner } from './harness.mjs';
+import { checkedTest } from './helpers.mjs';
 
 const CHROME = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -312,12 +313,11 @@ document.getElementById('out').textContent = JSON.stringify(out);
 </script>`;
 }
 
-export async function testAuditFrontend(check: Check): Promise<void> {
-  const run = runner(check);
+test('Frontend — view state, app.js and the page in Chrome', async (t) => {
 
   /* ================= pure: view-state.js ================= */
 
-  await run('finishState: a server that says why is not a dropped connection', () => {
+  await t.test('finishState: a server that says why is not a dropped connection', () => {
     // Asking a 3000-character question made the status region say "The
     // connection dropped" while the error box next to it correctly said the
     // question was too long. Two causes for one event, and the one a screen
@@ -330,7 +330,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     }
   });
 
-  await run('finishState: without `failed` the old reading stands', () => {
+  await t.test('finishState: without `failed` the old reading stands', () => {
     // A caller that knows nothing about the cause has to keep meaning "the
     // connection went away"; that is what a stream that stops without a word is.
     assert.equal(
@@ -339,14 +339,14 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     );
   });
 
-  await run('finishState: a clean finish is untouched by `failed`', () => {
+  await t.test('finishState: a clean finish is untouched by `failed`', () => {
     for (const failed of [true, false]) {
       assert.equal(finishState({ complete: true, failed, hasText: true, citationCount: 2, mode: 'page' }).statusKey, 'page.done');
       assert.equal(finishState({ complete: true, failed, hasText: false, citationCount: 0, mode: 'refs' }).statusKey, 'answer.none');
     }
   });
 
-  await run('the announced number counts pages, not chunks', () => {
+  await t.test('the announced number counts pages, not chunks', () => {
     // Eight passages out of three pages is three rows in the list underneath,
     // and the status said "assembled from 8 sources" above them. `finish()`
     // feeds `groupByPage(...).length`; this locks the two together.
@@ -361,14 +361,14 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert.equal(finishState({ complete: true, hasText: true, citationCount: grouped, mode: 'page' }).showFoot, true);
   });
 
-  await run('safeSourceHref: the denylist is on the parsed scheme, not on the text', () => {
+  await t.test('safeSourceHref: the denylist is on the parsed scheme, not on the text', () => {
     for (const url of BYPASSES) assert.equal(safeSourceHref(url), '#', JSON.stringify(url));
     for (const url of ['javascript:alert(1)', 'JavaScript:alert(1)', 'data:text/html,<p>', 'vbscript:x', 'blob:https://x/y']) {
       assert.equal(safeSourceHref(url), '#', url);
     }
   });
 
-  await run('safeSourceHref: a scheme of its own still passes, and nonsense does not', () => {
+  await t.test('safeSourceHref: a scheme of its own still passes, and nonsense does not', () => {
     // A second brain addresses its notes with obsidian://; shutting that out
     // would shut out the source before it is even connected.
     for (const url of ['https://wiki.test/a', 'http://x/y', 'obsidian://open?vault=work', 'file:///a.md']) {
@@ -387,10 +387,10 @@ export async function testAuditFrontend(check: Check): Promise<void> {
   // Two of the findings live in wiring that a test cannot reach: `finish()` and
   // the config handler are not exported and `app.js` touches the DOM the moment
   // it is imported. Reading the source is what the suite already does for the
-  // citation anchors in `tests/run.mts`; the same trick, for the same reason.
+  // citation anchors in the "Citation list per page" test below; the same trick, for the same reason.
   const source = readFileSync(asset('app.js'), 'utf8');
 
-  await run('finish() counts pages, not chunks', () => {
+  await t.test('finish() counts pages, not chunks', () => {
     // The list underneath runs through `groupByPage`, so eight passages out of
     // three pages is three rows — and the status said "assembled from 8
     // sources" above them.
@@ -398,7 +398,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert.match(block, /citationCount:\s*groupByPage\(state\.citations\)\.length/, block);
   });
 
-  await run('the tab title is built in one place, and after the config too', () => {
+  await t.test('the tab title is built in one place, and after the config too', () => {
     // `ask()` runs before /api/config answers, so a shared ?q= link got the
     // fallback name; the config handler only corrected it `if (!currentQuery())`
     // — that is, never, when there was a question.
@@ -413,7 +413,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
 
   const chrome = findChrome();
   if (!chrome) {
-    console.log('  – audit: no Chrome found (set CHROME_PATH); browser tests skipped');
+    await t.test('browser tests', { skip: 'no Chrome found (set CHROME_PATH)' });
     return;
   }
 
@@ -429,7 +429,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert.equal(got, expected, `${name} is ${got}, expected ${expected} (${tag})`);
   };
 
-  await run('page.css: every block below a sibling gets its own spacing', () => {
+  await t.test('page.css: every block below a sibling gets its own spacing', () => {
     // Measured in a running app before the fix: UL 0px, PRE 0px,
     // BLOCKQUOTE.quote 0px, while H2 and .card did get their 30px. The resets
     // `.doc ul, .doc ol`, `.doc pre` (both (0,1,1)) and `.quote` ((0,1,0), but
@@ -447,7 +447,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     equal(13, '30px', 'a divider');
   });
 
-  await run('page.css: and the exceptions that sit closer together still win', () => {
+  await t.test('page.css: and the exceptions that sit closer together still win', () => {
     // These share their specificity with the rules above and only win on source
     // order, so they are the first thing to break when the block moves.
     equal(0, '0px', 'the first child has nothing above it');
@@ -461,7 +461,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
 
   const hrefs = await inChrome(chrome, hrefFixture()) as Record<string, { protocol: string; safe: string; asHref: string }>;
 
-  await run('safeSourceHref: Chrome resolves every bypass to javascript:', () => {
+  await t.test('safeSourceHref: Chrome resolves every bypass to javascript:', () => {
     // This is the measurement behind the fix. Without it the test above only
     // proves that Node's URL parser agrees with itself.
     for (const url of BYPASSES) {
@@ -486,26 +486,26 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     rejections: string[];
   };
 
-  await run('the app runs in the fixture at all', () => {
+  await t.test('the app runs in the fixture at all', () => {
     // Without this the three tests below all fail with "cannot read property of
     // undefined" and none of them says that app.js threw on line one.
     assert.equal(app.error, undefined, String(app.error));
   });
 
-  await run('an HTTP 500 from /api/stats says so on the sheet, without an unhandled rejection', () => {
+  await t.test('an HTTP 500 from /api/stats says so on the sheet, without an unhandled rejection', () => {
     // The body of the 500 was read as the statistics: the sheet stayed blank.
     assert.equal(app.statsText, 'The statistics could not be loaded.');
     assert.deepEqual(app.rejections, []);
   });
 
-  await run('an HTTP 500 from /api/config is a failure, not a config', () => {
+  await t.test('an HTTP 500 from /api/config is a failure, not a config', () => {
     // `state.config` became the error object. The home screen ended up right
     // anyway, only because iterating its missing `sources` threw into the same
     // catch; this pins the outcome now that the status is checked first.
     assert.equal(app.homeMeta, 'The server is not responding yet; reload the page in a moment.');
   });
 
-  await run('the statistics sheet is modal for the keyboard too, not only for a label', () => {
+  await t.test('the statistics sheet is modal for the keyboard too, not only for a label', () => {
     // `aria-modal="true"` is a promise to a screen reader and nothing more: the
     // browser kept every background control tabbable, so Tab walked out of the
     // dialog into the search field behind it. And Escape left focus on <body>.
@@ -518,7 +518,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert.equal(app.sheetClosed.headerInert, false, 'the background is usable again');
   });
 
-  await run('both dropdowns can be opened and left with a keyboard', () => {
+  await t.test('both dropdowns can be opened and left with a keyboard', () => {
     // Escape knew only the statistics sheet, so both menus stayed open on
     // Escape — and since focus never entered them there was no way out at all.
     for (const [name, menu] of [['langpick', app.langpick], ['sourcepick', app.sourcepick]] as const) {
@@ -531,7 +531,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     }
   });
 
-  await run('neither dropdown claims to be a menu it cannot operate', () => {
+  await t.test('neither dropdown claims to be a menu it cannot operate', () => {
     // `aria-haspopup="true"` means `menu`, and both popups are a group: one of
     // checkboxes, one of buttons. A screen reader announced "has menu" and then
     // landed in something that does not answer to a single menu key.
@@ -548,7 +548,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     after: { busy: string; active: string; href: string | null; selection: string; chars: number };
   };
 
-  await run('streaming keeps the focus and the selection the visitor had', () => {
+  await t.test('streaming keeps the focus and the selection the visitor had', () => {
     // Measured before the fix, with the same fixture: within 900 ms
     // `document.activeElement` went from A.ref to BODY and the selection was
     // empty, with `data-busy` still on "true". The whole subtree is replaced
@@ -566,7 +566,7 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert(stream.during.selection.length > 0, 'and it is not empty');
   });
 
-  await run('and the last render, the one at the end, keeps them too', () => {
+  await t.test('and the last render, the one at the end, keeps them too', () => {
     // `finish()` renders once more after the stream closes; that one used to
     // throw the focus away even when the throttled renders had not.
     assert.equal(stream.after.busy, 'false');
@@ -574,10 +574,104 @@ export async function testAuditFrontend(check: Check): Promise<void> {
     assert.equal(stream.after.selection, stream.start.selection);
   });
 
-  await run('the visible error is announced, not just shown', () => {
+  await t.test('the visible error is announced, not just shown', () => {
     // It is the only place that says what actually went wrong, and it had no
     // role at all: the one live region on the page announced the wrong cause.
     assert.equal(app.errors.length, 2, JSON.stringify(app.errors));
     for (const role of app.errors) assert.equal(role, 'alert');
   });
-}
+});
+
+/* ---------------- 12. citation list per page ---------------- */
+
+/**
+ * The list under the answer has to say where it comes from, and that is a page
+ * — not a chunk. Searching yields chunks, so four passages from the same manual
+ * stood in it as four rows, each with a heading, a quote and a URL. That way it
+ * held everything except the answer to that one question.
+ */
+checkedTest('Citation list per page', async (check) => {
+  const citation = (n: number, pageUrl: string, title: string, heading = '') => ({
+    n,
+    url: `${pageUrl}#${heading || 'heading'}`,
+    pageUrl,
+    title,
+    heading,
+    snippet: 'chunk text',
+  });
+
+  const pages = groupByPage([
+    citation(1, 'https://x.test/plugins/plugins', 'Plugins — Append'),
+    citation(2, 'https://x.test/intro', 'Introduction'),
+    citation(3, 'https://x.test/plugins/plugins', 'Plugins — Append', 'usage'),
+    citation(4, 'https://x.test/plugins/plugins', 'Plugins — Append', 'options'),
+  ]);
+
+  check('four chunks from two pages become two rows', pages.length === 2, JSON.stringify(pages));
+  check(
+    'the order follows the first citation',
+    pages[0]?.url === 'https://x.test/plugins/plugins' && pages[1]?.url === 'https://x.test/intro',
+    JSON.stringify(pages.map((p) => p.url)),
+  );
+  check(
+    'all citations to the same page sit on one row',
+    pages[0]?.numbers.join(',') === '1,3,4',
+    JSON.stringify(pages[0]?.numbers),
+  );
+  check(
+    'the link points at the page itself, without an anchor',
+    pages.every((p) => !p.url.includes('#')),
+    JSON.stringify(pages.map((p) => p.url)),
+  );
+
+  // Without a title the URL is the only handhold; the UI then shows it as text.
+  const withoutTitle = groupByPage([citation(1, 'https://x.test/unnamed', '')]);
+  check('without a title the URL is what is left as the label', withoutTitle[0]?.title === '', JSON.stringify(withoutTitle));
+
+  // One chunk without a page title may not take away the title of another chunk
+  // from the same page.
+  const mixed = groupByPage([citation(1, 'https://x.test/p', ''), citation(2, 'https://x.test/p', 'The title')]);
+  check(
+    'a later title fills in a missing title',
+    mixed.length === 1 && mixed[0]?.title === 'The title',
+    JSON.stringify(mixed),
+  );
+
+  // With several sources in one index, "where does this come from?" cannot be
+  // answered with a page title alone: two sources can both have a page
+  // "Aan de slag", and then there are two identical rows.
+  const withSource = groupByPage([
+    { n: 1, url: 'https://a.test/p#k', pageUrl: 'https://a.test/p', title: 'Getting started', source: 'Astro Docs' },
+    { n: 2, url: 'https://b.test/p#k', pageUrl: 'https://b.test/p', title: 'Getting started', source: 'Internal wiki' },
+    { n: 3, url: 'https://a.test/p#l', pageUrl: 'https://a.test/p', title: 'Getting started', source: 'Astro Docs' },
+  ]);
+  check(
+    'the source stays attached to the row',
+    withSource.map((p) => p.source).join('|') === 'Astro Docs|Internal wiki',
+    JSON.stringify(withSource),
+  );
+  check(
+    'identical titles stay tellable apart',
+    withSource.length === 2 && withSource[0]?.numbers.join(',') === '1,3',
+    JSON.stringify(withSource),
+  );
+
+  // The empty `source-N` anchors are zero wide, but as a loose child of
+  // `.source` they are flex items and the `gap: 8px` does count between them.
+  // Every extra citation pushed the site name 8px to the left that way —
+  // measured with four numbers: 37px margin on the right instead of 13px, and
+  // then the right edge seems to jump around from row to row. So they belong
+  // inside the title.
+  const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const placement = appSource.slice(appSource.indexOf('for (const n of page.numbers.slice(1))'));
+  check(
+    'the anchors hang inside the title, not loose in the row',
+    /title\.append\(/.test(placement.slice(0, 300)),
+    placement.slice(0, 200),
+  );
+  check(
+    'and not directly on the row',
+    !/^[\s\S]{0,300}a\.append\(\s*Object\.assign\(document\.createElement\('span'\), \{ className: 'source-anchor'/.test(placement),
+    placement.slice(0, 200),
+  );
+});

@@ -10,6 +10,7 @@
  *
  * Everything here runs on temporary databases; nothing touches `data/`.
  */
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,9 +19,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import type { Chunk } from '../src/chunk.js';
 import {
-  PAGES_PER_REMOVE_BATCH, Store, cacheDecision, topKFromBlocks, type VectorBlock,
+  PAGES_PER_REMOVE_BATCH, Store, cacheDecision, toFtsQuery, topKFromBlocks, type VectorBlock,
 } from '../src/store.js';
-import { type Check, assertSameTopK, runner } from './harness.mjs';
+import { assertSameTopK, checkedTest } from './helpers.mjs';
 
 /** One chunk with everything `upsertPage` reads from it. */
 const chunk = (url: string, ordinal: number, text: string): Chunk => ({
@@ -38,15 +39,14 @@ function addPage(store: Store, source: string, id: string, chunks = 4): void {
   );
 }
 
-export async function testAuditStore(check: Check): Promise<void> {
-  const run = runner(check);
+test('Store — keyword index, removal, top-K, foreign writes', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-audit-store-'));
   const dbPath = (name: string) => join(dir, `${name}.db`);
 
   try {
     /* ============ 1. opening must not take the write lock ============ */
 
-    await run('Store: opening with a clean keyword index takes no write lock', () => {
+    await t.test('Store: opening with a clean keyword index takes no write lock', () => {
       // The clean fast path of `repairFtsIfStale` wrote `ftsDirty = 0`
       // unconditionally, even when it was already 0. Measured: with another
       // connection holding `BEGIN IMMEDIATE` the constructor gave up after
@@ -77,7 +77,7 @@ export async function testAuditStore(check: Check): Promise<void> {
       }
     });
 
-    await run('Store: a keyword index that is out of step is still repaired at open', () => {
+    await t.test('Store: a keyword index that is out of step is still repaired at open', () => {
       // The fast path may only skip the *write*, not the repair: without this
       // a Node without FTS5 leaves dead rowids behind for good.
       const path = dbPath('open-stale');
@@ -103,7 +103,7 @@ export async function testAuditStore(check: Check): Promise<void> {
 
     /* ============ 2. removeSource in bounded transactions ============ */
 
-    await run('removeSource: returns the page count and leaves nothing behind', () => {
+    await t.test('removeSource: returns the page count and leaves nothing behind', () => {
       const path = dbPath('remove-shape');
       const store = new Store(path);
       store.setSources([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }]);
@@ -123,7 +123,7 @@ export async function testAuditStore(check: Check): Promise<void> {
       store.close();
     });
 
-    await run('removeSource: one revision bump per batch, not per page', () => {
+    await t.test('removeSource: one revision bump per batch, not per page', () => {
       // It loaded every page id of the source and called `deletePage` per page
       // inside a single `BEGIN IMMEDIATE`, rewriting the `meta` row once per
       // page. Measured on 20,000 pages / 80,000 chunks at 1024 dimensions:
@@ -143,7 +143,7 @@ export async function testAuditStore(check: Check): Promise<void> {
       store.close();
     });
 
-    await run('removeSource: every removed page is still named in vector_changes', () => {
+    await t.test('removeSource: every removed page is still named in vector_changes', () => {
       // One bump per batch may not cost the eviction: a page that is gone but
       // not named keeps its vectors in the search worker's cache, and those
       // then score in a top-K that `getChunks` can no longer resolve.
@@ -169,7 +169,7 @@ export async function testAuditStore(check: Check): Promise<void> {
 
     /* ============ 3. the top-K without the block bound ============ */
 
-    await run('topKFromBlocks: the top-K is exact against a brute-force reference', () => {
+    await t.test('topKFromBlocks: the top-K is exact against a brute-force reference', () => {
       // The Cauchy-Schwarz bound is gone (it pruned 0.0% of the blocks at every
       // K and every intra-page spread we can actually have), but the property
       // it was judged on stays: the same random data past a full sort has to
@@ -214,7 +214,7 @@ export async function testAuditStore(check: Check): Promise<void> {
       }
     });
 
-    await run('topKFromBlocks: a block from another embed model still does not count', () => {
+    await t.test('topKFromBlocks: a block from another embed model still does not count', () => {
       const two: VectorBlock = { ids: Float64Array.from([1]), matrix: Float32Array.from([1, 0]), dim: 2 };
       const three: VectorBlock = { ids: Float64Array.from([9]), matrix: Float32Array.from([1, 0, 0]), dim: 3 };
       assert.deepEqual(topKFromBlocks(Float32Array.from([1, 0]), [three, two], 5).map((h) => h.id), [1]);
@@ -222,7 +222,7 @@ export async function testAuditStore(check: Check): Promise<void> {
 
     /* ============ 4. the search worker has no stats branch ============ */
 
-    await run('search worker: the stats method no longer exists', async () => {
+    await t.test('search worker: the stats method no longer exists', async () => {
       // `detailedStats()` is a LEFT JOIN with GROUP BY over all the chunks, and
       // the worker handles messages strictly serially: while it ran, every
       // question stood still. `src/app.ts` calls the main-thread store, so this
@@ -260,7 +260,7 @@ export async function testAuditStore(check: Check): Promise<void> {
 
     /* ============ 5. the foreign-writer hole in cacheDecision ============ */
 
-    await run('cacheDecision: a foreign write beside one of our own is a reset', () => {
+    await t.test('cacheDecision: a foreign write beside one of our own is a reset', () => {
       // The old predicate only tested `data_version` when our own revision
       // stood still, so a foreign write that landed in the same window as one
       // of ours came out as `invalidate` — and that evicts only what
@@ -276,7 +276,7 @@ export async function testAuditStore(check: Check): Promise<void> {
       assert.equal(cacheDecision(cache, 'bge-m3', 6, 10, 0), 'invalidate');
     });
 
-    await run('Store: a write by another connection is counted at our next write', () => {
+    await t.test('Store: a write by another connection is counted at our next write', () => {
       // `PRAGMA data_version` does not move for our own commits (measured: 20
       // of our own commits, delta 0) and does move for somebody else's. On a
       // writing connection every movement is therefore a stranger, and that is
@@ -304,4 +304,172 @@ export async function testAuditStore(check: Check): Promise<void> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
+});
+
+/* ---------------- 5. repairing the keyword index ---------------- */
+
+/**
+ * Switch between a Node with and one without FTS5 and chunks get no keyword
+ * rows, so search keeps half working without anything reporting it.
+ */
+checkedTest('Keyword index repairs itself', async (check, t) => {
+  const dbPath = join(tmpdir(), `sitemind-fts-${process.pid}.db`);
+  for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+
+  try {
+    const store = new Store(dbPath);
+    if (!store.hasFts) {
+      store.close();
+      t.skip('this Node has no FTS5');
+      return;
+    }
+
+    const text = 'You request leave through the HR-portal, at least two weeks in advance.';
+    store.upsertPage(
+      { url: 'https://x.test/a', source: 'x', title: 'Leave', description: '', language: 'nl' },
+      [{ url: 'https://x.test/a', anchorUrl: 'https://x.test/a', pageTitle: 'Leave', heading: '', ordinal: 0, text }],
+      [],
+    );
+    check('keyword search finds the chunk', store.keywordSearch('HR-portal', 5).length === 1);
+    store.close();
+
+    // Simulate a write by a Node without FTS5: the chunk stays, the fts row goes.
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('DELETE FROM chunks_fts');
+    raw.close();
+
+    const reopened = new Store(dbPath);
+    check(
+      'after reopening the keyword index has been repaired',
+      reopened.keywordSearch('HR-portal', 5).length === 1,
+    );
+    reopened.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+  }
+});
+
+/* ---------------- 17. keyword query ---------------- */
+
+/**
+ * Two findings in one function. Terms of a single character were thrown away,
+ * while "C#", "C++" and "R" are tokenized by unicode61 down to exactly one
+ * letter — precisely the exact-term questions BM25 exists for. And the question
+ * words went into the query along with them: on a docs site "ik" and "weten"
+ * are rare and therefore IDF-heavy, which pushed the subject out.
+ */
+checkedTest('Keyword query', async (check) => {
+  check(
+    'stopwords do not go in, the subject does',
+    toFtsQuery('Ik wil iets weten over plugins') === '"plugins"',
+    toFtsQuery('Ik wil iets weten over plugins'),
+  );
+  check(
+    'a term of a single character stays',
+    toFtsQuery('C# example').includes('"c"'),
+    toFtsQuery('C# example'),
+  );
+  check(
+    'a question made up entirely of stopwords still yields a query',
+    toFtsQuery('wat is dit') !== '',
+    toFtsQuery('wat is dit'),
+  );
+  check('empty input gives an empty query', toFtsQuery('   ') === '', toFtsQuery('   '));
+  check(
+    // The old assertion could not fail: every token is put in quotes, so
+    // `.includes('"plugins"')` was true as long as the word survived, even if
+    // the escaping disappeared. Test what really happens.
+    'quotes disappear in the tokenizer and do not break the query',
+    toFtsQuery('search "plugins"') === '"search" OR "plugins"',
+    toFtsQuery('search "plugins"'),
+  );
+});
+
+checkedTest('Searching per source', async (check, t) => {
+  const dbPath = join(tmpdir(), `sitemind-source-filter-${process.pid}.db`);
+  rmSync(dbPath, { force: true });
+  const store = new Store(dbPath);
+  store.setSources([
+    { id: 'a', title: 'Site A' },
+    { id: 'b', title: 'Site B' },
+  ]);
+
+  try {
+    const put = (source: string, n: number, text: string) => {
+      const url = `https://${source}.test/page-${n}`;
+      store.upsertPage(
+        { url, source, title: `Page ${n} of ${source}`, description: '', language: 'nl', embedModel: 'test' },
+        [{ url, anchorUrl: url, pageTitle: `Page ${n}`, heading: '', ordinal: 0, text }],
+        [],
+      );
+    };
+
+    // Both sources are about plugins; only the source differs.
+    for (let n = 1; n <= 3; n++) {
+      put('a', n, `Managing plugins on site A, part ${n}.`);
+      put('b', n, `Managing plugins on site B, part ${n}.`);
+    }
+
+    if (!store.hasFts) {
+      t.skip('no FTS5 in this Node; the keyword filter cannot be tested');
+      return;
+    }
+
+    const everything = store.keywordSearch('plugins', 10);
+    check('without a filter both sources come back', everything.length === 6, String(everything.length));
+
+    const onlyA = store.keywordSearch('plugins', 10, new Set(['a']));
+    const urls = [...store.getChunks(onlyA.map((h) => h.id)).values()].map((c) => c.url);
+    check('with a filter only that one source', onlyA.length === 3, String(onlyA.length));
+    check(
+      'and nothing from the other source leaks through',
+      urls.every((u) => u.startsWith('https://a.test')),
+      urls.join(', '),
+    );
+
+    // LIMIT has to apply after the filter: with limit 2 on source A you want
+    // two chunks from A, not "the best two of everything, of which perhaps
+    // none".
+    const limited = store.keywordSearch('plugins', 2, new Set(['a']));
+    check('the limit applies to the filtered list', limited.length === 2, String(limited.length));
+
+    // A source that does not exist may not give half a list but an empty one.
+    const unknown = store.keywordSearch('plugins', 10, new Set(['gone']));
+    check('an unknown id yields nothing', unknown.length === 0, String(unknown.length));
+
+    // The label comes from the config, not from the index — otherwise exactly
+    // the source that holds nothing yet is missing, and that is the source you
+    // push to first.
+    store.setSources([
+      { id: 'a', title: 'Site A' },
+      { id: 'b', title: 'Site B' },
+      { id: 'empty', title: 'Nothing yet' },
+    ]);
+    const stats = store.stats();
+    check(
+      'the source list comes from the config',
+      stats.sources.map((s) => s.id).join('|') === 'a|b|empty',
+      stats.sources.map((s) => s.id).join('|'),
+    );
+    check(
+      'a source without a page is in it too, with zero',
+      stats.sources.find((s) => s.id === 'empty')?.pages === 0,
+      String(stats.sources.find((s) => s.id === 'empty')?.pages),
+    );
+    check(
+      'and the title comes from the config',
+      stats.sources.find((s) => s.id === 'a')?.title === 'Site A',
+      String(stats.sources.find((s) => s.id === 'a')?.title),
+    );
+    check(
+      'an unknown id falls back to itself',
+      store.sourceTitle('does-not-exist') === 'does-not-exist',
+      store.sourceTitle('does-not-exist'),
+    );
+  } finally {
+    store.close();
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+  }
+});

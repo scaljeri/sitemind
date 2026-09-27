@@ -344,7 +344,7 @@ that test. They are read-only and independent, each needs several tool calls,
 and each has one answer that can be checked by string comparison.
 
 They are answered against a fixture corpus, so the answers never drift with real
-content. The corpus is the JSON block below, and `tests/audit-mcp.mts` reads it
+content. The corpus is the JSON block below, and `tests/mcp-evaluation.test.mts` reads it
 out of this file, uploads it, and solves all ten through `POST /mcp` — so a
 change to the corpus that invalidates an answer fails the suite instead of
 ageing quietly in a document nobody runs.
@@ -462,7 +462,7 @@ Question 10 asks for something that exists only in the passage metadata and not
 in the text at all.
 
 Two things the test does *not* prove, and it says so in its own comments. It runs
-against the stub model server from `tests/harness.mts`, whose embeddings are
+against the stub model server from `tests/helpers.mts`, whose embeddings are
 meaningless, so only the BM25 half of the hybrid does real work there — this is
 an answerability test, not a retrieval-quality test. And an agent will not
 necessarily find the page on its first phrasing; some solvers try a second one,
