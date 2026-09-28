@@ -28,8 +28,15 @@ Also removed everywhere: `script`, `style`, `noscript`, `template`, `svg`,
 `iframe`, `form`, `title`, `meta`, `link`, `base`, `[aria-hidden="true"]`, and
 elements classed as cookie banners or advertisements.
 
-`header` and `aside` are removed only *outside* the main content. Inside it they
-are kept — on a documentation page an `<aside>` is usually a tip worth indexing.
+`header`, `aside` and `[role="banner"]` are removed only *outside* the main
+content. Inside it they are kept — on a documentation page an `<aside>` is
+usually a tip worth indexing. At the top level of a body they count as outside:
+a scraped page carries its site banner and related-links list exactly there. If
+your export puts real content there (an intro in `<header>`, a tip in
+`<aside>`), either wrap it in `<article>`/`<section>`, or set
+`"chunk": { "stripTopLevelChrome": false }` in the config — then only `nav`,
+`footer`, sidebars, tables of contents and breadcrumbs are removed. Changing the
+setting re-chunks every page on its next push.
 
 ## What headings do
 

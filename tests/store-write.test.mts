@@ -123,12 +123,13 @@ test('Storage — write side, FTS and WAL', async (t) => {
   });
 
   await t.test('indexFingerprint: a changed chunk setting or extractor version is a different index', () => {
-    const base = { targetChars: 1400, overlapChars: 200, minChars: 120 };
+    const base = { targetChars: 1400, overlapChars: 200, minChars: 120, stripTopLevelChrome: true };
     const same = indexFingerprint({ ...base });
     assert.equal(indexFingerprint(base), same);
     assert.notEqual(indexFingerprint({ ...base, targetChars: 1000 }), same);
     assert.notEqual(indexFingerprint({ ...base, overlapChars: 0 }), same);
     assert.notEqual(indexFingerprint({ ...base, minChars: 40 }), same);
+    assert.notEqual(indexFingerprint({ ...base, stripTopLevelChrome: false }), same);
     assert.notEqual(indexFingerprint(base, EXTRACTOR_VERSION + 1), same);
     assert.equal(indexFingerprintAction(same, same), 'keep');
     assert.equal(indexFingerprintAction(null, same), 'record');

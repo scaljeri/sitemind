@@ -34,7 +34,7 @@ export const EXTRACTOR_VERSION = 3;
  * push re-chunks every page.
  */
 export function indexFingerprint(chunk: AppConfig['chunk'], extractorVersion = EXTRACTOR_VERSION): string {
-  return JSON.stringify([extractorVersion, chunk.targetChars, chunk.overlapChars, chunk.minChars]);
+  return JSON.stringify([extractorVersion, chunk.targetChars, chunk.overlapChars, chunk.minChars, chunk.stripTopLevelChrome]);
 }
 
 /**

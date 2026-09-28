@@ -1,6 +1,8 @@
 /**
  * The item format in `src/upload.ts`, and the examples in `docs/` that use it.
  */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { extractPage } from '../src/extract.js';
 import { chunkPage } from '../src/chunk.js';
@@ -309,4 +311,25 @@ checkedTest('Examples in docs/', async (check) => {
   }
 
   check('there are examples in docs/', seen >= 5, `${seen} found`);
+});
+
+test('lastUpdated: the uploader and the app read every date the same way', async () => {
+  // The script carries a copy of `parseIsoDate`, because it imports nothing
+  // from src/. The two differed at the edges (a lowercase `t`, a decimal comma,
+  // `+0200`): the script read local time or NaN where the app read UTC, and
+  // the fingerprint check then called the item changed on every run.
+  const { parseLastUpdated } = await import('../scripts/upload.js');
+  const { parseIsoDate } = await import('../src/upload.js');
+  const cases = [
+    '2026-09-01', '2026-09-01T10:00', '2026-09-01T10:00:00', '2026-09-01t10:00:00', '2026-09-01 10:00:00',
+    '2026-09-01T10:00:00.250', '2026-09-01T10:00:00,5', '2026-09-01T10:00:00.123456789',
+    '2026-09-01T10:00:00Z', '2026-09-01T10:00:00z', '2026-09-01T10:00:00+02:00', '2026-09-01T10:00:00+0200',
+    '2026-09-01T10:00:00+02', '2026-09-01T10:00:00-05:30', ' 2026-09-01T10:00:00Z ',
+    '2026-02-31', '2026-13-01', '2026-09-01T24:00', '2026-09-01T10:00:00+24:00', '1', '12345', 'Sep 7',
+    '+275000-01-01', '', 'not a date',
+  ];
+  for (const text of cases) {
+    assert.equal(parseLastUpdated(text), parseIsoDate(text.trim()), JSON.stringify(text));
+  }
+  assert.equal(parseLastUpdated(1_780_000_000_000), 1_780_000_000_000);
 });

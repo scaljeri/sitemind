@@ -37,7 +37,7 @@ function within(ms: number, fn: () => unknown): void {
 
 test('Unit — ingest CPU work: detection, extraction, worker pool, batching', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-unit-ingest-'));
-  const chunk = { targetChars: 1400, overlapChars: 150, minChars: 40 };
+  const chunk = { targetChars: 1400, overlapChars: 150, minChars: 40, stripTopLevelChrome: true };
 
   try {
     /* ================= upload.ts: detectFormat ================= */

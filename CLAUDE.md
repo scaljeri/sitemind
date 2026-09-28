@@ -202,7 +202,10 @@ which with `topK: 8` crowd out the one real chunk. Hence the split:
 `CHROME_ALWAYS` (nav, footer, sidebar, toc, breadcrumbs) is removed everywhere,
 `CHROME_OUTSIDE_CONTENT` (header, aside, banner) only outside the content — on
 documentation sites an `<aside>` is a tip and belongs with the content. Do not
-add anything to the wrong list.
+add anything to the wrong list. `chunk.stripTopLevelChrome` (default `true`)
+turns off only the second list, for exports whose top-level header or aside is
+content; it is part of `indexFingerprint`, so flipping it re-chunks on the next
+push.
 
 **Extraction — cheerio's `.text()` glues block children together.** `<li><div>
 Plugins</div><div>Manage the plugins</div></li>` became "PluginsManage the

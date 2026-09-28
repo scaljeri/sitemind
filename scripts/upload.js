@@ -636,18 +636,37 @@ export function errorText(status, body) {
 }
 
 /**
- * `lastUpdated` as epoch milliseconds, the way the fingerprint check compares it.
+ * `lastUpdated` as epoch milliseconds, the way the app reads it: a number is
+ * milliseconds already, a string must be ISO-8601, and a date-time without a
+ * zone is UTC. `null` when it is none of those.
  *
- * An ISO date-time without a zone (`2026-09-01T10:00:00`) means UTC — the rule
- * the app applies too. `new Date()` reads it as *local* time, so a client and a
- * server in different time zones disagreed by hours on every such item, and it
- * was re-sent on every run. A date without a time is UTC in JavaScript already.
+ * A copy of `parseIsoDate` in `src/upload.ts`, because this script imports
+ * nothing from `src/`; `tests/upload.test.mts` feeds both the same strings. The
+ * two used to differ at the edges (`t`, a decimal comma, `+0200`): the script
+ * then read local time or NaN where the app read UTC, and the item counted as
+ * changed on every run.
  */
-const NO_ZONE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
+const ISO_DATE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?(Z|z|[+-]\d{2}(?::?\d{2})?)?)?$/;
 export function parseLastUpdated(value) {
   if (value === undefined || value === null) return null;
-  if (typeof value === 'string' && NO_ZONE.test(value.trim())) return new Date(`${value.trim().replace(' ', 'T')}Z`).getTime();
-  return new Date(value).getTime();
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string') return null;
+  const m = ISO_DATE.exec(value.trim());
+  if (!m) return null;
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map((v) => Number(v ?? 0));
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
+  const ms = Math.round(Number(`0.${m[7] ?? '0'}`) * 1000);
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (new Date(utc).getUTCDate() !== day) return null;
+  const zone = m[8];
+  if (!zone || zone === 'Z' || zone === 'z') return utc;
+  const sign = zone[0] === '-' ? -1 : 1;
+  const digits = zone.slice(1).replace(':', '');
+  const offsetHours = Number(digits.slice(0, 2));
+  const offsetMinutes = Number(digits.slice(2) || '0');
+  if (offsetHours > 23 || offsetMinutes > 59) return null;
+  return utc - sign * (offsetHours * 60 + offsetMinutes) * 60_000;
 }
 
 export function fingerprint(item) {

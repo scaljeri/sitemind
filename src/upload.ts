@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 // `[2]` source chips sit behind `sourceCount` and therefore stay out here.
 // `public/` falls outside the typecheck; this import is therefore `any`.
 import { renderMarkdown } from '../public/markdown.js';
+import { normalizeItemId } from './item-id.js';
 
 /**
  * The format in which content enters the app, and the conversion into
@@ -369,7 +370,7 @@ export function readItem(value: unknown, index: number, now = Date.now()): Uploa
     return fail(`item is not an object (got: ${Array.isArray(value) ? 'an array' : typeof value})`);
   }
   const obj = value as Record<string, unknown>;
-  const id = typeof obj.id === 'string' ? obj.id.trim() : undefined;
+  const id = typeof obj.id === 'string' ? normalizeItemId(obj.id) : undefined;
 
   if (typeof obj.url !== 'string' || !obj.url.trim()) return fail('field "url" is missing', { id });
   let url: URL;

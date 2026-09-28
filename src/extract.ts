@@ -357,7 +357,12 @@ function descendants(node: AnyNode): Set<AnyNode> {
   return seen;
 }
 
-export function extractPage(url: string, html: string): ExtractedPage {
+export interface ExtractOptions {
+  /** See `chunk.stripTopLevelChrome` in the config; on unless said otherwise. */
+  stripTopLevelChrome?: boolean;
+}
+
+export function extractPage(url: string, html: string, options: ExtractOptions = {}): ExtractedPage {
   const $ = cheerio.load(html);
   const language = $('html').attr('lang')?.split('-')[0] ?? null;
   // Only what sits in `<head>`. On the upload path that is exactly the
@@ -424,7 +429,9 @@ export function extractPage(url: string, html: string): ExtractedPage {
     }
     return false;
   };
-  scopedFind(CHROME_OUTSIDE_CONTENT).filter((_, el) => !insideContent(el)).remove();
+  if (options.stripTopLevelChrome !== false) {
+    scopedFind(CHROME_OUTSIDE_CONTENT).filter((_, el) => !insideContent(el)).remove();
+  }
 
   // Mark block boundaries as line breaks before walking. Cheerio's `.text()`
   // sticks block children together: `<li><div>Plugins</div><div>Manage the

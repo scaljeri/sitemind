@@ -33,6 +33,29 @@ test('Extraction and chunking on the upload path', async (t) => {
 
   /* ================= extract.ts — site furniture on the upload path ================= */
 
+  await t.test('upload: with stripTopLevelChrome off, a top-level header and aside are kept as content', () => {
+    // Some exports put an intro in <header> and a tip in <aside> at the top
+    // level; stripped by default, they vanished with no way to keep them. The
+    // setting is that way — and it stays on by default, see the next test.
+    const html = itemAsDocument(item({
+      id: 'h', url: 'https://x.test/h', format: 'html', title: 'Intro',
+      body: '<header><p>This intro explains the whole page in one paragraph.</p></header>' +
+        '<aside><p>Tip: restart the server after changing the plugin list.</p></aside>' +
+        '<h2 id="s">Body</h2><p>The body of the page with enough words to count.</p>',
+    }));
+    const text = (strip: boolean) => extractPage('https://x.test/h', html, { stripTopLevelChrome: strip })
+      .blocks.map((b) => b.text).join('\n');
+    assert.match(text(false), /This intro explains/);
+    assert.match(text(false), /Tip: restart the server/);
+    assert.doesNotMatch(text(true), /This intro explains/);
+    assert.doesNotMatch(text(true), /Tip: restart the server/);
+    // `nav` and `footer` go regardless: CHROME_ALWAYS is not this setting.
+    const nav = itemAsDocument(item({ id: 'n', url: 'https://x.test/n', format: 'html', title: 'N',
+      body: '<nav>Home Docs Blog</nav><p>Real content that stays in the page.</p>' }));
+    assert.doesNotMatch(extractPage('https://x.test/n', nav, { stripTopLevelChrome: false })
+      .blocks.map((b) => b.text).join(' '), /Home Docs Blog/);
+  });
+
   await t.test('upload: a banner and a related-pages aside yield no chunk of their own', () => {
     // The most expensive bug of this project, back through the front door.
     // `itemAsDocument` wraps every body in `<main>`, so `<main>` is also the

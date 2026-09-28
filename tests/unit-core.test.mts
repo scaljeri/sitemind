@@ -761,7 +761,7 @@ test('Unit — core logic', async (t) => {
   });
 
   await t.test('checkCrossFields: overlap below the chunk size, topK within the candidates', () => {
-    const chunk = { targetChars: 1400, overlapChars: 200, minChars: 120 };
+    const chunk = { targetChars: 1400, overlapChars: 200, minChars: 120, stripTopLevelChrome: true };
     const search = { candidates: 60, topK: 8 } as Parameters<typeof checkCrossFields>[1];
     assert.doesNotThrow(() => checkCrossFields(chunk, search, 'x'));
     assert.doesNotThrow(() => checkCrossFields(chunk, { ...search, topK: 60 }, 'x'));

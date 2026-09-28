@@ -656,7 +656,9 @@ test('Unit — scripts/upload.js', async (t) => {
     assert.equal(parseLastUpdated(1_788_000_000_000), 1_788_000_000_000);
     assert.equal(parseLastUpdated(null), null);
     assert.equal(parseLastUpdated(undefined), null);
-    assert(Number.isNaN(parseLastUpdated('yesterday')));
+    // Not ISO-8601: `null`, the same answer the app's parseIsoDate gives.
+    assert.equal(parseLastUpdated('yesterday'), null);
+    assert.equal(parseLastUpdated('Sep 7'), null);
   });
 
   await t.test('recoveredStatus: counted as what it was, or honestly as unknown', () => {

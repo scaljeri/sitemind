@@ -25,7 +25,7 @@ export function runExtractJob<J extends ExtractJob>(job: J): ExtractResult<J>;
 export function runExtractJob(job: ExtractJob): string | ExtractedChunks {
   try {
     if (job.kind === 'document') return itemAsDocument(job.item);
-    const { blocks, ...page } = extractPage(job.url, job.html);
+    const { blocks, ...page } = extractPage(job.url, job.html, { stripTopLevelChrome: job.chunk.stripTopLevelChrome });
     return { page, chunks: chunkPage({ ...page, blocks }, { chunk: job.chunk }) };
   } catch (err) {
     throw asExtractionError(err);

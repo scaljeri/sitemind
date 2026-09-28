@@ -234,7 +234,7 @@ IDs.
     "protocol": "auto",
     "keepAlive": "10m"
   },
-  "chunk": { "targetChars": 1400, "overlapChars": 200, "minChars": 120 },
+  "chunk": { "targetChars": 1400, "overlapChars": 200, "minChars": 120, "stripTopLevelChrome": true },
   "search": {
     "candidates": 60,
     "topK": 8,

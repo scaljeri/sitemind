@@ -122,7 +122,18 @@ export interface AppConfig {
    * exactly the semantic search, so the app says so out loud.
    */
   embed: EmbedEndpoint | null;
-  chunk: { targetChars: number; overlapChars: number; minChars: number };
+  chunk: {
+    targetChars: number; overlapChars: number; minChars: number;
+    /**
+     * Remove a `<header>`, `<aside>` or `[role="banner"]` that sits at the top
+     * level of an html body, outside any `<article>`/`<main>` of its own. On by
+     * default: a scraped page pushed as-is carries its site's banner and
+     * related-links list exactly there, and those chunks crowd out real
+     * answers. Off for an export whose top-level header or aside is content —
+     * an intro or a tip — and whose producer strips site furniture itself.
+     */
+    stripTopLevelChrome: boolean;
+  };
   search: {
     candidates: number;
     /** Upper bound for cached vector matrices; 0 disables caching. */
@@ -213,7 +224,7 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
     protocol: 'auto',
     keepAlive: '10m',
   },
-  chunk: { targetChars: 1400, overlapChars: 200, minChars: 120 },
+  chunk: { targetChars: 1400, overlapChars: 200, minChars: 120, stripTopLevelChrome: true },
   // The two recency values are reasoned, not measured: there was no dated
   // content yet to test them against. Set `recencyBoost` to 0 to turn the
   // weighting off and get exactly the old ordering back.
