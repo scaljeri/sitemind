@@ -102,7 +102,9 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
           await new Promise((r) => setTimeout(r, 20));
         }
         assert.equal(res!.statusCode, 429, res!.body);
-        assert.equal(res!.headers['retry-after'], '1');
+        // An estimate from the uploads seen so far (see `retryAfterSeconds`),
+        // not a fixed second; what matters here is that there is one.
+        assert.match(String(res!.headers['retry-after']), /^[1-9]\d*$/);
       } finally {
         for (const socket of stalled) socket.destroy();
       }

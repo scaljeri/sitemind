@@ -178,7 +178,7 @@ test('Upload script against the real app', async (t) => {
       } finally { a.abort(); b.abort(); slow = false; onStart = null; }
     });
     await t.test('The script bounds parallel work, splits on 413 and respects 429 with Retry-After', async () => {
-      let active = 0, maximum = 0, overloaded = false, splits = 0;
+      let active = 0, maximum = 0, overloaded = false, splits = 0, held = false;
       const accepted: string[] = [];
       const stub = http.createServer(async (req, res) => {
         res.setHeader('content-type', 'application/json');
@@ -189,7 +189,10 @@ test('Upload script against the real app', async (t) => {
           if (!overloaded) { overloaded = true; res.statusCode = 429; res.setHeader('retry-after', '0'); return res.end('{}'); }
           const parsed = JSON.parse(raw); const batch = Array.isArray(parsed) ? parsed : [parsed];
           if (batch.length > 3) { splits++; res.statusCode = 413; return res.end('{}'); }
-          await delay(20);
+          // The first accepted request is held past the 429's retry (at least
+          // the 1 s backoff since Retry-After no longer replaces it), so two
+          // batches really are in flight at once.
+          await delay(accepted.length === 0 && !held ? (held = true, 1500) : 20);
           accepted.push(...batch.map((i: { id: string }) => i.id));
           res.end(JSON.stringify({ results: batch.map((i: { id: string }) => ({ id: i.id,
             status: i.id === '3' ? 'failed' : 'new', reason: i.id === '3' ? 'rejected item 3' : undefined })).reverse() }));

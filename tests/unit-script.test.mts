@@ -17,7 +17,8 @@ import { createRequire } from 'node:module';
 import {
   BatchUploader, UNREACHABLE_AFTER, describeNetworkError, fingerprint, formatDuration, newSeen, normalizeBase,
   parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
-  snapshotDue, validate,
+  snapshotDue, validate, mayRetry, RETRIES, errorText, parseLastUpdated, recoveredStatus, slices,
+  interruptLine, timeoutHint, idleDeadline,
 } from '../scripts/upload.js';
 
 /** A stream that remembers what was written to it, instead of a terminal. */
@@ -201,9 +202,10 @@ test('Unit — scripts/upload.js', async (t) => {
   await t.test('retryDelay: never negative and never over a minute', () => {
     const far = { headers: new Headers({ 'retry-after': '3600' }) };
     assert(retryDelay(far, 0) <= 60_100);
+    // A date in the past is no reason to hammer: the backoff still counts.
     const past = { headers: new Headers({ 'retry-after': new Date(Date.now() - 60_000).toUTCString() }) };
     const ms = retryDelay(past, 0);
-    assert(ms >= 0 && ms < 100, String(ms));
+    assert(ms >= 1000 && ms < 1100, String(ms));
     // Nonsense in the header falls back to the backoff, not to NaN.
     const nonsense = { headers: new Headers({ 'retry-after': 'later' }) };
     assert(Number.isFinite(retryDelay(nonsense, 0)));
@@ -608,5 +610,100 @@ test('Unit — scripts/upload.js', async (t) => {
     for (const spec of imports) {
       assert(spec.startsWith('node:'), `scripts/upload.js imports ${spec}; only node: is allowed`);
     }
+  });
+  /* ---------------- the upload protocol: retries, dates, recovery, closing lines ---------------- */
+
+  await t.test('retryDelay: Retry-After cannot shorten the backoff', () => {
+    // The app always said 1; used instead of the backoff, three retries took
+    // three seconds and a batch failed under exactly the load a 429 announces.
+    const one = { headers: new Headers({ 'retry-after': '1' }) };
+    const ms = retryDelay(one, 2);
+    assert(ms >= 8000 && ms < 8100, String(ms));
+    const zero = { headers: new Headers({ 'retry-after': '0' }) };
+    assert(retryDelay(zero, 0) >= 1000);
+  });
+
+  await t.test('mayRetry: a busy app gets more patience than a failing one', () => {
+    assert.equal(RETRIES.busy > RETRIES.failing, true);
+    assert.equal(mayRetry(429, RETRIES.failing), true, 'a 429 still retries where a 5xx has given up');
+    assert.equal(mayRetry(429, RETRIES.busy), false);
+    assert.equal(mayRetry(503, RETRIES.failing - 1), true);
+    assert.equal(mayRetry(503, RETRIES.failing), false);
+    assert.equal(mayRetry(null, 0), true, 'no response at all');
+    for (const status of [400, 401, 404, 413, 422]) assert.equal(mayRetry(status, 0), false, String(status));
+    // The whole busy wait has to outlast a queue of CPU-embedded batches, not three seconds.
+    let total = 0;
+    for (let attempt = 0; mayRetry(429, attempt); attempt++) total += retryDelay(undefined, attempt);
+    assert(total >= 3 * 60_000, `${total} ms of patience for a busy app`);
+  });
+
+  await t.test('errorText: reads the app\'s message, not only Fastify\'s error field', () => {
+    assert.equal(errorText(400, { message: 'Expected at most 1000 fingerprints.', code: 'x' }), 'HTTP 400: Expected at most 1000 fingerprints.');
+    assert.equal(errorText(404, { error: 'Unknown source "b".' }), 'HTTP 404: Unknown source "b".');
+    assert.equal(errorText(500, null), 'HTTP 500: (no message)');
+    assert.equal(errorText(500, { message: '' }), 'HTTP 500: (no message)');
+  });
+
+  await t.test('parseLastUpdated: a date-time without a zone is UTC, whatever the local zone', () => {
+    assert.equal(parseLastUpdated('2026-09-01T10:00:00'), Date.UTC(2026, 8, 1, 10));
+    assert.equal(parseLastUpdated('2026-09-01T10:00'), Date.UTC(2026, 8, 1, 10));
+    assert.equal(parseLastUpdated('2026-09-01T10:00:00.250'), Date.UTC(2026, 8, 1, 10, 0, 0, 250));
+    assert.equal(parseLastUpdated('2026-09-01 10:00:00'), Date.UTC(2026, 8, 1, 10));
+    // With a zone, and a date without a time, nothing changes.
+    assert.equal(parseLastUpdated('2026-09-01T10:00:00+02:00'), Date.UTC(2026, 8, 1, 8));
+    assert.equal(parseLastUpdated('2026-09-01T10:00:00Z'), Date.UTC(2026, 8, 1, 10));
+    assert.equal(parseLastUpdated('2026-09-01'), Date.UTC(2026, 8, 1));
+    assert.equal(parseLastUpdated(1_788_000_000_000), 1_788_000_000_000);
+    assert.equal(parseLastUpdated(null), null);
+    assert.equal(parseLastUpdated(undefined), null);
+    assert(Number.isNaN(parseLastUpdated('yesterday')));
+  });
+
+  await t.test('recoveredStatus: counted as what it was, or honestly as unknown', () => {
+    assert.equal(recoveredStatus(false), 'new');
+    assert.equal(recoveredStatus(true), 'updated');
+    assert.equal(recoveredStatus(undefined), 'recovered');
+  });
+
+  await t.test('slices: a check buffer goes out in upload-sized pieces, in order', () => {
+    const entries = Array.from({ length: 7 }, (_, i) => ({ item: { id: String(i) }, bytes: 10 }));
+    assert.deepEqual(slices(entries, 3, 1e9).map((s) => s.map((e) => e.item.id)), [['0', '1', '2'], ['3', '4', '5'], ['6']]);
+    // Bytes cut too, and an item larger than the limit still goes, alone.
+    assert.deepEqual(slices(entries, 100, 2 + 11 * 2).map((s) => s.length), [2, 2, 2, 1]);
+    assert.deepEqual(slices([{ item: { id: 'big' }, bytes: 500 }], 3, 100).map((s) => s.length), [1]);
+    assert.deepEqual(slices([], 3, 100), []);
+  });
+
+  await t.test('interruptLine: what was in flight is not "not sent"', () => {
+    // Measured: 100 sent, 72 stored, and the line said "0 handled, 200 not sent".
+    const line = interruptLine({ handled: 0, inFlight: 100, notSent: 100, total: 200 });
+    assert.match(line, /0 item\(s\) handled, 100 in flight, 100 not sent\./);
+    assert.match(line, /may have stored the 100 in flight; a rerun verifies/);
+    assert.match(interruptLine({ handled: 5, inFlight: 0, notSent: 3, total: null }), /5 item\(s\) handled, 0 in flight, 3\+ not sent\. Rerun/);
+  });
+
+  await t.test('timeoutHint: only a batch is helped by a smaller batch', () => {
+    const single = timeoutHint({ timedOut: 1, batched: false, batchSize: 50, timeoutS: 120, force: false });
+    assert.match(single, /raise --timeout \(now 120s\)/);
+    assert.doesNotMatch(single, /batch-size/);
+    const batch = timeoutHint({ timedOut: 50, batched: true, batchSize: 50, timeoutS: 120, force: true });
+    assert.match(batch, /lower --batch-size \(now 50\) or raise --timeout/);
+    assert.match(batch, /with --force/);
+  });
+
+  await t.test('idleDeadline: every sign of life restarts the clock', async () => {
+    const idle = idleDeadline(80, new AbortController().signal);
+    for (let i = 0; i < 5; i++) { await new Promise((r) => setTimeout(r, 40)); idle.touch(); }
+    assert.equal(idle.signal.aborted, false, 'aborted while lines kept coming');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(idle.fired, true);
+    assert.equal(idle.signal.reason.name, 'TimeoutError');
+    idle.clear();
+  });
+
+  await t.test('importing the script installs no signal handlers', () => {
+    // A test process that imports it would otherwise ignore its runner's SIGTERM.
+    assert.equal(process.listenerCount('SIGTERM'), 0);
+    assert.equal(process.listenerCount('SIGHUP'), 0);
   });
 });

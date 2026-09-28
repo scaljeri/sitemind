@@ -33,25 +33,48 @@ checkedTest('Upload script', async (check, t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-uploadscript-'));
   const received: Record<string, unknown>[] = [];
   /** What the fake app does: normal, stay silent, slow (but store), or 413. */
-  let behavior: 'ok' | 'silent' | 'slow' | 'toolarge' = 'ok';
+  let behavior: 'ok' | 'silent' | 'slow' | 'toolarge' | 'stream' | 'reset-stored' | 'reset-once' | 'message' = 'ok';
+  /** What `GET /api/upload` says the source holds; above 0 turns the pre-check on. */
+  let pages = 0;
+  /** Answer the next fingerprint check with a 429 first. */
+  let checkBusy = false;
+  let checkCalls = 0;
+  let uploadCalls = 0;
+  /** The `accept` header of the last upload request. */
+  let accept = '';
   /** How many embed slots the fake app reports; `undefined` = says nothing. */
   let slots: number | undefined;
   let active = 0;
   let maxActive = 0;
   const server = http.createServer((req, res) => {
     if ((req.url ?? '').endsWith('/check')) {
+      checkCalls++;
+      if (checkBusy) {
+        checkBusy = false;
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0' });
+        res.end(JSON.stringify({ message: 'The server is busy.', code: 'error.busy' }));
+        return;
+      }
       // Only what the stub has already received counts as "stored".
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
         const checks = JSON.parse(body) as { id: string }[];
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ results: checks.map((c) => ({ id: c.id, needed: !received.some((i) => i.id === c.id) })) }));
+        res.end(JSON.stringify({ results: checks.map((c) => ({ id: c.id, needed: !received.some((i) => i.id === c.id),
+          exists: received.some((i) => i.id === c.id) })) }));
       });
       return;
     }
     if ((req.url ?? '').startsWith('/api/upload/')) {
       if (behavior === 'silent') return; // never answer
+      uploadCalls++;
+      accept = String(req.headers.accept ?? '');
+      if (behavior === 'message') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'The body is not what the app expected.', code: 'error.x' }));
+        return;
+      }
       active++;
       maxActive = Math.max(maxActive, active);
       res.on('close', () => active--);
@@ -65,7 +88,23 @@ checkedTest('Upload script', async (check, t) => {
       req.on('end', () => {
         const payload = JSON.parse(body);
         const items = Array.isArray(payload) ? payload : [payload];
+        // An app that dies halfway: the first time without storing anything,
+        // or after storing everything — either way no answer comes back.
+        if (behavior === 'reset-once') { behavior = 'ok'; req.socket.destroy(); return; }
         received.push(...items);
+        if (behavior === 'reset-stored') { req.socket.destroy(); return; }
+        if (behavior === 'stream') {
+          // Longer than the client's idle limit in total, but never silent for it.
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          let beats = 0;
+          const timer = setInterval(() => {
+            if (++beats < 8) return void res.write('{"type":"keepalive"}\n');
+            clearInterval(timer);
+            for (const item of items) res.write(JSON.stringify({ type: 'item', id: item.id, status: 'new' }) + '\n');
+            res.end(JSON.stringify({ type: 'summary', new: items.length, updated: 0, skipped: 0, failed: 0 }) + '\n');
+          }, 300);
+          return;
+        }
         // "Slow" does store and only answers after the client's deadline:
         // exactly what an app does that keeps working after the client gave up.
         const answer = () => {
@@ -79,7 +118,7 @@ checkedTest('Upload script', async (check, t) => {
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ sources: [{ id: 'jira', title: 'Jira', pages: 0 }],
+    res.end(JSON.stringify({ sources: [{ id: 'jira', title: 'Jira', pages }],
       upload: { fingerprintVersion: 1, maxBytes: 8388608, maxItems: 1000, ...(slots === undefined ? {} : { embedConcurrency: slots }) } }));
   });
   const port = await listen(server);
@@ -219,13 +258,15 @@ checkedTest('Upload script', async (check, t) => {
     const elapsed = Date.now() - started;
     check(
       'an app that does not answer yields a timeout, not a hang',
-      silent.out.includes('timed out after 2s') && elapsed < 20_000,
+      silent.out.includes('no sign of life from the app for 2s') && elapsed < 20_000,
       `${elapsed} ms · ${silent.out}`,
     );
     check('and the run ends with an error code', silent.code !== 0, String(silent.code));
+    // A one-item request that ran out of time is not helped by a smaller
+    // batch; the hint used to say "lower --batch-size" all the same.
     check(
-      'and the closing line names the knobs: batch size and deadline',
-      silent.out.includes('1 item(s) timed out; completion could not be verified') && silent.out.includes('--batch-size (now 50)') && silent.out.includes('--timeout (now 2s)'),
+      'and the closing line names the knob that helps a single item: the timeout',
+      silent.out.includes('1 item(s) timed out; completion could not be verified') && !silent.out.includes('--batch-size') && silent.out.includes('raise --timeout (now 2s)'),
       silent.out,
     );
 
@@ -236,9 +277,11 @@ checkedTest('Upload script', async (check, t) => {
     behavior = 'slow';
     received.length = 0;
     const slow = await run(['--source', 'jira', dir, '--yes', '--timeout', '1']);
+    // Counted as what it was, not as "skipped": the source was empty when the
+    // run began, so a stored item is a new one.
     check(
-      'an item the app stored after the client timeout counts as skipped',
-      slow.out.includes('1 skipped, 0 failed') && slow.out.includes('1 item(s) had timed out on the client but were stored by the app'),
+      'an item the app stored after the client timeout counts as new',
+      slow.out.includes('1 new, 0 updated, 0 skipped, 0 failed') && slow.out.includes('1 item(s) lost their answer (timeout or broken connection) but were found stored'),
       slow.out,
     );
     check('and the exit code is 0 then', slow.code === 0, `${slow.code} · ${slow.out}`);
@@ -297,13 +340,84 @@ checkedTest('Upload script', async (check, t) => {
       after.code === 130 && stopElapsed < 2_500,
       `${after.code} · ${stopElapsed} ms · ${after.out}`,
     );
+    // I1 went out and the app was working on it; I2 never left. The line used
+    // to call both "not sent".
     check(
-      'and prints a summary with what has not been sent yet',
-      after.out.includes('Interrupted in') && after.out.includes('not sent') && after.out.includes('Rerun the same command'),
+      'and prints a summary that tells in flight from not sent',
+      after.out.includes('Interrupted in') && after.out.includes('0 item(s) handled, 1 in flight, 1 not sent') &&
+        after.out.includes('a rerun verifies') && after.out.includes('Rerun the same command'),
       after.out,
     );
     check('and sends nothing after that', received.length === 1, JSON.stringify(received.map((i) => i.id)));
+
+    // A service manager stops with SIGTERM, a closed terminal sends SIGHUP.
+    // Both used to kill the script without a word.
+    received.length = 0;
+    const terminated = start(['--source', 'jira', dir, '--yes', '--batch-size', '1', '--concurrency', '1', '--timeout', '10']);
+    const termStarted = Date.now();
+    while (received.length === 0 && Date.now() - termStarted < 5_000) await new Promise((r) => setTimeout(r, 25));
+    terminated.child.kill('SIGTERM');
+    const afterTerm = await terminated.done;
+    check(
+      'SIGTERM gets the same summary, with exit code 143',
+      afterTerm.code === 143 && afterTerm.out.includes('1 in flight'),
+      `${afterTerm.code} · ${afterTerm.out}`,
+    );
     behavior = 'ok';
+
+    // Node's fetch gives up on response headers after 300 s, so the app now
+    // streams; the client's --timeout became a limit on silence. Four seconds
+    // of work against --timeout 1 is fine as long as lines keep coming.
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([{ id: 'K1', url: 'https://x.test/k1', body: 'Keep alive.' }]));
+    behavior = 'stream';
+    received.length = 0;
+    const streamed = await run(['--source', 'jira', dir, '--yes', '--timeout', '1']);
+    check('the uploader asks for the streamed answer', accept.includes('application/x-ndjson'), accept);
+    check(
+      'a streamed answer longer than --timeout is not cut off while it keeps sending lines',
+      streamed.code === 0 && streamed.out.includes('1 new, 0 updated, 0 skipped, 0 failed'),
+      streamed.out,
+    );
+
+    // An app that restarts mid-batch: the items it stored before it went down
+    // were reported failed, because only a timeout led to the check.
+    behavior = 'reset-stored';
+    received.length = 0;
+    const reset = await run(['--source', 'jira', dir, '--yes']);
+    check(
+      'after a connection reset, stored items are found by the check and counted as new',
+      reset.code === 0 && reset.out.includes('1 new, 0 updated, 0 skipped, 0 failed') && reset.out.includes('lost their answer'),
+      reset.out,
+    );
+    behavior = 'reset-once';
+    received.length = 0;
+    const resent = await run(['--source', 'jira', dir, '--yes']);
+    check(
+      'an item the reset lost is sent once more when the app answers again',
+      resent.code === 0 && resent.out.includes('1 new, 0 updated, 0 skipped, 0 failed') && received.length === 1,
+      `${JSON.stringify(received.map((i) => i.id))} · ${resent.out}`,
+    );
+
+    // The app's own errors are { message, code }; only `error` was read.
+    behavior = 'message';
+    const message = await run(['--source', 'jira', dir, '--yes']);
+    check('an error from the app shows its message', message.out.includes('HTTP 400: The body is not what the app expected.'), message.out);
+    behavior = 'ok';
+
+    // A rerun of unchanged items: one fingerprint check for the lot, and a 429
+    // on it is waited out instead of falling back to sending every body.
+    writeFileSync(join(dir, 'items.json'), JSON.stringify(Array.from({ length: 120 },
+      (_, i) => ({ id: `U${i}`, url: `https://x.test/u${i}`, body: `Unchanged ${i}.` }))));
+    received.length = 0;
+    await run(['--source', 'jira', dir, '--yes']);
+    pages = 120; checkBusy = true; checkCalls = 0; uploadCalls = 0;
+    const rerun = await run(['--source', 'jira', dir, '--yes']);
+    check(
+      'unchanged items cost one check request of up to 500, after a 429 retry, and no upload',
+      rerun.code === 0 && rerun.out.includes('0 new, 0 updated, 120 skipped') && checkCalls === 2 && uploadCalls === 0,
+      `checks ${checkCalls} · uploads ${uploadCalls} · ${rerun.out}`,
+    );
+    pages = 0;
 
     // An item above the app's `bodyLimit` gave a bare "Payload Too Large"; the
     // message has to say what you can do about it.

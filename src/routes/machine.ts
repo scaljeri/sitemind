@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { announcedBytes, authorized, machineGuard, mayAdmit, routePath } from '../request.js';
 import type { AppContext } from './context.js';
-import { registerUploadRoutes } from './upload.js';
+import { busyEstimator, registerUploadRoutes } from './upload.js';
 import { registerMcpRoute } from './mcp.js';
 
 /**
@@ -40,6 +40,8 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
     const MAX_INFLIGHT_BYTES = cfg.server.maxUploadBytes * (cfg.server.uploadConcurrency + 1);
     let inflightBytes = 0;
     const tokens = { upload: ctx.accessToken, mcp: ctx.mcpToken };
+    /** One estimate for both 429s on this side; see `retryAfterSeconds`. */
+    const busy = busyEstimator(cfg.server.maxQueuedRequests, cfg.server.uploadConcurrency);
 
     /**
      * Authentication belongs in `onRequest`, ahead of everything else — for
@@ -68,7 +70,7 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
       if (req.method !== 'POST') return;
       const bytes = announcedBytes(req.headers['content-length'], cfg.server.maxUploadBytes);
       if (!mayAdmit(inflightBytes, bytes, MAX_INFLIGHT_BYTES)) {
-        reply.header('retry-after', '1');
+        reply.header('retry-after', String(busy.retryAfter()));
         return reply.code(429).send({
           message: 'The server is busy. Please try again shortly.',
           code: 'error.busy',
@@ -83,7 +85,7 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
     /** Only the upload POST routes and `/mcp` take a body of `maxUploadBytes`; see `instanceOptions`. */
     const withBody = { bodyLimit: cfg.server.maxUploadBytes };
 
-    if (ctx.accessToken) registerUploadRoutes(scope, ctx, withBody);
+    if (ctx.accessToken) registerUploadRoutes(scope, ctx, withBody, busy);
     if (ctx.mcpToken) registerMcpRoute(scope, ctx, withBody);
   };
 }

@@ -106,18 +106,28 @@ too small for a long Confluence page. Raise it in `sitemind.config.json`:
 ```
 
 HTTP 413 splits a batch automatically. An individual item over the limit is
-reported as a failure. HTTP 429 and 5xx receive bounded retries, respecting
-`Retry-After` up to 60 seconds per wait. `--timeout` is a deadline per request
-(default 120 seconds). The app keeps working after the client gives up and
-commits item by item, so after a timeout the script asks the fingerprint check
-which items were stored and counts those as `skipped`; only the rest remain
-failed. Rerun to resume. Results are matched by `id`, not response order.
+reported as a failure. HTTP 429 and 5xx receive bounded retries; each wait is the
+longer of `Retry-After` and the backoff, up to 60 seconds. `--timeout` limits
+silence from the app (default 120 seconds), not the whole request. When a client
+goes away, the items the app has started are still committed; no new item of
+that request starts. After a timeout or a broken connection the script asks the
+fingerprint check which items were stored and counts those as `new` or
+`updated`; only the rest remain failed. Rerun to resume. Results are matched by
+`id`, not response order.
+
+A client that sends `accept: application/x-ndjson` gets the outcome as a stream:
+the headers at once, one line `{"type":"item", ...}` per finished item, a line
+`{"type":"keepalive"}` every 15 seconds and a closing `{"type":"summary", ...}`
+with the counts. A stream that ends without its summary broke off. Without that
+header the answer is one JSON document with `results`, as before. A failed item
+that did not pass validation carries its `index` in the request's array.
 
 `GET /api/upload` also reports `embedConcurrency`. Without an explicit
 `--concurrency` the script uses it as a ceiling: more concurrent requests than
 embedding slots add no throughput, they only wait inside the deadline.
-Ctrl+C aborts in-flight requests, sends nothing further and prints the summary
-so far (exit code 130).
+Ctrl+C, SIGTERM and SIGHUP abort in-flight requests, send nothing further and
+print the summary so far, with the items in flight counted apart (exit code 130,
+143 or 129).
 
 ## Progress display
 
