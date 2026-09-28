@@ -22,6 +22,11 @@ export interface ExtractedPage {
 /** Never content: scripts, styling and decoration. */
 const NOISE = [
   'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'form',
+  // Head elements that a body can carry as well. Parsed inside `<body>` a
+  // `<title>` stays an element in place, so `<title>Inner Title</title>` in an
+  // uploaded fragment landed in the chunk text — and, read document-wide, was
+  // glued onto the declared title too. See `headTitle`.
+  'title', 'meta', 'link', 'base',
   '[aria-hidden="true"]', '.skip-link', '.cookie', '.cookie-banner', '.advertisement',
 ].join(',');
 
@@ -151,10 +156,51 @@ export function fenceCode(text: string): string {
 
 const isTag = (node: AnyNode, name: string): node is Element => node.type === 'tag' && node.tagName === name;
 
-/** Is this element a `<pre>` or inside one? Its whitespace is content then. */
-function withinPre(el: Element): boolean {
-  for (let n: AnyNode | null = el; n; n = n.parent) if (n.type === 'tag' && n.tagName === 'pre') return true;
-  return false;
+/**
+ * What cheerio's `.text()` returns, without its recursion.
+ *
+ * `.text()` is domutils' `textContent`, which calls itself once per level of
+ * nesting. An upload decides that depth: `'<b>'.repeat(3000)` in a 9 KB body
+ * threw `RangeError: Maximum call stack size exceeded`, and that surfaced as an
+ * internal error instead of as a reason. Whether it threw depended on the stack
+ * of the thread it ran on, so the same item failed inline and succeeded in the
+ * extraction worker. An explicit stack has no depth limit and gives the same
+ * string: text nodes in document order, comments skipped, everything else
+ * descended into.
+ *
+ * `skip` leaves out a descendant element with everything below it — what
+ * `clone().find(sel).remove().end().text()` did, without the clone, which
+ * recursed as well.
+ */
+export function textOf(nodes: AnyNode | readonly AnyNode[], skip?: (el: Element) => boolean): string {
+  const out: string[] = [];
+  const stack: AnyNode[] = Array.isArray(nodes) ? [...nodes].reverse() : [nodes as AnyNode];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type === 'text') { out.push(node.data); continue; }
+    if (node.type === 'comment' || !('children' in node)) continue;
+    if (skip && node.type === 'tag' && skip(node)) continue;
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
+  }
+  return out.join('');
+}
+
+/**
+ * Every element at or below a `<pre>`: its whitespace is content there.
+ *
+ * One pass, instead of a walk to the root per block element: with the nesting
+ * depth decided by the upload, that walk was quadratic — 20,000 nested `<div>`s
+ * are 20,000 walks of up to 20,000 steps.
+ */
+function elementsWithinPre($: cheerio.CheerioAPI): Set<AnyNode> {
+  const within = new Set<AnyNode>();
+  // Document order puts an outer `<pre>` first, so a nested one is already in
+  // the set and is not walked a second time.
+  for (const pre of $('pre').toArray()) {
+    if (within.has(pre)) continue;
+    for (const node of descendants(pre)) within.add(node);
+  }
+  return within;
 }
 
 /**
@@ -218,7 +264,7 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
       // rowspan=0 applies until the end of the row group, never across tbody/thead.
       const remaining = groupEnd.get(groups[rowIndex])! - rowIndex + 1;
       const rowSpan = rawRows === 0 ? remaining : Math.min(rawRows, remaining);
-      const text = squash($(cell).text()).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+      const text = squash(textOf(cell)).replace(/\|/g, '\\|').replace(/\n/g, ' ');
       for (let offset = 0; offset < span; offset++) {
         const at = column + offset;
         if (cells[at] !== undefined) throw new ExtractionError('Overlapping table spans. Simplify the table.');
@@ -274,13 +320,56 @@ export function applyHeading(state: HeadingState, level: number, text: string, o
   return state;
 }
 
+/**
+ * The members of the set that do not contain another member.
+ *
+ * `itemAsDocument` wraps every body in a `<main>`, so an html body that brings
+ * its own `<main>` gives two, nested. `el.length === 1` then failed for `main`,
+ * a lone `<article>` inside became the root instead, and every section next to
+ * it — the Comments of a scraped page — was dropped without a word. The inner
+ * one is the body's own statement of where its content is; the wrapper around
+ * it adds nothing.
+ */
+export function innermost<T extends AnyNode>(set: cheerio.Cheerio<T>): cheerio.Cheerio<T> {
+  if (set.length < 2) return set;
+  const members = new Set<AnyNode>(set.toArray());
+  const outer = new Set<AnyNode>();
+  for (const el of members) {
+    for (let n = el.parent; n; n = n.parent) {
+      if (!members.has(n)) continue;
+      // Everything above this one is outer as well, and marked by its own walk.
+      outer.add(n);
+      break;
+    }
+  }
+  return set.filter((_, el) => !outer.has(el));
+}
+
+/** The node and everything below it, without recursion. */
+function descendants(node: AnyNode): Set<AnyNode> {
+  const seen = new Set<AnyNode>();
+  const stack: AnyNode[] = [node];
+  while (stack.length) {
+    const next = stack.pop()!;
+    seen.add(next);
+    if ('children' in next) for (const child of next.children) stack.push(child);
+  }
+  return seen;
+}
+
 export function extractPage(url: string, html: string): ExtractedPage {
   const $ = cheerio.load(html);
   const language = $('html').attr('lang')?.split('-')[0] ?? null;
-  const metaTitle = squash($('meta[property="og:title"]').attr('content') ?? '');
+  // Only what sits in `<head>`. On the upload path that is exactly the
+  // declared title, because `itemAsDocument` puts nothing else there; a
+  // `<title>` or `<meta property="og:title">` inside the body is content of
+  // the upload, and document-wide it beat the declaration — or, for
+  // `<title>`, got glued onto it ("DeclaredInner Title").
+  const metaTitle = squash($('head > meta[property="og:title"]').attr('content') ?? '');
+  const headTitle = squash(textOf($('head > title').first().toArray()));
   const description = squash(
-    $('meta[name="description"]').attr('content') ??
-      $('meta[property="og:description"]').attr('content') ??
+    $('head > meta[name="description"]').attr('content') ??
+      $('head > meta[property="og:description"]').attr('content') ??
       '',
   );
 
@@ -292,10 +381,12 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // also one article: it hijacked the root, and then all that was left of a
   // whole manual was "See also: newsletter". Half of the body text is the
   // lower bound.
-  const bodyLength = squash($('body').text()).length;
+  const bodyLength = squash(textOf($('body').toArray())).length;
   const root =
-    MAIN_CANDIDATES.map((sel) => $(sel)).find(
-      (el) => el.length === 1 && (bodyLength === 0 || squash(el.text()).length >= bodyLength / 2),
+    // Only `main` is narrowed: nested `<article>`s (a post with comment
+    // articles inside it) still mean "no single article", as before.
+    MAIN_CANDIDATES.map((sel) => (sel === 'main' ? innermost($(sel)) : $(sel))).find(
+      (el) => el.length === 1 && (bodyLength === 0 || squash(textOf(el.toArray())).length >= bodyLength / 2),
     ) ?? $('body');
 
   /**
@@ -310,15 +401,16 @@ export function extractPage(url: string, html: string): ExtractedPage {
    *
    * `$(sel)` searches document-wide and does not sort; the filter keeps only
    * what falls inside the root.
+   *
+   * Membership is one set, filled in one pass, and not a walk to the root per
+   * match: the nesting depth comes from the upload, and 20,000 nested `<div>`s
+   * made that walk quadratic. No element is created after this point — the
+   * rewriting below only adds text nodes — so the set stays valid.
    */
   const rootEl = root[0];
+  const inRoot = rootEl ? descendants(rootEl) : null;
   const scopedFind = (sel: string): cheerio.Cheerio<Element> =>
-    (rootEl
-      ? $(sel).filter((_, el) => {
-          for (let n: AnyNode | null = el; n; n = n.parent) if (n === rootEl) return true;
-          return false;
-        })
-      : root.find(sel)) as cheerio.Cheerio<Element>;
+    (inRoot ? $(sel).filter((_, el) => inRoot.has(el)) : root.find(sel)) as cheerio.Cheerio<Element>;
 
   scopedFind(NOISE).remove();
   scopedFind(CHROME_ALWAYS).remove();
@@ -345,8 +437,9 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // `parents('pre')`: a string argument runs the HTML fragment parser, twice per
   // block element, and `parents()` builds and sorts a Cheerio set. Together that
   // was a third of the extraction time on a 4000-row table.
+  const preformatted = elementsWithinPre($);
   scopedFind(BLOCK_ELEMENTS).each((_, el) => {
-    if (!withinPre(el)) $(el).prepend(new Text('\n')).append(new Text('\n'));
+    if (!preformatted.has(el)) $(el).prepend(new Text('\n')).append(new Text('\n'));
   });
 
   // `<title>` before the body's own `<h1>`. `itemAsDocument` puts the declared
@@ -355,7 +448,7 @@ export function extractPage(url: string, html: string): ExtractedPage {
   // single ticket the page title "Description" — in the citation list, in the
   // FTS title column and in the embedding prefix. Without a declared title the
   // `<h1>` still wins, because then `<title>` is empty.
-  const title = metaTitle || squash($('title').text()) || squash(root.find('h1').first().text()) || url;
+  const title = metaTitle || headTitle || squash(textOf(root.find('h1').first().toArray())) || url;
 
   // Keep the destination before `.text()` strips the HTML, so that the model
   // can carry the link over. The download script already makes relative hrefs
@@ -374,7 +467,7 @@ export function extractPage(url: string, html: string): ExtractedPage {
     // contain line breaks. A markdown link must not run across lines; then the
     // bracket notation appears literally in the answer. Happens with
     // Confluence "card" links and teaser blocks.
-    const label = squash(link.text()).replace(/\s+/g, ' ');
+    const label = squash(textOf(el)).replace(/\s+/g, ' ');
     if (!label) return;
     const rawHref = link.attr('href')!;
     // A bare fragment link points at an anchor on the same page; for the
@@ -424,7 +517,7 @@ export function extractPage(url: string, html: string): ExtractedPage {
 
     if (/^h[1-6]$/.test(tag)) {
       const level = Number(tag[1]);
-      const text = squash($el.text());
+      const text = squash(textOf(el));
       if (!text) continue;
       const ownId = $el.attr('id') ?? $el.find(HEADING_ANCHOR_SHAPED).first().attr('id');
       const next = applyHeading({ headingPath, anchor, anchorLevel }, level, text, ownId);
@@ -454,15 +547,15 @@ export function extractPage(url: string, html: string): ExtractedPage {
       // An empty `<pre>` gave ```\n\n``` — seven characters that passed both
       // the `if (clean)` check and the length filter and thus ended up in the
       // chunk, the prompt and the embedding.
-      const raw = $el.text();
+      const raw = textOf(el);
       if (raw.trim()) push(fenceCode(raw), true);
     }
     // Nested lists come by as their own <li>; here only the element's own text.
     else if (tag === 'li') {
-      push(`- ${squash($el.clone().find('ul,ol').remove().end().text())}`);
+      push(`- ${squash(textOf(el, (inner) => inner.tagName === 'ul' || inner.tagName === 'ol'))}`);
       const nested = $el.find('ul,ol').filter((_, list) => $(list).parents('li').first()[0] === el).toArray();
       stack.push(...nested.reverse());
-    } else if (atomic.has(tag)) push($el.text());
+    } else if (atomic.has(tag)) push(textOf(el));
     else {
       if (boundaries.has(tag)) stack.push(null);
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);

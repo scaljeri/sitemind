@@ -214,7 +214,10 @@ export function applyHeadingAnchors(html: string): string {
 }
 
 function markdownAsHtml(text: string): string {
-  return applyHeadingAnchors(renderMarkdown(text));
+  // `upload`: real heading levels, `\|` in table cells, inline HTML and
+  // entities kept — see `render` in `public/markdown.js`. The UI's rendering
+  // of model output does not pass it and stays as it was.
+  return applyHeadingAnchors(renderMarkdown(text, 0, { upload: true }));
 }
 
 /**
@@ -281,8 +284,81 @@ export function inputHash(item: UploadItem): string {
   ])).digest('hex');
 }
 
+/**
+ * How far ahead of the server's clock a `lastUpdated` may lie. A day covers
+ * any clock skew and time zone slip; beyond that the date is wrong, and a
+ * future date keeps the maximum recency boost for as long as it stays in the
+ * future — for a typo like 2062 instead of 2026, for decades.
+ */
+export const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * ISO-8601 as exports write it: a date, or a date with a time, optional
+ * seconds and fraction, and an optional zone (`Z`, `+02:00`, `+0200`, `+02`).
+ * Four-digit years only.
+ *
+ * `new Date(string)` accepted far more, and every extra was a wrong date that
+ * looked right: `"1"` became 2000-12-31, `"12345"` the year 12345, `"Sep 7"`
+ * 2001, `"+275000-01-01"` was fine. Each of those is finite, so it passed the
+ * "not a readable date" check and landed somewhere in the recency weighting.
+ */
+const ISO_DATE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?(Z|z|[+-]\d{2}(?::?\d{2})?)?)?$/;
+
+/**
+ * An ISO-8601 string in ms since the epoch, or `null` when it is not one.
+ *
+ * Without a zone the time is UTC — the rule `scripts/upload.js` follows as
+ * well. `Date.parse` would read it as local time, so the same export would
+ * give different dates on a server in another zone, and the uploader and the
+ * app would disagree about whether the date changed.
+ */
+export function parseIsoDate(text: string): number | null {
+  const m = ISO_DATE.exec(text);
+  if (!m) return null;
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map((v) => Number(v ?? 0)) as
+    [number, number, number, number, number, number];
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
+  const ms = Math.round(Number(`0.${m[7] ?? '0'}`) * 1000);
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  // Date.UTC rolls 31 February over into March; the calendar day has to survive.
+  if (new Date(utc).getUTCDate() !== day) return null;
+  const zone = m[8];
+  if (!zone || zone === 'Z' || zone === 'z') return utc;
+  const sign = zone[0] === '-' ? -1 : 1;
+  const digits = zone.slice(1).replace(':', '');
+  const offsetHours = Number(digits.slice(0, 2));
+  const offsetMinutes = Number(digits.slice(2) || '0');
+  if (offsetHours > 23 || offsetMinutes > 59) return null;
+  return utc - sign * (offsetHours * 60 + offsetMinutes) * 60_000;
+}
+
+// `String.prototype.isWellFormed` is ES2024, beyond the `lib` of the typecheck; the
+// same test as a regex. Lookarounds of one code unit, so it stays linear.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * Which of these fields holds a lone surrogate, if any.
+ *
+ * A string cut in the middle of an emoji — a truncating export does that — is
+ * not valid Unicode. JSON carries it (`"\ud83d"`), but SQLite stores U+FFFD
+ * in its place, so what is stored never equals what was sent and the item
+ * counts as changed on every run. Refused rather than repaired: for `id` and
+ * `url` a repair would make two different identities equal (`a\ud800` and
+ * `a\ud801` both become `a\ufffd`), and for `body` and `title` it would
+ * make the server's fingerprint differ from the uploader's, so the uploader
+ * would send the item again on every run. The fix belongs in the export:
+ * `String.prototype.toWellFormed()` there.
+ */
+export function malformedField(fields: Record<string, unknown>): string | null {
+  for (const [name, value] of Object.entries(fields)) {
+    if (typeof value === 'string' && LONE_SURROGATE.test(value)) return name;
+  }
+  return null;
+}
+
 /** Reads one item and returns the reason when it is not sound. */
-export function readItem(value: unknown, index: number): UploadItem | UploadError {
+export function readItem(value: unknown, index: number, now = Date.now()): UploadItem | UploadError {
   const fail = (reason: string, extra: Partial<UploadError> = {}): UploadError => ({
     index,
     reason,
@@ -312,6 +388,15 @@ export function readItem(value: unknown, index: number): UploadItem | UploadErro
 
   // After the url check: an item without url and without id should report the
   // url, because that is the more fundamental error.
+  //
+  // A number is not a missing id. "field id is missing" on `"id": 10001` sent
+  // people looking for a field that is plainly there; the id has to be a string
+  // because the same number written as 10001 and 1.0001e4 would be one id.
+  if (obj.id !== undefined && obj.id !== null && typeof obj.id !== 'string') {
+    return fail(`field "id" must be a string (got: ${typeof obj.id}) — send ${JSON.stringify(String(obj.id))}`, {
+      url: obj.url,
+    });
+  }
   if (!id) {
     return fail(
       'field "id" is missing — it is the identity of this item within the source, so a ' +
@@ -349,6 +434,15 @@ export function readItem(value: unknown, index: number): UploadItem | UploadErro
     return fail('field "title" must be a string', { id, url: obj.url });
   }
 
+  const malformed = malformedField({ id, url: obj.url, title: obj.title, body: obj.body });
+  if (malformed) {
+    return fail(
+      `field "${malformed}" contains a lone surrogate (a character cut in half, e.g. a truncated emoji) — ` +
+        'repair it in the export, for example with String.prototype.toWellFormed()',
+      { id: malformed === 'id' ? undefined : id, url: malformed === 'url' ? undefined : obj.url },
+    );
+  }
+
   // Do not silently set to zero: that is not "unknown" but 1 January 1970, and
   // then the recency weighting pushes the item as far down as it can go.
   let lastUpdated: number | null = null;
@@ -356,11 +450,11 @@ export function readItem(value: unknown, index: number): UploadItem | UploadErro
     if (typeof obj.lastUpdated !== 'string' && typeof obj.lastUpdated !== 'number') {
       return fail('"lastUpdated" must be an ISO-8601 string', { id, url: obj.url });
     }
-    const ms = new Date(obj.lastUpdated).getTime();
-    if (!Number.isFinite(ms)) {
+    const ms = typeof obj.lastUpdated === 'number' ? obj.lastUpdated : parseIsoDate(obj.lastUpdated.trim());
+    if (ms === null || !Number.isFinite(ms)) {
       return fail(
-        `"lastUpdated" is not a readable date: ${JSON.stringify(obj.lastUpdated)} — expected ISO-8601 ` +
-          `(2026-09-07T10:03:00Z)`,
+        `"lastUpdated" is not a readable date: ${JSON.stringify(obj.lastUpdated)} — expected ISO-8601, ` +
+          `a date (2026-09-07) or a date and time (2026-09-07T10:03:00Z; without a zone it is UTC)`,
         { id, url: obj.url },
       );
     }
@@ -374,6 +468,13 @@ export function readItem(value: unknown, index: number): UploadItem | UploadErro
       return fail(
         `"lastUpdated" looks like seconds since the epoch (${obj.lastUpdated}); it must be ` +
           `milliseconds, or an ISO-8601 string (2026-09-07T10:03:00Z)`,
+        { id, url: obj.url },
+      );
+    }
+    if (ms > now + MAX_FUTURE_MS) {
+      return fail(
+        `"lastUpdated" lies in the future: ${JSON.stringify(obj.lastUpdated)} — a future date would keep the ` +
+          'highest recency weight until it arrives; send the real modification date',
         { id, url: obj.url },
       );
     }
@@ -396,14 +497,14 @@ export function readItem(value: unknown, index: number): UploadItem | UploadErro
  * an aborted request: the provider sends thousands of items and has to know
  * which ones fell out, not that "it" failed.
  */
-export function readItems(body: unknown): { items: UploadItem[]; errors: UploadError[] } {
+export function readItems(body: unknown, now = Date.now()): { items: UploadItem[]; errors: UploadError[] } {
   const raw = Array.isArray(body) ? body : [body];
   const items: UploadItem[] = [];
   const errors: UploadError[] = [];
   const ids = new Map<string, number>();
 
   raw.forEach((value, i) => {
-    const result = readItem(value, i);
+    const result = readItem(value, i, now);
     if ('reason' in result) {
       errors.push(result);
       return;

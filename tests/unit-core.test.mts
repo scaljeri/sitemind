@@ -25,7 +25,7 @@ import {
   checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint, validateEndpoint, readEnv,
 } from '../src/config.js';
 import { createShutdown } from '../src/shutdown.js';
-import { applyHeadingAnchors, readItem } from '../src/upload.js';
+import { applyHeadingAnchors, malformedField, parseIsoDate, readItem } from '../src/upload.js';
 import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
 import { fenceCode, applyHeading } from '../src/extract.js';
 import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
@@ -1472,6 +1472,63 @@ test('Unit — core logic, round two', async (t) => {
     assert(seconds.reason, 'seconds epoch was accepted');
     const ms = readItem({ ...base, lastUpdated: 1_700_000_000_000 }, 0) as { lastUpdated?: number };
     assert.equal(ms.lastUpdated, 1_700_000_000_000);
+  });
+
+  await t.test('readItem: a numeric id is "must be a string", not "missing"', () => {
+    // "field id is missing" on `"id": 10001` sent people looking for a field
+    // that was plainly there.
+    const out = readItem({ id: 10001, url: 'https://x.test/a', body: 'text' }, 0) as { reason: string };
+    assert.match(out.reason, /"id" must be a string \(got: number\)/);
+    assert.match((readItem({ url: 'https://x.test/a', body: 'text' }, 0) as { reason: string }).reason, /"id" is missing/);
+  });
+
+  await t.test('readItem: a lone surrogate is refused, naming the field', () => {
+    // SQLite stores U+FFFD in its place, so the stored item never equals the
+    // sent one and it was processed again on every run.
+    const base = { id: 'a', url: 'https://x.test/a', body: 'text', title: 'T' };
+    for (const field of ['id', 'url', 'title', 'body'] as const) {
+      const value = field === 'url' ? 'https://x.test/\ud83d' : `cut \ud83d`;
+      const out = readItem({ ...base, [field]: value }, 0) as { reason?: string };
+      assert.match(out.reason ?? '', new RegExp(`"${field}" contains a lone surrogate`), field);
+    }
+    assert.equal(malformedField({ body: 'emoji 😀 whole' }), null);
+    assert.equal(malformedField({ body: 'low first \ude00' }), 'body');
+  });
+
+  await t.test('parseIsoDate: ISO-8601 only; the lenient Date parse is gone', () => {
+    // Each of these was finite under `new Date()`, and so a wrong date that
+    // looked right: "1" was 2000-12-31, "12345" the year 12345.
+    for (const text of ['1', '12345', 'Sep 7', '+275000-01-01', '2026-02-30', '2026-13-01', '2026-09-07T24:00',
+      '2026-09-07T10:03:00+25:00', 'yesterday', '2026-9-7', ' 2026-09-07']) {
+      assert.equal(parseIsoDate(text), null, text);
+    }
+    assert.equal(parseIsoDate('2026-09-07'), Date.UTC(2026, 8, 7));
+    // Without a zone the time is UTC, whatever the server's own zone is.
+    assert.equal(parseIsoDate('2026-09-07T10:03'), Date.UTC(2026, 8, 7, 10, 3));
+    assert.equal(parseIsoDate('2026-09-07T10:03:00'), Date.UTC(2026, 8, 7, 10, 3));
+    assert.equal(parseIsoDate('2026-09-07T10:03:00.5Z'), Date.UTC(2026, 8, 7, 10, 3, 0, 500));
+    assert.equal(parseIsoDate('2026-09-07 10:03:00+02:00'), Date.UTC(2026, 8, 7, 8, 3));
+    assert.equal(parseIsoDate('2026-09-07T10:03:00-0130'), Date.UTC(2026, 8, 7, 11, 33));
+    assert.equal(parseIsoDate('2024-02-29T00:00:00Z'), Date.UTC(2024, 1, 29));
+    // Linear on a long near-miss.
+    const start = Date.now();
+    parseIsoDate('2026-09-07T10:03:00.' + '1'.repeat(200_000));
+    assert(Date.now() - start < 1000);
+  });
+
+  await t.test('readItem: a lastUpdated that is not ISO-8601, or lies in the future, is refused', () => {
+    const now = Date.UTC(2026, 8, 27, 12);
+    const base = { id: 'a', url: 'https://x.test/a', body: 'text' };
+    const reason = (lastUpdated: unknown) => (readItem({ ...base, lastUpdated }, 0, now) as { reason?: string }).reason;
+    assert.match(reason('1') ?? '', /ISO-8601/);
+    assert.match(reason('Sep 7') ?? '', /ISO-8601/);
+    // A future date keeps the maximum recency weight until it arrives.
+    assert.match(reason('2062-09-27') ?? '', /in the future/);
+    assert.match(reason(now + 2 * 86_400_000) ?? '', /in the future/);
+    // Within a day is clock skew, not a wrong date.
+    assert.equal(reason('2026-09-28T06:00:00Z'), undefined);
+    const ok = readItem({ ...base, lastUpdated: '2026-09-07T10:03:00' }, 0, now) as { lastUpdated: number };
+    assert.equal(ok.lastUpdated, Date.UTC(2026, 8, 7, 10, 3));
   });
 
   await t.test('readItem: a valid item comes out as an UploadItem', () => {

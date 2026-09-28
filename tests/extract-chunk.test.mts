@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AppConfig } from '../src/config.js';
-import { chunkPage, splitOversized } from '../src/chunk.js';
+import { anchorUrl, chunkPage, splitOversized } from '../src/chunk.js';
 import { extractPage, fenceCode, type Block } from '../src/extract.js';
 import { itemAsDocument, type UploadItem } from '../src/upload.js';
 import { renderMarkdown } from '../public/markdown.js';
@@ -97,6 +97,150 @@ test('Extraction and chunking on the upload path', async (t) => {
       body: '<h1>Requesting leave</h1><p>Leave is requested through the portal.</p>',
     })));
     assert.equal(page.title, 'Requesting leave');
+  });
+
+  await t.test('upload: a <title> or og:title in an html body neither beats the declared title nor lands in a chunk', () => {
+    // Document-wide, `$('title').text()` glued the body's own `<title>` onto the
+    // declared one, and a body `og:title` beat the declaration outright; the
+    // `<title>` element itself stayed in the body and became chunk text.
+    for (const body of [
+      '<title>Inner Title</title><p>Body with an inner title element and enough text to keep.</p>',
+      '<html><head><meta property="og:title" content="Inner Title"><title>Inner Title</title></head>' +
+        '<body><p>Body with an og title and an inner title and enough text.</p></body></html>',
+    ]) {
+      const page = extractPage('https://x.test/t', itemAsDocument(item({
+        id: 't', url: 'https://x.test/t', format: 'html', title: 'Declared Title', body,
+      })));
+      assert.equal(page.title, 'Declared Title');
+      const chunks = chunkPage(page, CHUNK);
+      assert(chunks.length > 0);
+      assert(chunks.every((c) => !c.text.includes('Inner Title')), JSON.stringify(chunks.map((c) => c.text)));
+    }
+  });
+
+  await t.test('upload: an html body with its own <main> keeps every section', () => {
+    // The wrapper `<main>` plus the body's own made two, so `main` was no
+    // candidate, the lone `<article>` became the root, and the Comments
+    // section beside it was dropped without a word.
+    const filler = 'articletext '.repeat(60);
+    const page = extractPage('https://x.test/nm', itemAsDocument(item({
+      id: 'nm', url: 'https://x.test/nm', format: 'html', title: 'Declared',
+      body: `<main><article><h2>Article</h2><p>${filler}</p></article>` +
+        '<section><h2>Comments</h2><p>COMMENTSECTIONUNIQUE is a real comment on this page.</p></section></main>',
+    })));
+    const chunks = chunkPage(page, CHUNK);
+    assert(chunks.some((c) => c.text.includes('COMMENTSECTIONUNIQUE') && c.heading === 'Comments'),
+      JSON.stringify(chunks.map((c) => [c.heading, c.text.slice(0, 40)])));
+  });
+
+  await t.test('upload: a lone <article> with most of the text does not drop the content beside it', () => {
+    // On a scraped page the root heuristic may pick a lone `<article>` that
+    // holds more than half the text. On the upload path the wrapper `<main>`
+    // is the first candidate and holds all of it, so it wins and the sibling
+    // content stays: the whole body is the item.
+    const filler = 'inarticle '.repeat(80);
+    const page = extractPage('https://x.test/oa', itemAsDocument(item({
+      id: 'oa', url: 'https://x.test/oa', format: 'html', title: 'Declared',
+      body: `<article><h2>A</h2><p>${filler}</p></article>` +
+        '<h2>Outside</h2><p>OUTSIDEUNIQUE text that sits outside the article element but is real content.</p>',
+    })));
+    const chunks = chunkPage(page, CHUNK);
+    assert(chunks.some((c) => c.text.includes('OUTSIDEUNIQUE') && c.heading === 'Outside'),
+      JSON.stringify(chunks.map((c) => [c.heading, c.text.slice(0, 40)])));
+  });
+
+  /* ================= markdown on the upload path ================= */
+
+  const markdownPage = (body: string, title?: string) => extractPage('https://x.test/md', itemAsDocument(item({
+    id: 'md', url: 'https://x.test/md', format: 'markdown', body, ...(title ? { title } : {}),
+  })));
+
+  await t.test('upload: `# Title` becomes the page title of a markdown item without a title', () => {
+    // The UI renders `#` as `<h2>`, and the upload path used the same
+    // renderer: an untitled item never had an `<h1>` for `extractPage` to find.
+    const page = markdownPage('# Leave policy\n\n## Requesting\n\nRequest leave through the portal at least a week ahead.');
+    assert.equal(page.title, 'Leave policy');
+  });
+
+  await t.test('upload: ##### and ###### stay two heading levels', () => {
+    // Clamped to `h6`, the level-6 heading replaced its level-5 parent in the
+    // heading path instead of nesting under it.
+    const page = markdownPage('##### Parent\n\nParent text that is long enough to be kept.\n\n###### Child\n\nChild text that is long enough to be kept as well.');
+    const child = page.blocks.find((b) => b.text.startsWith('Child text'))!;
+    assert.deepEqual(child.headingPath.filter(Boolean), ['Parent', 'Child']);
+  });
+
+  await t.test('upload: an escaped pipe stays inside its table cell', () => {
+    // Splitting on every `|` made `a \| b` two cells and shifted each column
+    // after it under the wrong header.
+    const page = markdownPage('| Command | Effect |\n| --- | --- |\n| `ls \\| wc -l` | counts the entries |');
+    const table = page.blocks.find((b) => b.text.startsWith('| Command'))!.text;
+    assert.equal(table.split('\n')[2], '| ls \\| wc -l | counts the entries |');
+  });
+
+  await t.test('upload: inline HTML and entities in a markdown item become text, not literal markup', () => {
+    // `<br>` in a table cell is the common way to break a line there; escaped,
+    // it stood as "<br>" in the chunk, in FTS and in the embedding, and
+    // `&amp;` stayed "&amp;".
+    const page = markdownPage('## Status\n\n| Step | State |\n| --- | --- |\n| Build | Done<br>Tested |\n\n' +
+      'Tom &amp; Jerry wrote <b>this</b> &copy; 2026.');
+    const text = page.blocks.map((b) => b.text).join('\n');
+    assert(text.includes('| Build | Done Tested |'), text);
+    assert(text.includes('Tom & Jerry wrote this © 2026.'), text);
+    assert(!/<br>|<b>|&amp;/.test(text), text);
+    // A block tag stays text: it cannot restructure the item.
+    assert(markdownPage('A <div> in prose stays visible as text here.').blocks[0]!.text.includes('<div>'));
+  });
+
+  await t.test('renderMarkdown: the UI rendering of model output is unchanged by the upload option', () => {
+    // The upload differences are behind `{ upload: true }`; model output still
+    // gets escaped HTML, `#` as h2 and the plain pipe split.
+    assert.equal(renderMarkdown('# A'), '<h2>A</h2>');
+    assert.equal(renderMarkdown('###### A'), '<h6>A</h6>');
+    assert.equal(renderMarkdown('a<br>b &amp; c'), '<p>a&lt;br&gt;b &amp;amp; c</p>');
+    assert.equal(renderMarkdown('| a \\| b |\n| - |'), '<table><thead><tr><th>a \\</th><th>b</th></tr></thead><tbody></tbody></table>');
+    assert.equal(renderMarkdown('# A', 0, { upload: true }), '<h1>A</h1>');
+  });
+
+  /* ================= chunk.ts — deeplinks and the overlap ================= */
+
+  await t.test('chunk: a url that has a fragment gets the anchor instead of a second #', () => {
+    assert.equal(anchorUrl('https://x.test/p#top', 'req'), 'https://x.test/p#req');
+    assert.equal(anchorUrl('https://x.test/p', 'req'), 'https://x.test/p#req');
+    assert.equal(anchorUrl('https://x.test/p#top', null), 'https://x.test/p#top');
+    const page = extractPage('https://x.test/p#top', itemAsDocument(item({
+      id: 'f', url: 'https://x.test/p#top', format: 'html',
+      body: '<h2 id="req">Requirements</h2><p>Node 24 or newer is required to run the app.</p>',
+    })));
+    assert.equal(chunkPage(page, CHUNK)[0]!.anchorUrl, 'https://x.test/p#req');
+  });
+
+  await t.test('chunk: a heading id from HTML is percent-encoded in the deeplink', () => {
+    // Stored raw it was `#a b"<x>`: a space and markup inside a link.
+    assert.equal(anchorUrl('https://x.test/p', 'a b"<x>'), 'https://x.test/p#a%20b%22%3Cx%3E');
+    assert.equal(anchorUrl('https://x.test/p', 'comment-88530'), 'https://x.test/p#comment-88530');
+    assert.equal(anchorUrl('https://x.test/p', 'a:b/c?d=e'), 'https://x.test/p#a:b/c?d=e');
+    const page = extractPage('https://x.test/p', itemAsDocument(item({
+      id: 'e', url: 'https://x.test/p', format: 'html',
+      body: '<h2 id=\'a b"<x>\'>Odd</h2><p>A heading id with a space and markup characters in it.</p>',
+    })));
+    assert.equal(chunkPage(page, CHUNK)[0]!.anchorUrl, 'https://x.test/p#a%20b%22%3Cx%3E');
+  });
+
+  await t.test('chunk: the carried overlap counts toward targetChars', () => {
+    // Small blocks, then one block close to the limit: the overlap tail was put
+    // in front of it whole, and such a chunk came out at 1604 for 1400. Now the
+    // oldest part of the overlap goes, and what fits stays.
+    const cfg = { chunk: { targetChars: 1400, overlapChars: 200, minChars: 120 } } as unknown as AppConfig;
+    const blocks = [
+      ...Array.from({ length: 12 }, (_, i) => block(`Sentence ${i} `.padEnd(110, 'x'))),
+      block('y'.repeat(1250)),
+      block('z'.repeat(900)),
+    ];
+    const chunks = chunkPage({ url: 'https://x.test/o', title: 'T', description: '', language: null, blocks }, cfg);
+    assert(chunks.every((c) => c.text.length <= 1400), chunks.map((c) => c.text.length).join(','));
+    // The overlap still exists where it fits.
+    assert(chunks.some((c, i) => i > 0 && c.text.startsWith('Sentence')), chunks.map((c) => c.text.slice(0, 12)).join(' | '));
   });
 
   /* ================= extract.ts — a link inside a heading ================= */

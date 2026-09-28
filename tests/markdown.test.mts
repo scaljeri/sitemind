@@ -55,6 +55,20 @@ checkedTest('Renderer does not hang', async (check) => {
     );
   }
 
+  // The upload path's extra patterns run on content from outside, like the rest.
+  for (const [name, input] of [
+    ['unclosed inline tags', '<b '.repeat(20_000)],
+    ['a tag opener before a long attribute run', '<a ' + 'x'.repeat(200_000)],
+    ['ampersands without an entity', '&'.repeat(20_000) + '&amp'.repeat(20_000)],
+    ['a table row of escaped pipes', `| ${'\\|'.repeat(50_000)} |\n| - |\n| ${'a|'.repeat(50_000)}`],
+  ] as const) {
+    check(
+      `renderMarkdown with { upload: true } stays linear on ${name}`,
+      within(1000, () => renderMarkdown(input, 0, { upload: true })),
+      'ran longer than a second',
+    );
+  }
+
   check(
     'an indented heading really does become a heading',
     renderMarkdown('  ## Heading', 0).includes('<h3>Heading</h3>'),

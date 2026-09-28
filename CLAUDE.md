@@ -212,6 +212,26 @@ before it walks the tree. `squash` cleans them up again and `tableToMarkdown`
 turns them into spaces inside cells — remove either of those two and the tables
 break.
 
+**Extraction — no `.text()` at all, because it recurses.** It is domutils'
+`textContent`, one call per nesting level: `'<b>'.repeat(3000)` in a 9 KB body
+threw a `RangeError` that reached the uploader as an internal error, and
+because the worker's stack differs, the same item passed once it was padded
+past the off-thread threshold. `textOf()` is the same string from an explicit
+stack; the clone in the `li` branch is a `skip` callback now. `runExtractJob`
+turns any stack overflow that is left into an `ExtractionError`, so inline and
+worker always agree. Membership in the root and "inside a `<pre>`" are sets
+filled in one pass, not a walk to the root per element. What remains quadratic
+in depth is not ours: parse5's scope checks and css-select take ~12 s and
+~0.3 s per selector on 20,000 nested `<div>`s on the Pi.
+
+**Extraction — only `<head>` names the page.** `$('title')` read document-wide,
+so a `<title>` in an html body was glued onto the declared title and a body
+`og:title` beat it; the element itself stayed in the body as chunk text.
+`title`, `meta`, `link` and `base` are in `NOISE`. And the root candidates go
+through `innermost()`: a body with its own `<main>` inside the wrapper's made
+two, `main` stopped being a candidate, a lone `<article>` won, and the section
+beside it was dropped without a word.
+
 **Chunking — a heading is the proof that a section is real.** The noise
 threshold of 40 characters threw away `<h2>Plugins</h2><p>Not supported since
 3.0.</p>` (31 characters) in its entirety, while the heading is exactly the
@@ -270,7 +290,13 @@ you must not let slip:
 - `id` is **required**, just like `url` and `body`. It is the identity within
   the source; without it the URL would play that role, and then a renamed page
   produces a second row with the same content. The URL fallback is still in
-  `store.findPage()`, for rows from before this requirement.
+  `store.findPage()`, for rows from before this requirement. A number is "must
+  be a string", not "missing".
+- **A lone surrogate is refused, not repaired** (`malformedField()`), in `id`,
+  `url`, `title` and `body`. SQLite stores U+FFFD in its place, so the item
+  never matched what was sent and was processed on every run. Repairing with
+  `toWellFormed()` would make `a\ud800` and `a\ud801` the same id, and would
+  make the server's input fingerprint differ from the uploader's.
 
 - **`format` may be absent; then `detectFormat()` guesses it.** That guessing is
   deliberately asymmetric. Reading something as `html` when it is not silently
@@ -302,7 +328,13 @@ text` as plain text. What a
 
   `markdown` reuses `public/markdown.js` — the same renderer the UI uses for
   model output — instead of a second implementation that is going to drift away
-  from it. The `[2]` source chips there sit behind `sourceCount`, and that is 0
+  from it. The upload path passes `{ upload: true }`, and only there do three
+  things differ: `#` is `<h1>` (so an untitled item gets its title) and every
+  level keeps its number (the UI shifts by one and clamped `#####`/`######`
+  into one level), `\|` stays inside its table cell, inline tags (`<br>`,
+  `<b>`, `<a>`) and entities pass through to cheerio instead of standing as
+  literal text in chunks, FTS and embeddings. Block tags stay escaped. Model
+  output in the UI is rendered exactly as before; a test pins that. The `[2]` source chips there sit behind `sourceCount`, and that is 0
   here; so a comment that says "step [2]" does not become a link. Markdown has
   no id on a heading, and that is exactly what turns a citation of "somewhere in
   this ticket" into a link to *this* comment. Hence `## Comment — X
@@ -312,7 +344,12 @@ text` as plain text. What a
   may contain inline markup" below).
 - A `lastUpdated` that cannot be parsed is an **error** and does not silently
   become zero: zero is 1 January 1970 and pushes the item as far down as it can
-  go.
+  go. "Parsed" means `parseIsoDate()`: ISO-8601 date or date-time, four-digit
+  year, and **no zone means UTC** (`scripts/upload.js` follows the same rule).
+  `new Date()` read `"1"` as 2000-12-31, `"12345"` as the year 12345 and
+  `"Sep 7"` as 2001 — all finite, all wrong. A date more than a day ahead of the
+  server clock is refused too: it keeps the top recency weight until it
+  arrives. A number stays milliseconds.
 - One broken item is one `failed` in the result, not an aborted request. The
   provider sends thousands of items and has to know *which* ones dropped out.
 
@@ -1266,7 +1303,13 @@ overshot `targetChars` by the full length of the last block — measured 2851 at
 limit of 1400 — and undid the cutting work of `splitOversized`. On top of that,
 a table that does not fit in one chunk gets its header row plus separator row
 before *every* piece; without that, everything after the first piece is no
-longer a table and the model cannot see what column 3 means.
+longer a table and the model cannot see what column 3 means. The carried
+overlap counts towards the limit as well: its oldest blocks are dropped until
+the new block fits (it overshot by the whole overlap, measured 1604 at 1400).
+
+**The deeplink replaces a fragment, and encodes the id** (`anchorUrl()`).
+`https://x.test/p#top` became `…#top#req`, and an HTML id like `a b"<x>` was
+stored raw in the link.
 
 **`th` and `td` belong in `BLOCK_ELEMENTS`, and the descend branch looks at
 `pre,table,h1..h6`.** Otherwise a table inside an `li` or a `blockquote` went
