@@ -796,6 +796,34 @@ with 6–8 resets. Commits outside the group path (metadata, DELETE) ignore the
 hold; they only make a catch-up try again. When to do what is `nextCheckpoint()` in
 `src/checkpoint-policy.js`, a plain JS module so the worker needs no loader.
 
+**No checkpoint while the writer is in a burst.** Every checkpoint ends in
+an fsync, and on ext4 an fsync is a journal commit (data=ordered). For as long
+as that commit is under way the *main* thread's appends to the WAL wait in the
+kernel — `wait_transaction_locked`, `do_get_write_access`,
+`ext4_da_get_block_prep` in `/proc/<pid>/task/<tid>/wchan`. On the Pi's SD card
+(99 % full, 1–5 MB/s of random writes) one checkpoint took 2–21 s. Measured
+2026-09-28, 1000 Confluence items with an instant embed stub, a checkpoint
+every second: the main thread sat in `D` state 2–3.5 s of every run (wall
+11–12.7 s instead of 8.7–9.0 s), and in the bad runs 10–21 s (wall 18–26 s).
+That was the "random storage spike" of summed store times of 95–230 s. So
+`nextCheckpoint()` returns `none` while the writer committed within `quietMs`
+(1 s) and the WAL file is below `burstWalBytes` (256 MiB); after that the old
+rules apply. The card cannot write a burst's ~150 MiB (WAL plus database)
+within the burst anyway, so the copy has to happen afterwards, and waiting
+costs only WAL space. Durability is unchanged: `synchronous = NORMAL` never
+synced a commit, and the kernel still writes the WAL back on its own. The
+store raises slot 5 of the shared counters around every write transaction
+(`noteTransaction`): a writer stuck in the kernel commits nothing for
+seconds, and without the flag the worker read that as a pause and started
+its fsync right into the stall. What remains is not ours to fix: kernel
+writeback of the dirty WAL (dirty_expire, another process's `sync`) runs into
+the same card, and 8 MiB of writeback once took 10 s with the main thread
+blocked all along — seen in ~1 run in 5, old code and new alike. A card that
+full is slow at writing; an SSD or free space on the card is the fix there.
+The catch-up hold, busy_timeout lock waits (7 ms over a whole run), dirty
+throttling (peak Dirty 60–110 MiB, threshold > 200 MiB) and GC (0.5 s per
+run, longest pause 25 ms) were measured and were not it.
+
 The backstop is `checkpointMode()`: every 64 commits the store stats the WAL,
 and a worker without a heartbeat for 60 s, a worker that failed, or a WAL above
 512 MiB moves checkpointing back to the main thread (`wal_autocheckpoint =
@@ -892,9 +920,9 @@ Bytes written per item fell ~30 % (fewer WAL frames for the shared `meta` and
 index pages). Group commit alone (checkpoint still in the commit) kept the
 multi-second stalls; the checkpoint worker alone kept 1000 commits but lost the
 stalls — both are needed. One earlier 5000-item run showed a single 25 s
-transaction that did not come back in five more runs; with other agents writing
-to the same SD card, kernel dirty-page throttling of `write()` is the likely
-cause, but it is not proven. Inside a group every page still bumps the
+transaction that did not come back in five more runs; that is the SD card and
+the ext4 journal (see "No checkpoint while the writer is in a burst"), not
+dirty throttling. Inside a group every page still bumps the
 revision and marks its own page, so the search worker cannot tell the
 difference. The `(source, id)` lock is held around the `await`, so a DELETE of
 that item waits until the group committed. `Store.close()` writes the pending
@@ -1334,10 +1362,24 @@ replaced by plain walks over `.parent`/`.children`. Measured −30 to −46 % on
 4000-row table, 8000 flat paragraphs and nested sections, with byte-identical
 output on every page the suite extracts.
 
-**Extraction runs in a worker pool from 16 KiB up.** `src/extract-pool.ts`;
-the pure work is `runExtractJob()` in `src/extract-job.ts`, so inline and
-worker run the same function. A 1 MiB page blocked the event loop for 740 ms
-inline; through the pool the largest delay was 21 ms. Three things to keep:
+**Extraction runs in a worker pool from 16 KiB up, and always during a bulk
+upload.** `src/extract-pool.ts`; the pure work is `runExtractJob()` in
+`src/extract-job.ts`, so inline and worker run the same function. A 1 MiB page
+blocked the event loop for 740 ms inline; through the pool the largest delay
+was 21 ms. With more than one item being ingested (`trackIngest`), every job
+goes, whatever its size (`runsOffThread`): a first upload with a fast
+embedder had the main thread 87 % busy, a third of it inline extraction of the
+70–80 % of items below 16 KiB, with both workers idle 70–90 % of the time. A
+job of size 0 (an `html` item's document, which is concatenation) never goes.
+Four more things that follow from that: the pool has up to three workers
+(`poolSize`), an app with an upload token boots them at startup
+(`warmExtractPool`, a worker needs a few hundred ms for tsx and cheerio), each
+worker holds two jobs (`JOBS_PER_WORKER`: with one, a worker sat idle while
+the main thread was inside a 15–25 ms group commit and could not send the
+next), and an item the index has never seen renders and extracts in one round
+trip (the `item` job). A crash fails only the job that was running; the one
+waiting behind it in that worker goes back to the front of the queue.
+Three things to keep:
 an `ExtractionError` is serialized with a flag, because `instanceof` does not
 survive the boundary and `describeError` only shows that class to the
 uploader; a crashed worker fails its own item and is replaced, never the
@@ -1702,7 +1744,8 @@ in one of the two — two places that claim the same thing drift apart.
   the upload dominates); first upload of 1000 items 25.2 → 19.8 s (0.77, not
   slower). Requests on a rerun: 7–9 → 6.
 - The whole API request is limited to `maxUploadBytes` and 1000 items. The API
-  processes at most `uploadItemConcurrency` items per active request; the same
+  processes at most `uploadItemConcurrency` items (24; was 8 until 2026-09-29,
+  when the extraction pool stopped being the bottleneck) per active request; the same
   `(source,id)` still shares a lock with DELETE. Match results on ID, because
   with parallel work the completion order is not the input order.
 - `src/embed-batcher.ts` batches texts across item boundaries, at most 32 texts
@@ -1726,7 +1769,14 @@ in one of the two — two places that claim the same thing drift apart.
   socket beats a new connection).
 - Parsing embed responses was measured (32 × 1024 floats): `JSON.parse` plus
   `Float32Array.from` 3.4-5.2 ms per batch, a hand-written scanner straight into
-  `Float32Array` 6.2 ms. V8's native parser wins; do not replace it.
+  `Float32Array` 6.2 ms. V8's native parser wins; do not replace it. It does
+  run *after* the request gave its embed slot back (`embed-parse.ts`,
+  `postBytes`), and a document batch parses in the extraction pool, ahead of
+  the extraction jobs waiting there: 1.3–1.4 s of the main thread per 1000
+  items. Behind the extraction jobs it gained nothing (embed wait per item
+  22 → 120 ms). A body that is not JSON stays a `ModelError` without a status,
+  which the batcher retries, and the error classes survive the worker boundary
+  (`serializeError`). A question parses on the main thread: one vector.
 - `input_hash` is a separate, versioned transport fingerprint, alongside the
   existing content hash. Only the server computes the stored hash from a real
   upload. Checks are read-only and also compare URL, date and model. This keeps
@@ -1735,6 +1785,27 @@ in one of the two — two places that claim the same thing drift apart.
   and the heading context as part of the key. Force bypasses this.
 - `npm run benchmark:upload -- 200` measures the real script/API/SQLite pipeline
   with a model stub and temporary data. It says nothing about real GPU speed.
+
+## First upload of 2026-09-29
+
+Measured on the Pi 5 (4 cores, SD card 99 % full), 1000 items, defaults, 3
+paired runs per row in alternating order, load < 1.0 before each run, medians;
+"instant" is an embed stub that answers at once, "GPU-like" one of 15 ms +
+0.2 ms per text with 4 in parallel. HEAD = 98b86b5.
+
+| run | c3d5f76 | HEAD | now | now / HEAD |
+| --- | --- | --- | --- | --- |
+| Confluence, instant | 14.66 s | 8.60 s | 6.56 s | 0.76 |
+| Jira, instant | 13.26 s | 11.38 s | 7.65 s | 0.67 |
+| Confluence, GPU-like | | 9.57 s | 8.70 s | 0.91 |
+| Jira, GPU-like | | 11.34 s | 9.32 s | 0.82 |
+
+The clean Jira runs were 6.7–7.7 s; one run in six on each side still hit
+the SD card (see "No checkpoint while the writer is in a burst"). Where the
+time went before: the main thread was 87 % busy (a third of it inline
+extraction, a sixth the embed response parse, a fifth SQLite) while the
+extraction workers idled. Now it is SQLite and the HTTP work on the main
+thread, and three workers at about 55 %.
 
 ## Answer context of 2026-09-14
 

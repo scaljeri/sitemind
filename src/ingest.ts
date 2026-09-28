@@ -3,7 +3,7 @@ import type { Store } from './store.js';
 import { indexPage, isEmpty } from './indexer.js';
 import { resolveEmbedModel } from './provider.js';
 import { itemHash, inputHash, type UploadItem } from './upload.js';
-import { runJob } from './extract-pool.js';
+import { runJob, trackIngest } from './extract-pool.js';
 import { WorkQueue } from './work-queue.js';
 
 const locks = new WeakMap<Store, Map<string, { queue: WorkQueue; users: number }>>();
@@ -80,7 +80,8 @@ export function isUnchanged(
 /** The same decision for the API and for tests; metadata does not have to go through the model again. */
 export async function ingestItem(item: UploadItem, source: string, cfg: AppConfig, store: Store,
   force = false, signal?: AbortSignal) {
-  return withItemLock(store, source, item.id, () => ingestUnlocked(item, source, cfg, store, force, signal), signal);
+  return trackIngest(() =>
+    withItemLock(store, source, item.id, () => ingestUnlocked(item, source, cfg, store, force, signal), signal));
 }
 
 async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, store: Store,
@@ -95,6 +96,13 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   // Rendering a large markdown body is CPU work of its own; `runJob` moves it
   // off the main thread along with the extraction.
   let rendered: Promise<string> | null = null;
+  // An item the index has never seen gets extracted whatever its hash says, so
+  // rendering and extracting share one round trip to the pool: two of them per
+  // markdown item cost a first upload of 1000 Jira items ~0.5 s of queueing.
+  const freshStart = Date.now();
+  const fresh = known ? null : await runJob({ kind: 'item', item, chunk: cfg.chunk }, signal);
+  const freshMs = Date.now() - freshStart;
+  if (fresh) rendered = Promise.resolve(fresh.document);
   const document = () => (rendered ??= runJob({ kind: 'document', item }, signal));
   const hash = reuseHash ? known!.hash! : itemHash(item, await document());
   // A move can change both the derived title and relative links in the text.
@@ -114,9 +122,9 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
     }
   }
   const result = await indexPage({ url: item.url, html: await document(), sourceUpdated: item.lastUpdated,
-    contentHash: hash, inputHash: fingerprint, force, externalId: item.id }, source, cfg, store, signal);
+    contentHash: hash, inputHash: fingerprint, force, externalId: item.id, extracted: fresh?.extracted }, source, cfg, store, signal);
   if (isEmpty(result)) return { status: 'failed' as const, reason: 'no text left in "body" after extraction' };
   return { status: known ? 'updated' as const : 'new' as const, chunks: result.chunks,
-    timings: { extractMs: result.extractMs, embedMs: result.embedMs, storeMs: result.storeMs },
+    timings: { extractMs: result.extractMs + (fresh ? freshMs : 0), embedMs: result.embedMs, storeMs: result.storeMs },
     embeddedChunks: result.embeddedChunks, reusedChunks: result.reusedChunks };
 }

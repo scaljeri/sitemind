@@ -15,6 +15,13 @@ export interface CheckpointerOptions {
   truncateAboveBytes: number;
   /** WAL in use above this: catch up with the writer; see `nextCheckpoint`. */
   catchUpAboveBytes: number;
+  /**
+   * A writer that committed within this long is in a burst: no checkpoint
+   * until it pauses, or until the WAL file reaches `burstWalBytes`. See
+   * `nextCheckpoint`.
+   */
+  quietMs: number;
+  burstWalBytes: number;
   /** How long a catch-up may hold back the group commits. */
   holdMs: number;
   /** No heartbeat for this long: the worker is gone or hangs; see `checkpointMode`. */
@@ -29,6 +36,8 @@ export const CHECKPOINTER_DEFAULTS: CheckpointerOptions = {
   idleAfterMs: 10_000,
   truncateAboveBytes: 64 * 1024 * 1024,
   catchUpAboveBytes: 32 * 1024 * 1024,
+  quietMs: 1000,
+  burstWalBytes: 256 * 1024 * 1024,
   holdMs: 3000,
   staleMs: 60_000,
   hardLimitBytes: 512 * 1024 * 1024,
@@ -43,7 +52,7 @@ export class Checkpointer {
 
   constructor(private readonly dbPath: string, private readonly options: CheckpointerOptions,
     onFailure: (reason: string) => void) {
-    this.counters = new Int32Array(new SharedArrayBuffer(5 * 4));
+    this.counters = new Int32Array(new SharedArrayBuffer(6 * 4));
     this.beat = new BigInt64Array(new SharedArrayBuffer(8));
     Atomics.store(this.beat, 0, BigInt(Date.now()));
     this.worker = new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
@@ -56,6 +65,7 @@ export class Checkpointer {
         growthBytes: options.growthBytes, idleAfterMs: options.idleAfterMs,
         truncateAboveBytes: options.truncateAboveBytes,
         catchUpAboveBytes: options.catchUpAboveBytes, holdMs: options.holdMs,
+        quietMs: options.quietMs, burstWalBytes: options.burstWalBytes,
       },
     });
     // A checkpointer must never keep a process alive on its own.
@@ -75,6 +85,16 @@ export class Checkpointer {
   /** One more commit for the worker to pick up. */
   noteCommit(): void {
     Atomics.add(this.counters, 0, 1);
+  }
+
+  /**
+   * The store is inside a write transaction. A writer stuck in the kernel
+   * (see `nextCheckpoint`) commits nothing for seconds and would otherwise
+   * look like one that paused — the very moment a checkpoint's fsync hurts
+   * most.
+   */
+  noteTransaction(open: boolean): void {
+    Atomics.store(this.counters, 5, open ? 1 : 0);
   }
 
   /** Passive checkpoints the worker ran. */

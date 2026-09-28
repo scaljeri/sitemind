@@ -10,7 +10,8 @@
  * starts.
  */
 import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
-import { ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, postBytes, postDiscard, postStream, readJson } from './model.js';
+import { embeddingsFromBytes } from './embed-parse.js';
 
 /** The models this server serves. With vLLM that is exactly one. */
 export async function listModels(host: string): Promise<string[]> {
@@ -27,35 +28,12 @@ export async function embed(
   signal?: AbortSignal,
   turn?: LineTurn,
 ): Promise<Float32Array[]> {
-  const data = (await postJson(host, '/v1/embeddings', { model, input }, 'openai', { signal, turn })) as {
-    data?: { embedding?: number[]; index?: number }[];
-  };
-  const rows = data.data ?? [];
-  if (rows.length !== input.length) {
-    throw new ModelOutputError(
-      `The model server gave ${rows.length} embeddings for ${input.length} texts.`,
-      'Does this server actually serve an embedding model? A server that was started for generation has no /v1/embeddings.',
-    );
-  }
-  // The OpenAI shape is allowed to return them in arbitrary order; `index` is
-  // leading. Trusting the order silently couples the wrong vector to the wrong
-  // chunk, and that is invisible from the outside.
-  const vectors: Float32Array[] = new Array(input.length);
-  rows.forEach((row, i) => {
-    const at = row.index ?? i;
-    if (!Number.isInteger(at) || at < 0 || at >= input.length || vectors[at] || !row.embedding?.length || !row.embedding.every(Number.isFinite)) {
-      throw new ModelOutputError(`Embedding ${at} came back without a valid, unique vector.`);
-    }
-    vectors[at] = normalize(Float32Array.from(row.embedding));
-  });
-  // The same check as on the Ollama side. It was missing here, while the embed
-  // batcher bundles texts across item boundaries: a batch with deviating
-  // dimensions can then end up spread over two documents and look consistent
-  // per document, after which the check in `indexPage` sees nothing.
-  if (vectors.some((v) => v.length !== vectors[0]!.length)) {
-    throw new ModelOutputError('The model server gave vectors with different dimensions within one batch.');
-  }
-  return vectors;
+  return embeddingsFromBytes('openai', await embedBytes(host, model, input, signal, turn), input.length);
+}
+
+/** The raw response of `embed`; `embeddingsFromBytes` makes vectors of it, on this thread or in the extraction pool. */
+export function embedBytes(host: string, model: string, input: string[], signal?: AbortSignal, turn?: LineTurn): Promise<Uint8Array> {
+  return postBytes(host, '/v1/embeddings', { model, input }, 'openai', { signal, turn });
 }
 
 /** The smallest possible chat call: proves that chatting works. */

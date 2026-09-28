@@ -15,11 +15,12 @@ import { statSync } from 'node:fs';
 import { nextCheckpoint } from './checkpoint-policy.js';
 
 const {
-  dbPath, shared, heartbeat, intervalMs, pollMs, growthBytes, idleAfterMs, truncateAboveBytes, catchUpAboveBytes, holdMs,
+  dbPath, shared, heartbeat, intervalMs, pollMs, growthBytes, idleAfterMs, truncateAboveBytes, catchUpAboveBytes, holdMs, quietMs, burstWalBytes,
 } = workerData;
 // Slots: 0 commits (the store counts up), 1 checkpoints done, 2 catch-ups and
 // truncates done, 3 closed (set by us, waited on by the store), 4 hold (set by
-// us while catching up; the store defers its group commits while it is 1).
+// us while catching up; the store defers its group commits while it is 1),
+// 5 in a transaction (set by the store around every write transaction).
 const counters = new Int32Array(shared);
 const beat = new BigInt64Array(heartbeat);
 const db = new DatabaseSync(dbPath);
@@ -104,11 +105,13 @@ const timer = setInterval(() => {
   Atomics.store(beat, 0, BigInt(now));
   const commits = Atomics.load(counters, 0);
   if (commits !== seen) { seen = commits; dirty = true; lastCommitAt = now; }
+  // A transaction that is still open is a writer at work, not a pause.
+  if (Atomics.load(counters, 5) === 1) lastCommitAt = now;
   const walBytes = walSize();
   const action = nextCheckpoint({
     dirty, sinceCheckpointMs: now - lastCheckpointAt, intervalMs, walBytes, walBytesAtCheckpoint: walAtCheckpoint,
     growthBytes, idleMs: now - lastCommitAt, idleAfterMs, lastComplete, truncateAboveBytes,
-    walUsedBytes, catchUpAboveBytes,
+    walUsedBytes, catchUpAboveBytes, quietMs, burstWalBytes,
   });
   if (action === 'none') return;
   try {

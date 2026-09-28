@@ -28,12 +28,17 @@ import {
 export const OFF_THREAD_CHARS = 16 * 1024;
 
 /**
- * At most two workers, and always one core left for the main thread: the
+ * At most three workers, and always one core left for the main thread: the
  * whole point is that the event loop keeps answering, and the embedding
- * requests, SQLite and the search worker need a core as well.
+ * requests, SQLite and the search worker need a core as well. Three, not two,
+ * since a bulk upload sends every item here (`runsOffThread`): on the Pi 5's
+ * four cores two workers were the bottleneck of a first upload with a fast
+ * embedder (1000 Confluence items 7.8 → 7.5 s, Jira 8.0 → 7.6 s, medians of
+ * two). With a CPU embedder on the same machine items arrive slowly and the
+ * workers mostly sleep.
  */
 export function poolSize(cores: number): number {
-  return Math.max(1, Math.min(2, cores - 1));
+  return Math.max(1, Math.min(3, cores - 1));
 }
 
 /**
@@ -57,11 +62,21 @@ type Task = {
   settled: boolean;
 };
 
-type Slot = { worker: Worker; task: Task | null; id: number };
+/** A worker and the tasks sent to it, oldest (the one running) first. */
+type Slot = { worker: Worker; sent: { id: number; task: Task }[] };
+
+/**
+ * Jobs a worker holds at once: the one it runs plus one waiting in its port.
+ * With one, a worker that finished sat idle until the main thread came round
+ * to its answer and sent the next job — and during a bulk upload the main
+ * thread is often inside a group commit for 15–25 ms. Measured on the Pi 5
+ * with 1000 Jira items: workers 55 % busy, main thread 76 %, and 140 ms per
+ * item waiting for extraction.
+ */
+export const JOBS_PER_WORKER = 2;
 
 export class ExtractPool {
-  private idle: Slot[] = [];
-  private busy = new Set<Slot>();
+  private slots: Slot[] = [];
   private queue: Task[] = [];
   private sequence = 0;
   private closed = false;
@@ -82,7 +97,14 @@ export class ExtractPool {
         task.onAbort = () => this.cancel(task);
         signal.addEventListener('abort', task.onAbort, { once: true });
       }
-      this.queue.push(task);
+      // An embed response jumps the extraction jobs: it is a few
+      // milliseconds of work, and a batch of vectors that waits here holds
+      // up every item it belongs to. In order among themselves.
+      if (job.kind === 'embeddings') {
+        let at = 0;
+        while (at < this.queue.length && this.queue[at]!.job.kind === 'embeddings') at++;
+        this.queue.splice(at, 0, task);
+      } else this.queue.push(task);
       this.pump();
     });
   }
@@ -90,13 +112,10 @@ export class ExtractPool {
   async close(): Promise<void> {
     this.closed = true;
     for (const task of this.queue.splice(0)) this.settle(task, () => task.reject(new Error('The extraction pool is closed.')));
-    const slots = [...this.idle, ...this.busy];
-    this.idle = [];
-    this.busy.clear();
+    const slots = this.slots;
+    this.slots = [];
     for (const slot of slots) {
-      const task = slot.task;
-      slot.task = null;
-      if (task) this.settle(task, () => task.reject(new Error('The extraction pool is closed.')));
+      for (const { task } of slot.sent.splice(0)) this.settle(task, () => task.reject(new Error('The extraction pool is closed.')));
     }
     await Promise.all(slots.map((slot) => slot.worker.terminate()));
   }
@@ -109,10 +128,10 @@ export class ExtractPool {
   }
 
   /**
-   * A waiting job is dropped. A running one cannot be interrupted — cheerio
-   * works synchronously — so the caller is released now and the answer is
-   * thrown away when it arrives; the size limits in `extractPage` bound how
-   * long that takes.
+   * A waiting job is dropped. One already sent cannot be interrupted —
+   * cheerio works synchronously — so the caller is released now and the
+   * answer is thrown away when it arrives; the size limits in `extractPage`
+   * bound how long that takes.
    */
   private cancel(task: Task): void {
     const at = this.queue.indexOf(task);
@@ -120,73 +139,118 @@ export class ExtractPool {
     this.settle(task, () => task.reject(task.signal!.reason));
   }
 
+  /**
+   * Starts every worker now instead of on the first job. A worker loads tsx,
+   * cheerio and the renderer before it can take a job — a few hundred
+   * milliseconds on a Pi — and a bulk upload hands every item to the pool
+   * (`runsOffThread`), so the first second of an upload used to wait for
+   * workers that were still booting.
+   */
+  warm(): void {
+    while (!this.closed && this.slots.length < this.size) this.slots.push(this.spawn());
+  }
+
   private pump(): void {
     while (this.queue.length && !this.closed) {
-      let slot = this.idle.pop();
-      if (!slot) {
-        if (this.busy.size >= this.size) return;
-        slot = this.spawn();
-      }
+      let slot = pickSlot(this.slots.map((s) => s.sent.length), this.size, JOBS_PER_WORKER);
+      if (slot === null) return;
+      if (slot === this.slots.length) this.slots.push(this.spawn());
+      const chosen = this.slots[slot]!;
       const task = this.queue.shift()!;
-      slot.task = task;
-      slot.id = ++this.sequence;
-      this.busy.add(slot);
-      slot.worker.ref();
-      slot.worker.postMessage({ id: slot.id, job: task.job });
+      const id = ++this.sequence;
+      chosen.sent.push({ id, task });
+      chosen.worker.ref();
+      // The response bytes of an embed job move to the worker; nobody on
+      // this side reads them again.
+      const job = task.job;
+      const whole = job.kind === 'embeddings' && job.bytes.byteOffset === 0 && job.bytes.byteLength === job.bytes.buffer.byteLength;
+      chosen.worker.postMessage({ id, job }, whole ? [job.bytes.buffer as ArrayBuffer] : []);
     }
   }
 
   private spawn(): Slot {
     const worker = new Worker(this.workerUrl);
-    const slot: Slot = { worker, task: null, id: 0 };
+    const slot: Slot = { worker, sent: [] };
     worker.on('message', ({ id, value, error }: { id: number; value?: unknown; error?: SerializedError }) => {
-      const task = slot.task;
-      if (!task || id !== slot.id) return;
-      slot.task = null;
+      // The worker answers in the order it was sent.
+      if (slot.sent[0]?.id !== id) return;
+      const { task } = slot.sent.shift()!;
       this.settle(task, () => (error ? task.reject(deserializeError(error)) : task.resolve(value)));
-      this.busy.delete(slot);
-      this.idle.push(slot);
-      // An idle worker must not keep the process alive; a busy one must,
-      // or a script awaiting its answer could exit underneath it.
-      worker.unref();
+      if (!slot.sent.length) worker.unref();
       this.pump();
     });
     // One crash, one replacement: Node emits `'error'` *and* `'exit'` for the
     // same crash (see the same latch in `search-worker-client.ts`). The item
-    // that was running fails; the process and the other items carry on, and
-    // the next job gets a fresh worker from `pump()`.
+    // that was running fails; the jobs waiting behind it in that worker never
+    // started and go back to the front of the queue. The process and the other
+    // items carry on, and the next job gets a fresh worker from `pump()`.
     let handled = false;
     const crash = (reason: string) => {
       if (handled) return;
       handled = true;
       void worker.terminate();
-      this.busy.delete(slot);
-      const at = this.idle.indexOf(slot);
-      if (at !== -1) this.idle.splice(at, 1);
+      const at = this.slots.indexOf(slot);
+      if (at !== -1) this.slots.splice(at, 1);
       if (this.closed) return;
       this.crashes++;
-      const task = slot.task;
-      slot.task = null;
-      if (task) this.settle(task, () => task.reject(crashError(reason)));
+      const [running, ...waiting] = slot.sent.splice(0);
+      if (running) this.settle(running.task, () => running.task.reject(crashError(reason)));
+      this.queue.unshift(...waiting.map((w) => w.task).filter((t) => !t.settled));
       this.pump();
     };
     worker.on('error', (err: unknown) => crash(err instanceof Error ? err.message : String(err)));
     worker.on('exit', (code) => crash(`exit ${code}`));
+    // An idle worker must not keep the process alive; a busy one must, or a
+    // script awaiting its answer could exit underneath it. After the
+    // listeners: adding the 'message' one refs the worker again, and a warmed
+    // pool (`warm`) then kept every test process alive.
+    worker.unref();
     return slot;
   }
 }
 
+/**
+ * Which worker gets the next job: the index of the least loaded one below
+ * `depth`, `loads.length` for a new worker (when every existing one is busy
+ * and the pool is not full yet), or `null` when all are at `depth`. An idle
+ * worker always goes first, then a new one, and only then a second job for a
+ * busy one — a job queued behind another waits, a new worker does not.
+ */
+export function pickSlot(loads: number[], size: number, depth: number): number | null {
+  let best = -1;
+  for (let i = 0; i < loads.length; i++) if (loads[i]! < depth && (best === -1 || loads[i]! < loads[best]!)) best = i;
+  if (best !== -1 && loads[best] === 0) return best;
+  if (loads.length < size) return loads.length;
+  return best === -1 ? null : best;
+}
+
 let shared: ExtractPool | null = null;
 
+/** Starts the shared pool's workers ahead of the first upload; see `ExtractPool.warm`. */
+export function warmExtractPool(): void {
+  shared ??= new ExtractPool();
+  shared.warm();
+}
+
+/** Items being ingested right now, across requests; see `runsOffThread`. */
+let ingesting = 0;
+
+/** Counts `work` as one item being ingested while it runs. */
+export async function trackIngest<T>(work: () => Promise<T>): Promise<T> {
+  ingesting++;
+  try { return await work(); } finally { ingesting--; }
+}
+
 /**
- * Runs a job inline when it is small and in the shared pool otherwise; see
- * `runsOffThread`. The pool is created on first use, so a process that never
- * sees a large item never starts a worker.
+ * Runs a job inline when it is small and nothing else is being ingested, and
+ * in the shared pool otherwise; see `runsOffThread`. The pool is created on
+ * first use, so a process that never sees a large item or a bulk upload never
+ * starts a worker.
  */
 export async function runJob<J extends ExtractJob>(job: J, signal?: AbortSignal,
   threshold = OFF_THREAD_CHARS): Promise<ExtractResult<J>> {
   signal?.throwIfAborted();
-  if (!runsOffThread(jobSize(job), threshold)) return runExtractJob(job);
+  if (!runsOffThread(jobSize(job), threshold, ingesting)) return runExtractJob(job);
   shared ??= new ExtractPool();
   return shared.run(job, signal);
 }

@@ -14,6 +14,7 @@ import { errorHelpers, type AppContext } from './routes/context.js';
 import { machineRoutes } from './routes/machine.js';
 import { statusRoutes } from './routes/status.js';
 import { askRoutes } from './routes/ask.js';
+import { warmExtractPool } from './extract-pool.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -58,6 +59,9 @@ export async function createApp(
   // reserves `vectorCacheMiB` twice — and that is exactly the miscalculation
   // you do not want to make when setting a memory limit.
   const store = new Store(cfg.dbPath);
+  // An app that accepts uploads boots its extraction workers now, not in the
+  // first second of the first upload; see `ExtractPool.warm`.
+  if (accessToken) warmExtractPool();
   // Again on every startup, before the first request: a title you adjust in the
   // config should take effect immediately.
   store.setSources(cfg.sources);

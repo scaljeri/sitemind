@@ -1,6 +1,7 @@
 import type { AppConfig } from './config.js';
 import { embeddableText } from './chunk.js';
 import { runJob } from './extract-pool.js';
+import type { ExtractedChunks } from './extract-job.js';
 import { resolveEmbedModel } from './provider.js';
 import { ModelOutputError } from './model.js';
 import { embedDocuments } from './embed-batcher.js';
@@ -91,6 +92,8 @@ export async function indexPage(
     force?: boolean;
     /** The id the source gives this item; the identity within that source. */
     externalId?: string | null;
+    /** `html` already extracted and chunked (the `item` job in `ingest.ts`). */
+    extracted?: ExtractedChunks;
   },
   source: string,
   cfg: AppConfig,
@@ -100,7 +103,7 @@ export async function indexPage(
   signal?.throwIfAborted();
   const start = Date.now();
   // Off the main thread when the page is large; see `extract-pool.ts`.
-  const { page: extracted, chunks } = await runJob(
+  const { page: extracted, chunks } = page.extracted ?? await runJob(
     { kind: 'chunks', url: page.url, html: page.html, chunk: cfg.chunk }, signal);
 
   if (!chunks.length) {

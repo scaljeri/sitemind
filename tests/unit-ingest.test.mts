@@ -10,6 +10,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,13 +19,15 @@ import { pathToFileURL } from 'node:url';
 import { detectFormat, applyHeadingAnchors, splitHeadingAnchor, itemAsDocument, type UploadItem } from '../src/upload.js';
 import * as cheerio from 'cheerio';
 import { extractPage, ExtractionError, textOf } from '../src/extract.js';
-import { ExtractPool, crashError, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
+import { ExtractPool, crashError, pickSlot, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
 import { asExtractionError, jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
 import { BATCH_WAIT_MS, flushDelayMs, embedDocuments, embedQuestion } from '../src/embed-batcher.js';
 import { loadConfig } from '../src/config.js';
 import { indexPage } from '../src/indexer.js';
 import { Store } from '../src/store.js';
 import { listen, close } from './helpers.mjs';
+import { embeddingsFromBytes } from '../src/embed-parse.js';
+import { ModelError, ModelOutputError } from '../src/model.js';
 
 const N = 200_000;
 
@@ -163,6 +167,10 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
     await t.test('runsOffThread: only inputs from the threshold up leave the main thread', () => {
       assert.equal(runsOffThread(OFF_THREAD_CHARS - 1, OFF_THREAD_CHARS), false);
       assert.equal(runsOffThread(OFF_THREAD_CHARS, OFF_THREAD_CHARS), true);
+      // A bulk upload: the main thread is the bottleneck, so every job goes.
+      assert.equal(runsOffThread(10, OFF_THREAD_CHARS, 1), false, 'a lone item stays inline');
+      assert.equal(runsOffThread(10, OFF_THREAD_CHARS, 2), true, 'two items at once: off the main thread');
+      assert.equal(runsOffThread(0, OFF_THREAD_CHARS, 2), false, 'concatenating an html document is no job for a worker');
       const item = (format: UploadItem['format']) => ({ url: 'https://x', id: 'x', body: 'b'.repeat(100), format } as UploadItem);
       // Rendering `html` is concatenation, never worth a round trip.
       assert.equal(jobSize({ kind: 'document', item: item('html') }), 0);
@@ -170,8 +178,8 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
       assert.equal(jobSize({ kind: 'chunks', url: 'https://x', html: 'abc', chunk }), 3);
     });
 
-    await t.test('poolSize: at most two workers, and one core stays free', () => {
-      assert.deepEqual([1, 2, 3, 4, 16].map(poolSize), [1, 1, 2, 2, 2]);
+    await t.test('poolSize: at most three workers, and one core stays free', () => {
+      assert.deepEqual([1, 2, 3, 4, 16].map(poolSize), [1, 1, 2, 3, 3]);
     });
 
     await t.test('An ExtractionError survives the worker boundary; other errors stay internal', () => {
@@ -191,6 +199,12 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
         assert.deepEqual(await pool.run(job), runExtractJob(job));
         const item = { url: 'https://x.test', id: 'x', body: '## Title {#t}\n\ntext', format: 'markdown' } as UploadItem;
         assert.equal(await pool.run({ kind: 'document', item }), itemAsDocument(item));
+        // A never-seen item renders and extracts in one round trip, to exactly
+        // what the two separate jobs give.
+        const both = { kind: 'item' as const, item, chunk };
+        const separate = { document: itemAsDocument(item), extracted: runExtractJob({ kind: 'chunks', url: item.url, html: itemAsDocument(item), chunk }) };
+        assert.deepEqual(runExtractJob(both), separate);
+        assert.deepEqual(await pool.run(both), separate);
         const huge = `<table>${'<tr><td>x</td></tr>'.repeat(10_001)}</table>`;
         await assert.rejects(pool.run({ kind: 'chunks', url: 'https://x.test', html: huge, chunk }), ExtractionError);
         // `runJob` also takes the pool path for a large input.
@@ -204,6 +218,78 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
         const inline = runExtractJob(deep);
         assert.equal(inline.chunks.length, 1);
         assert.deepEqual(await pool.run(deep), inline);
+      } finally { await pool.close(); }
+    });
+
+    await t.test('embeddingsFromBytes: index decides the order, vectors are unit length, a broken answer is a ModelOutputError', () => {
+      // The parse left the embed slot (see `embed-parse.ts`); what it returns
+      // must be exactly what `openai.embed` and `ollama.embed` returned before.
+      const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+      const openai = embeddingsFromBytes('openai', enc({ data: [{ index: 1, embedding: [3, 4, 0] }, { index: 0, embedding: [0, 0, 2] }] }), 2);
+      assert.deepEqual(openai.map((v) => [...v]), [[0, 0, 1], [0.6000000238418579, 0.800000011920929, 0]]);
+      assert.deepEqual(embeddingsFromBytes('ollama', enc({ embeddings: [[1, 0], [0, 2]] }), 2).map((v) => [...v]), [[1, 0], [0, 1]]);
+      for (const [format, body, count] of [
+        ['openai', enc({ data: [{ index: 0, embedding: [1] }] }), 2],
+        ['openai', enc({ data: [{ index: 0, embedding: [1, null] }] }), 1],
+        ['openai', enc({ data: [{ index: 0, embedding: [1] }, { index: 0, embedding: [1] }] }), 2],
+        ['openai', enc({ data: [{ index: 0, embedding: [1] }, { index: 1, embedding: [1, 2] }] }), 2],
+        ['ollama', enc({ embeddings: [[1], [1, 2]] }), 2],
+      ] as const) assert.throws(() => embeddingsFromBytes(format, body, count), ModelOutputError);
+      // A garbled body is a read error the batcher retries, as it was when
+      // `readJson` parsed it — not the server's answer being wrong.
+      assert.throws(() => embeddingsFromBytes('openai', new TextEncoder().encode('{"data": ['), 1),
+        (err: Error) => err instanceof ModelError && !(err instanceof ModelOutputError) && (err as ModelError).status === null);
+      for (const err of [new ModelOutputError('bad', 'hint'), new ModelError('cut', undefined, null, true)]) {
+        const back = deserializeError(serializeError(err)) as ModelError;
+        assert.equal(back.constructor, err.constructor, 'the class survives the worker boundary');
+        assert.deepEqual([back.message, back.hint, back.status, back.timedOut], [err.message, err.hint, err.status, err.timedOut]);
+      }
+    });
+
+    await t.test('Embed responses parse to the same vectors in the pool, ahead of waiting extraction jobs', async () => {
+      // During a bulk upload the parse leaves the main thread; the vectors
+      // must not change on the way, a broken answer must stay the server's
+      // fault, and a batch of vectors must not wait behind extraction.
+      const pool = new ExtractPool(1);
+      try {
+        const bytes = () => new TextEncoder().encode(JSON.stringify({ data: [{ index: 1, embedding: [3, 4, 0] }, { index: 0, embedding: [0, 0, 2] }] }));
+        assert.deepEqual(await pool.run({ kind: 'embeddings', format: 'openai', bytes: bytes(), count: 2 }),
+          embeddingsFromBytes('openai', bytes(), 2));
+        await assert.rejects(pool.run({ kind: 'embeddings', format: 'openai', bytes: bytes(), count: 3 }), ModelOutputError);
+        const html = '<main>' + '<p>Paragraph with enough words to be kept as a chunk of its own.</p>'.repeat(400) + '</main>';
+        const order: string[] = [];
+        const chunks = (n: number) => pool.run({ kind: 'chunks', url: `https://x.test/${n}`, html, chunk }).then(() => order.push(`chunks ${n}`));
+        // One worker holds two jobs (`JOBS_PER_WORKER`): 1 and 2 are sent, 3 waits here.
+        const first = [chunks(1), chunks(2), chunks(3)];
+        const vectors = pool.run({ kind: 'embeddings', format: 'openai', bytes: bytes(), count: 2 }).then(() => order.push('vectors'));
+        await Promise.all([...first, vectors]);
+        assert.deepEqual(order, ['chunks 1', 'chunks 2', 'vectors', 'chunks 3'], 'the vectors overtook the waiting extraction');
+      } finally { await pool.close(); }
+    });
+
+    await t.test('A warmed pool does not keep the process alive', async () => {
+      // `worker.on('message')` refs the worker again; unref'd before it, the
+      // warm pool of every app with an upload token held its test process
+      // open for good.
+      const script = `import { warmExtractPool } from ${JSON.stringify(new URL('../src/extract-pool.ts', import.meta.url).href)};
+warmExtractPool(); console.log('warmed');`;
+      const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+        { timeout: 20_000 });
+      assert.equal(stdout.trim(), 'warmed');
+    });
+
+    await t.test('ExtractPool.warm: every worker boots before the first job, and none beyond the size', async () => {
+      // A bulk upload sends every item to the pool; workers that boot on the
+      // first job made the first second of an upload wait for tsx and cheerio.
+      const pool = new ExtractPool(2);
+      try {
+        pool.warm();
+        pool.warm();
+        assert.equal(pool['slots'].length, 2);
+        const job = { kind: 'chunks' as const, url: 'https://x.test/w', chunk,
+          html: '<main><h2>Warm</h2><p>A paragraph that is long enough to be kept as a chunk.</p></main>' };
+        assert.deepEqual(await pool.run(job), runExtractJob(job));
+        assert.equal(pool['slots'].length, 2, 'the warm workers took the job; nothing extra spawned');
       } finally { await pool.close(); }
     });
 
@@ -232,6 +318,26 @@ parentPort.on('message', ({ id, job }) => {
       } finally { await pool.close(); }
     });
 
+    await t.test('pickSlot: an idle worker first, then a new one, then a second job for the least busy', () => {
+      assert.equal(pickSlot([], 2, 2), 0, 'no worker yet: start one');
+      assert.equal(pickSlot([1, 0], 2, 2), 1, 'an idle worker');
+      assert.equal(pickSlot([1], 2, 2), 1, 'all busy, pool not full: a new worker');
+      assert.equal(pickSlot([1, 2], 2, 2), 0, 'pool full: queue behind the least busy');
+      assert.equal(pickSlot([2, 2], 2, 2), null, 'every worker holds its maximum');
+      assert.equal(pickSlot([1], 1, 1), null, 'one job per worker is the old pool');
+    });
+
+    await t.test('A crash fails only the running job; the jobs queued behind it in that worker run elsewhere', async () => {
+      const pool = new ExtractPool(1, pathToFileURL(fakeWorker));
+      try {
+        await pool.run(fake('warm'));
+        // Both land in the same worker: 'crash' runs, 'behind' waits in its port.
+        const results = await Promise.allSettled([pool.run(fake('crash')), pool.run(fake('behind'))]);
+        assert.equal(results[0].status, 'rejected');
+        assert.deepEqual(results[1], { status: 'fulfilled', value: 'behind' });
+      } finally { await pool.close(); }
+    });
+
     await t.test('Cancelling releases the caller at once, waiting or running', async () => {
       const pool = new ExtractPool(1, pathToFileURL(fakeWorker));
       try {
@@ -247,7 +353,8 @@ parentPort.on('message', ({ id, job }) => {
         running.abort(new Error('stop'));
         await assert.rejects(first, /stop/);
         assert(performance.now() - start < 300, 'the running job held the caller');
-        // The dropped job never ran and the slot came back for the next one.
+        // A dropped job's answer, if it was already sent, is thrown away; the
+        // next job still gets its own.
         assert.equal(await third, 'third');
         await assert.rejects(pool.run(fake('x'), AbortSignal.abort(new Error('early'))), /early/);
       } finally { await pool.close(); }
