@@ -249,7 +249,7 @@ IDs.
     "maxUploadBytes": 8388608,
     "questionConcurrency": 2,
     "uploadConcurrency": 4,
-    "uploadItemConcurrency": 8,
+    "uploadItemConcurrency": 24,
     "embedConcurrency": 2,
     "embedBatchSize": 32,
     "embedBatchBytes": 131072,
@@ -287,8 +287,11 @@ IDs.
   `questionConcurrency` bounds searches (site, `/api/search`, MCP) and, as a
   separate queue, streaming answers: a long answer no longer blocks a search.
   Changes to the same item are always serialized.
-- `uploadItemConcurrency`: maximum active items per upload request (8 by default).
-  With four active requests that means at most 32 items being processed at once.
+- `uploadItemConcurrency`: maximum active items per upload request (24 by
+  default). With four active requests that means at most 96 items being
+  processed at once. Their embeddings still share `embedConcurrency` requests;
+  the rest is extraction and storage, which a fast embedder leaves as the
+  bottleneck.
 - `embedBatchSize` and `embedBatchBytes`: at most 32 texts and 128 KiB of UTF-8
   text per document embedding request. A single larger text goes on its own; a
   model that rejects a batch with 400/413/422 is retried with smaller batches.

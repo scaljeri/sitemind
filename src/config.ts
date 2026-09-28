@@ -230,7 +230,7 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
   // weighting off and get exactly the old ordering back.
   search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.15, recencyHalfLifeDays: 180 },
   server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024,
-    questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 8,
+    questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 24,
     embedConcurrency: 2, embedBatchSize: 32, embedBatchBytes: 131072, maxQueuedRequests: 16 },
   answerLanguage: 'auto',
   dbPath: 'data/index.db',

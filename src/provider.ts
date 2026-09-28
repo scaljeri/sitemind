@@ -13,6 +13,8 @@ import { HostLine, ModelError, ModelOutputError, isCompleteFinish, unreachableHi
 import * as ollama from './ollama.js';
 import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
+import { runJob } from './extract-pool.js';
+import { embeddingsFromBytes } from './embed-parse.js';
 import { IncompleteAnswerError } from './model.js';
 
 export type { ChatMessage } from './model.js';
@@ -368,17 +370,17 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
     queue = new WorkQueue(cfg.server.embedConcurrency, cfg.server.maxQueuedRequests);
     embedQueues.set(ep, queue);
   }
-  return queue.run(async () => {
+  const bytes = await queue.run(async () => {
     // The deadline measures whether the host makes progress, not how long
     // this request queued behind our others there; see `HostLine`.
     const turn = embedLine(ep.host).enter();
     let answered = false;
     try {
-      const vectors = await (protocol === 'ollama'
-        ? ollama.embed(ep.host, ep.model, input, ep.keepAlive, signal, turn)
-        : openai.embed(ep.host, ep.model, input, signal, turn));
+      const body = await (protocol === 'ollama'
+        ? ollama.embedBytes(ep.host, ep.model, input, ep.keepAlive, signal, turn)
+        : openai.embedBytes(ep.host, ep.model, input, signal, turn));
       answered = true;
-      return vectors;
+      return body;
     } catch (err) {
       answered = err instanceof ModelOutputError || (err instanceof ModelError && err.status !== null);
       throw err;
@@ -386,6 +388,12 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
       turn.leave(answered);
     }
   }, signal, priority);
+  // Parsed after the slot is free, so the server can start on the next batch
+  // meanwhile. Document batches may go to the extraction pool (`runJob`
+  // decides), where they jump the extraction jobs; a question stays on this
+  // thread — it is one vector. See `embed-parse.ts`.
+  const job = { kind: 'embeddings' as const, format: protocol, bytes, count: input.length };
+  return priority > 0 ? runJob(job, signal) : embeddingsFromBytes(protocol, bytes, input.length);
 }
 
 /* ---------------- chatting ---------------- */

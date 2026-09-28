@@ -4,7 +4,8 @@
  * for it is decided by `provider.ts`.
  */
 import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
-import { ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
+import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, postBytes, postDiscard, postStream, readJson } from './model.js';
+import { embeddingsFromBytes } from './embed-parse.js';
 
 export interface OllamaModel {
   name: string;
@@ -57,18 +58,13 @@ export async function embed(
   signal?: AbortSignal,
   turn?: LineTurn,
 ): Promise<Float32Array[]> {
-  const data = (await postJson(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama',
-    { signal, turn })) as {
-    embeddings?: number[][];
-  };
-  const vectors = data.embeddings ?? [];
-  if (vectors.length !== input.length) {
-    throw new ModelOutputError(`Ollama gave ${vectors.length} embeddings for ${input.length} texts.`);
-  }
-  if (vectors.some((v) => !v.length || !v.every(Number.isFinite) || v.length !== vectors[0]!.length)) {
-    throw new ModelOutputError('Ollama gave invalid embedding vectors.');
-  }
-  return vectors.map((v) => normalize(Float32Array.from(v)));
+  return embeddingsFromBytes('ollama', await embedBytes(host, model, input, keepAlive, signal, turn), input.length);
+}
+
+/** The raw response of `embed`; `embeddingsFromBytes` makes vectors of it, on this thread or in the extraction pool. */
+export function embedBytes(host: string, model: string, input: string[], keepAlive: string | number,
+  signal?: AbortSignal, turn?: LineTurn): Promise<Uint8Array> {
+  return postBytes(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama', { signal, turn });
 }
 
 /**

@@ -688,18 +688,25 @@ export class Store {
     if (this.inGroup) return work();
     // IMMEDIATE grabs the write lock right away: otherwise SQLite only discovers
     // the conflict at the first write and upgrading is no longer possible.
-    this.db.exec('BEGIN IMMEDIATE');
+    // The checkpoint worker must not take a writer stuck inside a transaction
+    // (in the kernel, on a slow disk) for one that paused; see `nextCheckpoint`.
+    this.checkpointer?.noteTransaction(true);
     try {
-      this.noteForeignWrites();
-      const result = work();
-      this.pruneVectorChanges();
-      this.db.exec('COMMIT');
-      this.ownCommits++;
-      this.afterCommit();
-      return result;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.noteForeignWrites();
+        const result = work();
+        this.pruneVectorChanges();
+        this.db.exec('COMMIT');
+        this.ownCommits++;
+        this.afterCommit();
+        return result;
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } finally {
+      this.checkpointer?.noteTransaction(false);
     }
   }
 

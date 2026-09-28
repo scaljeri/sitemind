@@ -442,6 +442,28 @@ test('Storage — write side, FTS and WAL', async (t) => {
       assert.equal(store['checkpointTimer'], null);
     });
 
+    await t.test('Store: no checkpoint while the writer is in a burst or inside a transaction; one once it pauses', async () => {
+      // Every checkpoint ends in an fsync, and on ext4 that is a journal
+      // commit the main thread's WAL appends wait behind: on the Pi's SD card
+      // a checkpoint every second cost 2-3.5 s per 1000 items, and up to 21 s
+      // when the card was slow. See `nextCheckpoint`.
+      const store = new Store(dbPath('burst'), { checkpointMs: 20, checkpoint: { quietMs: 400 } });
+      try {
+        const burstEnd = Date.now() + 900;
+        for (let i = 0; Date.now() < burstEnd; i++) {
+          put(store, `p${i}`, [`block ${i} alpha`]);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(store.checkpoints, 0, 'no checkpoint during the burst');
+        // A writer stuck in the kernel commits nothing, but is not idle.
+        store['checkpointer']!.noteTransaction(true);
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(store.checkpoints, 0, 'no checkpoint while a transaction is open');
+        store['checkpointer']!.noteTransaction(false);
+        assert(await until(() => store.checkpoints >= 1), 'the paused writer got its checkpoint');
+      } finally { store.close(); }
+    });
+
     await t.test('Store: a clean close still leaves one index.db, with the checkpoint worker running', async () => {
       const path = dbPath('clean-close');
       const store = new Store(path, { checkpointMs: 20 });
@@ -459,7 +481,9 @@ test('Storage — write side, FTS and WAL', async (t) => {
     await t.test('Store: the checkpoint worker catches up with a busy writer, holding group commits only briefly', async () => {
       // A catch-up on every checkpoint: a WAL that passive checkpoints never
       // reset grew to ~100 MiB per 1000 Confluence items.
-      const store = new Store(dbPath('catch-up'), { checkpointMs: 20, checkpoint: { catchUpAboveBytes: 0 } });
+      // `quietMs: 0`: without it the burst rule would defer every checkpoint until
+      // the writes stop, and then there is nothing left to catch up with.
+      const store = new Store(dbPath('catch-up'), { checkpointMs: 20, checkpoint: { catchUpAboveBytes: 0, quietMs: 0 } });
       try {
         const writes: Promise<void>[] = [];
         for (let i = 0; i < 60; i++) {

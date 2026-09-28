@@ -1616,6 +1616,8 @@ test('Unit — group commit, checkpoint policy, vector_changes floor', async (t)
     dirty: false, sinceCheckpointMs: 0, intervalMs: 1000, walBytes: 0, walBytesAtCheckpoint: 0,
     growthBytes: 16 << 20, idleMs: 0, idleAfterMs: 10_000, lastComplete: false, truncateAboveBytes: 64 << 20,
     walUsedBytes: 0, catchUpAboveBytes: 32 << 20,
+    // The burst rule off; it has a test of its own below.
+    quietMs: 0, burstWalBytes: 256 << 20,
   };
 
   await t.test('nextCheckpoint: passive after writes, at most once per interval, at once on a burst', () => {
@@ -1635,6 +1637,19 @@ test('Unit — group commit, checkpoint policy, vector_changes floor', async (t)
     assert.equal(nextCheckpoint({ ...busy, sinceCheckpointMs: 10, walUsedBytes: 40 << 20 }), 'none', 'still once per interval');
     // The file never shrinks; after a reset its size says nothing.
     assert.equal(nextCheckpoint({ ...busy, walBytes: 200 << 20, walBytesAtCheckpoint: 200 << 20 }), 'passive');
+  });
+
+  await t.test('nextCheckpoint: no checkpoint while the writer is in a burst, up to a WAL cap', () => {
+    // A checkpoint ends in an fsync, and on ext4 that is a journal commit the
+    // main thread's WAL appends wait behind: 1000 Confluence items on the Pi's
+    // SD card took 23.6 s with a checkpoint every second, 8.7 s without.
+    const burst = { ...quiet, quietMs: 1000, dirty: true, sinceCheckpointMs: 5000, idleMs: 30 };
+    assert.equal(nextCheckpoint({ ...burst, walBytes: 100 << 20 }), 'none', 'deferred while commits keep coming');
+    assert.equal(nextCheckpoint({ ...burst, walBytes: 100 << 20, walUsedBytes: 100 << 20 }), 'none', 'a catch-up waits too');
+    assert.equal(nextCheckpoint({ ...burst, idleMs: 1000, walBytes: 100 << 20 }), 'passive', 'the writer paused: copy now');
+    assert.equal(nextCheckpoint({ ...burst, walBytes: 256 << 20 }), 'passive', 'past the cap the burst no longer matters');
+    assert.equal(nextCheckpoint({ ...burst, walBytes: 256 << 20, walUsedBytes: 256 << 20 }), 'catch-up');
+    assert.equal(nextCheckpoint({ ...burst, idleMs: 1000, sinceCheckpointMs: 10 }), 'none', 'still once per interval');
   });
 
   await t.test('holdGroup: a catch-up holds the commit back, but never longer than maxHoldMs', () => {

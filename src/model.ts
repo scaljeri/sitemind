@@ -376,6 +376,31 @@ export async function postJson(
   }
 }
 
+/** `postJson` without the parse: the raw body, for `embed-parse.ts`. */
+export async function postBytes(
+  host: string,
+  path: string,
+  body: unknown,
+  protocol: Protocol,
+  opts: { signal?: AbortSignal; timeoutMs?: number; call?: CallKind; turn?: LineTurn } = {},
+): Promise<Uint8Array> {
+  const { signal, timeoutMs = REQUEST_TIMEOUT_MS, call = 'embed', turn } = opts;
+  const { res, deadline } = await open(host, path, body, protocol, { signal, timeoutMs, call, turn });
+  try {
+    signal?.throwIfAborted();
+    return new Uint8Array(await res.arrayBuffer());
+  } catch (err) {
+    if (isClientAbort(signal)) throw signal!.reason;
+    if (deadline.signal.aborted) {
+      throw new ModelError(`${host} did not finish its answer within ${timeoutMs / 1000}s on ${path}.`,
+        'Is the machine swapping? Look in the server log.', null, true);
+    }
+    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`);
+  } finally {
+    deadline.detach();
+  }
+}
+
 /**
  * A call whose body does not matter, only its status (probe, preload). The
  * body is cancelled rather than left unread: that kept the connection out of
