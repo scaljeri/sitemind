@@ -19,8 +19,7 @@ import * as cheerio from 'cheerio';
 import { extractPage, ExtractionError, textOf } from '../src/extract.js';
 import { ExtractPool, crashError, poolSize, OFF_THREAD_CHARS, runJob } from '../src/extract-pool.js';
 import { asExtractionError, jobSize, runExtractJob, runsOffThread, serializeError, deserializeError } from '../src/extract-job.js';
-import { BATCH_WAIT_MS, flushDelayMs, embedDocuments } from '../src/embed-batcher.js';
-import { embed } from '../src/provider.js';
+import { BATCH_WAIT_MS, flushDelayMs, embedDocuments, embedQuestion } from '../src/embed-batcher.js';
 import { loadConfig } from '../src/config.js';
 import { indexPage } from '../src/indexer.js';
 import { Store } from '../src/store.js';
@@ -285,7 +284,7 @@ parentPort.on('message', ({ id, job }) => {
       const cfgFile = join(dir, 'config.json');
       writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'index.db'),
         embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
-        // Three slots: one stays free for questions (`documentSlots`).
+        // Three slots, and no question: documents may hold all three (`documentSlots`).
         server: { embedConcurrency: 3, embedBatchSize: 4 } }));
       const cfg = await loadConfig(cfgFile);
       const store = new Store(cfg.dbPath);
@@ -296,41 +295,96 @@ parentPort.on('message', ({ id, job }) => {
         const result = await indexPage({ url: 'https://x.test/big', html, externalId: 'big' }, 'a', cfg, store);
         assert.equal('chunks' in result && result.chunks, 16);
         assert.equal(calls, 4);
-        assert.equal(peak, 2);
+        assert.equal(peak, 3);
       } finally {
         store.close();
         await close(model);
       }
     });
 
-    await t.test('A question embedding does not wait for a document batch during an upload', async () => {
-      // Priority only reorders waiters, and the batcher held every slot, so a
-      // question waited for a whole document batch (measured p50 219 → 1807
-      // ms). A stub that takes 40 ms per text: a batch of 16 is ~680 ms, the
-      // question alone ~40 ms.
+    /**
+     * A stub that takes 40 ms per text and counts the document batches (more
+     * than one text) in flight: a batch of 16 is ~680 ms, a question ~40 ms.
+     */
+    const slowModel = async (name: string) => {
+      const seen = { active: 0, peak: 0 };
       const model = http.createServer(async (req, res) => {
         let raw = '';
         for await (const c of req) raw += c;
         res.setHeader('content-type', 'application/json');
         if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'embed' }] }));
         const input: string[] = JSON.parse(raw).input;
+        const document = input.length > 1;
+        if (document) { seen.active++; seen.peak = Math.max(seen.peak, seen.active); }
         await new Promise((resolve) => setTimeout(resolve, 40 * input.length));
+        if (document) seen.active--;
         res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 2, 3] })) }));
       });
       const port = await listen(model);
-      const cfgFile = join(dir, 'config-question.json');
-      writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'q.db'),
+      const cfgFile = join(dir, `config-${name}.json`);
+      writeFileSync(cfgFile, JSON.stringify({ sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, `${name}.db`),
         embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
         server: { embedConcurrency: 2, embedBatchSize: 16 } }));
-      const cfg = await loadConfig(cfgFile);
+      return { model, seen, cfg: await loadConfig(cfgFile) };
+    };
+    const documentTexts = Array.from({ length: 64 }, (_, i) => `document text ${i}`);
+
+    await t.test('A question embedding does not wait for a document batch while questions are coming in', async () => {
+      // Priority only reorders waiters, and the batcher held every slot, so a
+      // question waited for a whole document batch (measured p50 219 → 1807 ms).
+      const { model, seen, cfg } = await slowModel('question');
       try {
-        const documents = embedDocuments(cfg, Array.from({ length: 64 }, (_, i) => `document text ${i}`));
+        await embedQuestion(cfg, 'an earlier question');
+        const documents = embedDocuments(cfg, documentTexts);
         await new Promise((resolve) => setTimeout(resolve, 100));
         const started = performance.now();
-        await embed(cfg, ['a question']);
+        await embedQuestion(cfg, 'a question');
         const took = performance.now() - started;
         assert(took < 400, `the question took ${Math.round(took)} ms behind a ~680 ms document batch`);
         assert.equal((await documents).length, 64);
+        assert.equal(seen.peak, 1);
+      } finally {
+        await close(model);
+      }
+    });
+
+    await t.test('An MCP search through a copied config still keeps an embed slot free', async () => {
+      // `mcp.ts` searches with `{ ...cfg, search }`. Keyed on the config
+      // object, that copy had an embed queue and a batcher of its own: its
+      // question neither kept a slot free nor queued with the documents.
+      const { model, seen, cfg } = await slowModel('copy');
+      try {
+        await embedQuestion({ ...cfg, search: { ...cfg.search, topK: 3 } }, 'an agent question');
+        const documents = embedDocuments(cfg, documentTexts);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const started = performance.now();
+        await embedQuestion({ ...cfg, search: { ...cfg.search, topK: 5 } }, 'the next agent question');
+        const took = performance.now() - started;
+        assert(took < 400, `the question took ${Math.round(took)} ms behind a ~680 ms document batch`);
+        assert.equal((await documents).length, 64);
+        assert.equal(seen.peak, 1);
+      } finally {
+        await close(model);
+      }
+    });
+
+    await t.test('An upload is not held to one embed slot fewer when no question is coming in', async () => {
+      // A slot kept free for questions permanently halved an upload at the
+      // default of two slots. Now documents hold both until a question comes;
+      // that question waits for the first batch to finish, not for all of
+      // them, and no new batch takes the slot it freed.
+      const { model, seen, cfg } = await slowModel('quiet');
+      try {
+        const documents = embedDocuments(cfg, documentTexts);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.equal(seen.peak, 2);
+        const started = performance.now();
+        await embedQuestion(cfg, 'a question');
+        const took = performance.now() - started;
+        assert(took < 1000, `the question took ${Math.round(took)} ms, more than one ~680 ms batch`);
+        seen.peak = seen.active;
+        assert.equal((await documents).length, 64);
+        assert.equal(seen.peak, 1);
       } finally {
         await close(model);
       }

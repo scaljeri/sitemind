@@ -297,9 +297,11 @@ IDs.
   one short batch; on a CPU that costs no throughput.
 - `embedConcurrency`: how many embedding requests the app sends to the embed
   server at once, for questions and documents together. Set it to what the
-  server really computes in parallel. Document batches use one slot fewer, so a
-  question never waits behind them. The default of 2 suits a CPU Ollama, which
-  computes one request at a time: one document batch plus room for a question.
+  server really computes in parallel. Document batches use every slot, except
+  for 30 seconds after a question: then they leave one free, so the follow-up
+  questions do not wait behind them. The first question after a quiet spell
+  waits for the first batch to finish, which the batch sizing keeps short. The
+  default of 2 suits a CPU Ollama, which computes one request at a time.
   A GPU server that runs several requests in parallel (Ollama with
   `OLLAMA_NUM_PARALLEL=4`, vLLM, TEI) indexes faster with `"embedConcurrency":
   4`; more slots than the server computes in parallel give no extra throughput.

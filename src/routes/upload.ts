@@ -156,6 +156,8 @@ export function registerUploadRoutes(
       // `embedConcurrency` included: more concurrent uploads than embed slots
       // yield no throughput, only waiting time within the deadline of the
       // client. The script takes this as a ceiling as long as you specify nothing yourself.
+      // Every slot, not `documentSlots`: documents hold all of them unless
+      // questions are coming in.
       // `stream`: this app answers `accept: application/x-ndjson`.
       upload: { fingerprintVersion: 1, maxBytes: cfg.server.maxUploadBytes, maxItems: 1000,
         embedConcurrency: cfg.server.embedConcurrency, stream: true } };

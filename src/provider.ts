@@ -337,7 +337,13 @@ export async function resolveEmbedModel(cfg: AppConfig): Promise<string> {
   return cfg.embed.model;
 }
 
-const embedQueues = new WeakMap<AppConfig, WorkQueue>();
+/**
+ * Per embed endpoint object, not per config object: `mcp.ts` searches with a
+ * copy of the config (`{ ...cfg, search }`) for its own `topK`, and keyed on
+ * the copy its question embeddings got a queue of their own — past the
+ * document batches' slots and past their priority. A copy shares `cfg.embed`.
+ */
+const embedQueues = new WeakMap<object, WorkQueue>();
 /** Per host, not per config: two configs on one server share its queue there. */
 const embedLines = new Map<string, HostLine>();
 function embedLine(host: string): HostLine {
@@ -357,10 +363,10 @@ export async function embed(cfg: AppConfig, input: string[], signal?: AbortSigna
     );
   }
   const protocol = await ensureEndpoint(ep, 'embed');
-  let queue = embedQueues.get(cfg);
+  let queue = embedQueues.get(ep);
   if (!queue) {
     queue = new WorkQueue(cfg.server.embedConcurrency, cfg.server.maxQueuedRequests);
-    embedQueues.set(cfg, queue);
+    embedQueues.set(ep, queue);
   }
   return queue.run(async () => {
     // The deadline measures whether the host makes progress, not how long
