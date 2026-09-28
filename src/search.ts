@@ -1,5 +1,6 @@
 import type { AppConfig } from './config.js';
-import { embed, resolveEmbedModel, hasEmbedProvider } from './provider.js';
+import { resolveEmbedModel, hasEmbedProvider } from './provider.js';
+import { embedQuestion } from './embed-batcher.js';
 import { passageDigest, type PassageRef, type Store, type StoredChunk } from './store.js';
 import { QueryCache } from './query-cache.js';
 import type { SearchWorker } from './search-worker-client.js';
@@ -233,10 +234,8 @@ export async function search(
   const embedModel = await resolveEmbedModel(cfg);
   signal?.throwIfAborted();
   const key = JSON.stringify([cfg.embed?.host, cfg.embed?.protocol, embedModel, trimmed]);
-  const queryVec = hasEmbedProvider(cfg) ? await queryCache.get(key, async (sharedSignal) => {
-    const [vec] = await embed(cfg, [trimmed], sharedSignal);
-    return vec!;
-  }, signal) : null;
+  const queryVec = hasEmbedProvider(cfg) ? await queryCache.get(key,
+    (sharedSignal) => embedQuestion(cfg, trimmed, sharedSignal), signal) : null;
   signal?.throwIfAborted();
   // The question vector is made once; the candidate lists are fetched once, at
   // the ceiling, in one DB snapshot (see `rankCandidates`).

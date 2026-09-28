@@ -24,6 +24,8 @@ class EmbedBatcher {
   private listeners = new Map<AbortSignal, { entries: Set<Entry>; abort: () => void }>();
   /** Measured cost of the server per UTF-8 byte; see `batchByteLimit`. */
   private msPerByte: number | null = null;
+  /** When the last question embedding arrived (`performance.now()`); see `documentSlots`. */
+  private lastQuestion: number | null = null;
 
   constructor(private readonly cfg: AppConfig) {}
 
@@ -74,8 +76,21 @@ class EmbedBatcher {
     })));
   }
 
+  /**
+   * Marks a question before it queues for a slot, so that no new document
+   * batch takes the slot that the first finishing batch frees.
+   */
+  noteQuestion() {
+    this.lastQuestion = performance.now();
+  }
+
+  private slots(): number {
+    return documentSlots(this.cfg.server.embedConcurrency,
+      this.lastQuestion === null ? null : performance.now() - this.lastQuestion);
+  }
+
   private schedule() {
-    if (!this.pending.length || this.active >= documentSlots(this.cfg.server.embedConcurrency)) return;
+    if (!this.pending.length || this.active >= this.slots()) return;
     const wait = flushDelayMs(this.pending.length, this.pendingBytes,
       this.cfg.server.embedBatchSize, this.byteLimit());
     if (wait === 0) {
@@ -88,7 +103,7 @@ class EmbedBatcher {
   }
 
   private flush() {
-    while (this.pending.length && this.active < documentSlots(this.cfg.server.embedConcurrency)) {
+    while (this.pending.length && this.active < this.slots()) {
       const entries = takeBatch(this.pending, this.cfg.server.embedBatchSize, this.byteLimit());
       for (const e of entries) this.pendingBytes -= e.bytes;
       const batch = { entries, controller: new AbortController() };
@@ -144,15 +159,34 @@ class EmbedBatcher {
   }
 }
 
+/** How long after a question document batches keep one slot free; see `documentSlots`. */
+export const QUESTION_WINDOW_MS = 30_000;
+
 /**
- * How many embed slots document batches may hold at once: all but one, so that
- * a question always finds a free slot.
+ * How many embed slots document batches may hold at once: every slot, except
+ * within `QUESTION_WINDOW_MS` of a question — then all but one, so that the
+ * next question finds a free slot.
  *
  * Questions do have priority in the `WorkQueue`, but priority only reorders
  * what *waits*, and the batcher filled every slot itself, so nothing ever
  * waited that a question could overtake: during a bulk upload every search
  * waited for a whole document batch (measured: p50 219 → 1807 ms with a batch
- * of ~2 s). With one slot kept free the question goes straight to the server.
+ * of ~2 s). Keeping one slot free *permanently* fixed that and cost the upload
+ * half its throughput at the default of two slots: measured against a server
+ * that computes four requests in parallel, 1000 pages took -14 % instead of
+ * the -49 % that the same code reached with all slots.
+ *
+ * So the slot is only kept free while questions are coming in. Measured on
+ * 2026-09-28 against that stub: the batcher alone embeds 6000 texts in 3.4 s
+ * instead of 6.2 s without questions and in the same 6.2 s with a question
+ * every 500 ms (same latency); the whole app on a Pi 5 uploads 1000 pages
+ * 12-28 % faster. Against a serial CPU-like stub throughput and question
+ * latency stayed equal. The first
+ * question after a quiet spell waits for the first document batch to finish —
+ * the remainder of one batch, which `batchByteLimit` keeps at about two
+ * seconds of wall time and on a GPU is tens of milliseconds — and from then on
+ * the window keeps a slot free for the follow-ups. A search is usually one of
+ * several: a visitor rephrases, an MCP agent searches in bursts.
  *
  * With a single slot there is nothing to keep free, and taking it away would
  * stop indexing altogether; there a question waits for at most one batch. That
@@ -160,8 +194,10 @@ class EmbedBatcher {
  * one request at a time, so a question sent in parallel waits inside the
  * server for the running batch anyway. `batchByteLimit` keeps that batch short.
  */
-export function documentSlots(embedConcurrency: number): number {
-  return embedConcurrency > 1 ? embedConcurrency - 1 : 1;
+export function documentSlots(embedConcurrency: number, msSinceQuestion: number | null): number {
+  if (embedConcurrency <= 1) return 1;
+  const questionsRecent = msSinceQuestion !== null && msSinceQuestion < QUESTION_WINDOW_MS;
+  return questionsRecent ? embedConcurrency - 1 : embedConcurrency;
 }
 
 /** How long one document batch should take at most; see `batchByteLimit`. */
@@ -184,6 +220,13 @@ export const FIRST_BATCH_BYTES = 8192;
  * limit never bites; it only shrinks batches on hardware where they are slow.
  * Measured per byte and not per text, because chunk lengths vary. One text
  * above the limit still goes on its own (`takeBatch`).
+ *
+ * The measurement is wall time as seen from here, so it includes the time a
+ * batch waits inside the server behind our other batches. That is on purpose:
+ * when `documentSlots` hands a serial CPU server a second batch, each batch
+ * measures about twice as slow and the batches halve, so the work queued at
+ * the server — what a question waits behind — stays at about
+ * `BATCH_TARGET_MS` whether one slot is kept free or not.
  */
 export function batchByteLimit(msPerByte: number | null, maxBytes: number): number {
   if (msPerByte === null) return Math.min(maxBytes, FIRST_BATCH_BYTES);
@@ -268,9 +311,26 @@ export function takeBatch<E extends { bytes: number }>(pending: E[], maxCount: n
   return entries;
 }
 
-const batchers = new WeakMap<AppConfig, EmbedBatcher>();
+/** Keyed like the embed queue in `provider.ts`, so a copied config finds the same batcher. */
+const batchers = new WeakMap<object, EmbedBatcher>();
+function batcherFor(cfg: AppConfig): EmbedBatcher {
+  const key = cfg.embed ?? cfg;
+  let batcher = batchers.get(key);
+  if (!batcher) { batcher = new EmbedBatcher(cfg); batchers.set(key, batcher); }
+  return batcher;
+}
+
 export function embedDocuments(cfg: AppConfig, texts: string[], signal?: AbortSignal) {
-  let batcher = batchers.get(cfg);
-  if (!batcher) { batcher = new EmbedBatcher(cfg); batchers.set(cfg, batcher); }
-  return batcher.run(texts, signal);
+  return batcherFor(cfg).run(texts, signal);
+}
+
+/**
+ * A question's embedding: not batched, first in the queue, and it tells the
+ * document batcher to keep a slot free for the questions after it
+ * (`documentSlots`).
+ */
+export async function embedQuestion(cfg: AppConfig, text: string, signal?: AbortSignal): Promise<Float32Array> {
+  batcherFor(cfg).noteQuestion();
+  const [vector] = await embed(cfg, [text], signal, 0);
+  return vector!;
 }

@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { truncateToBudget, stripSkillPreamble, tokenCost, parseMode, selectContext } from '../src/answer.js';
-import { retryDelayMs, maySplit, takeBatch, documentSlots, batchByteLimit, nextMsPerByte, BATCH_TARGET_MS, FIRST_BATCH_BYTES } from '../src/embed-batcher.js';
+import { retryDelayMs, maySplit, takeBatch, documentSlots, QUESTION_WINDOW_MS, batchByteLimit, nextMsPerByte, BATCH_TARGET_MS, FIRST_BATCH_BYTES } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
 import {
   IDLE_TIMEOUT_MS, ModelError, ModelOutputError, HostLine, withDeadline, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
@@ -172,13 +172,22 @@ test('Unit — core logic', async (t) => {
     assert.equal(maySplit(new ModelOutputError('dimensions differ'), 8), false);
   });
 
-  await t.test('documentSlots: document batches leave one embed slot free for questions', () => {
+  await t.test('documentSlots: document batches leave one embed slot free while questions come in', () => {
     // With every slot held by a batch, question priority reordered nothing:
     // a search waited for a whole document batch during a bulk upload.
-    assert.equal(documentSlots(2), 1);
-    assert.equal(documentSlots(4), 3);
+    assert.equal(documentSlots(2, 0), 1);
+    assert.equal(documentSlots(4, QUESTION_WINDOW_MS - 1), 3);
     // One slot: nothing to keep free, and indexing must not stop.
-    assert.equal(documentSlots(1), 1);
+    assert.equal(documentSlots(1, 0), 1);
+  });
+
+  await t.test('documentSlots: without recent questions an upload is not held to one slot fewer', () => {
+    // A slot kept free permanently halved the upload at the default of two
+    // slots (measured: -14 % instead of -49 % on a parallel server).
+    assert.equal(documentSlots(2, null), 2);
+    assert.equal(documentSlots(4, null), 4);
+    assert.equal(documentSlots(2, QUESTION_WINDOW_MS), 2);
+    assert.equal(documentSlots(1, null), 1);
   });
 
   await t.test('batchByteLimit: batches shrink to about two seconds on a slow embedder, and only there', () => {

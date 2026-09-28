@@ -1641,8 +1641,14 @@ in one of the two — two places that claim the same thing drift apart.
   once the last consumer is gone. Queues bound concurrency and give questions
   priority over waiting document embeddings. Priority alone did nothing during
   an upload: the batcher held every embed slot, so nothing waited that a
-  question could overtake (measured p50 219 → 1807 ms). Document batches now
-  hold `documentSlots()` = `embedConcurrency − 1` (at least 1).
+  question could overtake (measured p50 219 → 1807 ms). Document batches hold
+  `documentSlots()`: every slot, but one fewer for 30 s after a question
+  (`QUESTION_WINDOW_MS`). A slot kept free *always* halved an upload at the
+  default of two slots; see the measurement at `documentSlots`. Questions go
+  through `embedQuestion()`, which marks them before they queue. The embed
+  queue and the batcher are keyed on `cfg.embed`, not on `cfg`: MCP searches
+  with a copied config, and keyed on the copy its questions had a queue of
+  their own.
 - `minVectorScore` filters cosine before RRF; the default of 0.35 is a starting
   value, not a universal calibration. Use `npm run evaluate` with expectations of
   your own.
