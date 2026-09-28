@@ -180,10 +180,10 @@ export function openDatabase(abs: string): DatabaseSync {
   // those on the next push. A crash of the process alone loses nothing.
   db.exec('PRAGMA synchronous = NORMAL');
   // The automatic checkpoint runs inside whichever commit crosses the
-  // threshold, which put 118-130 ms spikes on the p99 of an upload. The timer
-  // in `Store` does that work between commits; this higher threshold (~40 MiB
-  // at 4 KiB pages) stays as the backstop for a burst faster than the timer.
-  // Not 0: then a timer that falls behind lets the WAL grow without bound.
+  // threshold, on the committing thread. This (~40 MiB at 4 KiB pages) is the
+  // setting until a store's first commit starts its checkpoint worker, which
+  // turns it off for that connection; see `Store.afterCommit`. Not 0 here: a
+  // connection without a worker would then never checkpoint.
   db.exec('PRAGMA wal_autocheckpoint = 10000');
   db.exec('PRAGMA foreign_keys = ON');
   return db;

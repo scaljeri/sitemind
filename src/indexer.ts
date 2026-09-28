@@ -3,7 +3,17 @@ import { embeddableText } from './chunk.js';
 import { runJob } from './extract-pool.js';
 import { ModelError, resolveEmbedModel } from './provider.js';
 import { embedDocuments } from './embed-batcher.js';
-import type { Store } from './store.js';
+import { EmbedDimensionConflict, type Store } from './store.js';
+
+/** The index-wide dimension check failed; see `indexPage`. */
+export function dimensionError(model: string, dim: number, known: number): ModelError {
+  return new ModelError(
+    `Model "${model}" now yields ${dim} dimensions while the index contains ${known}. ` +
+      `All existing pages would become unfindable by meaning. Give the model a ` +
+      `different name in the config, or delete the index (index.db, index.db-wal, index.db-shm) ` +
+      `and push again.`,
+  );
+}
 
 /**
  * What is left of the indexer: one page from HTML to chunks with vectors, and
@@ -136,24 +146,21 @@ export async function indexPage(
   // `vectorSearch` skips blocks with a deviating dimension, so from that moment
   // on vector search only yields that handful of pages.
   // Without an error, without a warning, with BM25 that just keeps working.
-  const dim = vectors[0]?.length ?? 0;
-  if (cfg.embed && dim) {
-    const known = Number(store.getMeta(`embedDim:${model}`) ?? 0);
-    if (!known) store.setMeta(`embedDim:${model}`, String(dim));
-    else if (known !== dim) {
-      throw new ModelError(
-        `Model "${model}" now yields ${dim} dimensions while the index contains ${known}. ` +
-          `All existing pages would become unfindable by meaning. Give the model a ` +
-          `different name in the config, or delete the index (index.db, index.db-wal, index.db-shm) ` +
-          `and push again.`,
-      );
-    }
-  }
+  //
+  // Checked here before the write, so a deviating page never waits for a
+  // group; pinned by `upsertPage` inside the page's own transaction (a bare
+  // `setMeta` here was a commit of its own without a revision bump, which the
+  // search worker answered with a full cache reset).
+  const dim = cfg.embed ? vectors[0]?.length ?? 0 : 0;
+  const known = dim ? Number(store.getMeta(`embedDim:${model}`) ?? 0) : 0;
+  if (known && known !== dim) throw dimensionError(model, dim, known);
   const embedMs = Date.now() - embedStart;
   const storeStart = Date.now();
 
   signal?.throwIfAborted();
-  store.upsertPage(
+  // Shares its commit with the pages that finish around the same time; the
+  // caller's item lock stays held until that commit. See `group-commit.ts`.
+  await store.upsertPageGrouped(
     {
       url: extracted.url,
       source,
@@ -167,10 +174,16 @@ export async function indexPage(
       contentHash: page.contentHash ?? null,
       inputHash: page.inputHash ?? null,
       externalId: page.externalId ?? null,
+      embedDim: dim || undefined,
     },
     chunks,
     vectors,
-  );
+  ).catch((err: unknown) => {
+    // Another page pinned a different dimension between the check above and
+    // this commit (in the same group, for instance).
+    if (err instanceof EmbedDimensionConflict) throw dimensionError(err.model, err.dim, err.known);
+    throw err;
+  });
 
   return {
     chunks: chunks.length,

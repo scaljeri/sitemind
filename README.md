@@ -81,7 +81,8 @@ node scripts/upload.js --source astro-docs ./export --batch-size 50 --concurrenc
   splits a batch further; an individual item that is too large is reported as a
   failure.
 - `--timeout`: deadline per request, 120 seconds by default. The app keeps working
-  after the client gives up and commits per item; after a timeout the script uses
+  after the client gives up and commits items as they finish (in groups of
+  whatever finished within ~15 ms); after a timeout the script uses
   the fingerprint check to ask which items did land and counts those as `skipped`.
   For long documents you can reduce the batch size or raise the deadline.
 - `--concurrency`: without this flag the app's number of embedding slots

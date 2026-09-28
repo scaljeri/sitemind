@@ -31,6 +31,9 @@ import { fenceCode, applyHeading } from '../src/extract.js';
 import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
 import { dimensionConflict, isEmpty } from '../src/indexer.js';
 import { foldSystemIntoUser } from '../src/openai.js';
+import { GroupCommit, groupFull, holdGroup, type ItemOutcome } from '../src/group-commit.js';
+import { nextCheckpoint, checkpointMode } from '../src/checkpoint-policy.js';
+import { vectorChangesFloor } from '../src/store.js';
 
 test('Unit — core logic', async (t) => {
 
@@ -1377,5 +1380,146 @@ test('Unit — core logic, round two', async (t) => {
     const out = readItem({ id: 'a', url: 'https://x.test/a', body: 'text', title: 'T' }, 0) as { id: string; reason?: string };
     assert.equal(out.reason, undefined);
     assert.equal(out.id, 'a');
+  });
+});
+
+test('Unit — group commit, checkpoint policy, vector_changes floor', async (t) => {
+
+  /* ================= group-commit.ts ================= */
+
+  // A runner like the store's: every work in order, each isolated.
+  const isolating = (log: string[]) => (works: (() => unknown)[]): ItemOutcome[] => {
+    log.push(`group of ${works.length}`);
+    return works.map((work): ItemOutcome => {
+      try { return { ok: true, value: work() }; } catch (error) { return { ok: false, error }; }
+    });
+  };
+
+  await t.test('groupFull: a full group commits at once, a group of one when grouping is off', () => {
+    assert.equal(groupFull(31, 32), false);
+    assert.equal(groupFull(32, 32), true);
+    assert.equal(groupFull(1, 1), true);
+    assert.equal(groupFull(1, 0), true, 'a size below one means no grouping, not never committing');
+  });
+
+  await t.test('GroupCommit: items that finish together share one commit, each settles with its own outcome', async () => {
+    const log: string[] = [];
+    const group = new GroupCommit(isolating(log), { maxItems: 32, maxDelayMs: 5 });
+    const results = await Promise.allSettled([
+      group.enqueue(() => 'a'),
+      group.enqueue(() => { throw new Error('b broke'); }),
+      group.enqueue(() => 'c'),
+    ]);
+    assert.deepEqual(log, ['group of 3']);
+    assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+    assert.equal((results[0] as PromiseFulfilledResult<string>).value, 'a');
+    assert.match(String((results[1] as PromiseRejectedResult).reason), /b broke/);
+    assert.equal(group.groups, 1);
+  });
+
+  await t.test('GroupCommit: a full group does not wait for the timer', async () => {
+    const log: string[] = [];
+    const group = new GroupCommit(isolating(log), { maxItems: 2, maxDelayMs: 60_000 });
+    const both = Promise.all([group.enqueue(() => 1), group.enqueue(() => 2)]);
+    assert.deepEqual(log, ['group of 2'], 'committed synchronously on the second item');
+    assert.deepEqual(await both, [1, 2]);
+    const third = group.enqueue(() => 3);
+    assert.equal(group.size, 1);
+    group.close();
+    assert.equal(await third, 3);
+  });
+
+  await t.test('GroupCommit: close() writes the pending group and refuses new work', async () => {
+    const log: string[] = [];
+    const group = new GroupCommit(isolating(log), { maxItems: 32, maxDelayMs: 60_000 });
+    const pending = group.enqueue(() => 'kept');
+    group.close();
+    assert.deepEqual(log, ['group of 1']);
+    assert.equal(await pending, 'kept');
+    await assert.rejects(group.enqueue(() => 'late'), /closed/);
+  });
+
+  await t.test('GroupCommit: a group that fails to commit fails every item in it', async () => {
+    const group = new GroupCommit(() => { throw new Error('database is locked'); }, { maxItems: 2, maxDelayMs: 5 });
+    const results = await Promise.allSettled([group.enqueue(() => 1), group.enqueue(() => 2)]);
+    assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected']);
+    assert.equal(group.groups, 0);
+  });
+
+  /* ================= checkpoint-policy.js ================= */
+
+  const quiet = {
+    dirty: false, sinceCheckpointMs: 0, intervalMs: 1000, walBytes: 0, walBytesAtCheckpoint: 0,
+    growthBytes: 16 << 20, idleMs: 0, idleAfterMs: 10_000, lastComplete: false, truncateAboveBytes: 64 << 20,
+    walUsedBytes: 0, catchUpAboveBytes: 32 << 20,
+  };
+
+  await t.test('nextCheckpoint: passive after writes, at most once per interval, at once on a burst', () => {
+    assert.equal(nextCheckpoint(quiet), 'none', 'nothing written, nothing to do');
+    assert.equal(nextCheckpoint({ ...quiet, dirty: true, sinceCheckpointMs: 400 }), 'none');
+    assert.equal(nextCheckpoint({ ...quiet, dirty: true, sinceCheckpointMs: 1000 }), 'passive');
+    assert.equal(nextCheckpoint({ ...quiet, dirty: true, sinceCheckpointMs: 10, walBytes: 17 << 20 }), 'passive');
+  });
+
+  await t.test('nextCheckpoint: a WAL the passive checkpoints cannot catch up with gets a catch-up', () => {
+    // Under steady commits a passive checkpoint never reaches the last frame,
+    // SQLite never reuses the WAL from the top, and the file grew to ~100 MiB
+    // for 1000 items.
+    const busy = { ...quiet, dirty: true, sinceCheckpointMs: 1000 };
+    assert.equal(nextCheckpoint({ ...busy, walUsedBytes: 20 << 20 }), 'passive');
+    assert.equal(nextCheckpoint({ ...busy, walUsedBytes: 40 << 20 }), 'catch-up');
+    assert.equal(nextCheckpoint({ ...busy, sinceCheckpointMs: 10, walUsedBytes: 40 << 20 }), 'none', 'still once per interval');
+    // The file never shrinks; after a reset its size says nothing.
+    assert.equal(nextCheckpoint({ ...busy, walBytes: 200 << 20, walBytesAtCheckpoint: 200 << 20 }), 'passive');
+  });
+
+  await t.test('holdGroup: a catch-up holds the commit back, but never longer than maxHoldMs', () => {
+    assert.equal(holdGroup(false, 0, 1000), false);
+    assert.equal(holdGroup(true, 999, 1000), true);
+    assert.equal(holdGroup(true, 1000, 1000), false, 'a hung checkpoint worker must not stop uploads');
+  });
+
+  await t.test('GroupCommit: a held group commits once the hold ends, on the timer, not on the event loop', async () => {
+    const log: string[] = [];
+    let holding = true;
+    const group = new GroupCommit(isolating(log), { maxItems: 1, maxDelayMs: 5, maxHoldMs: 60_000 }, () => holding);
+    const pending = group.enqueue(() => 'held');
+    assert.deepEqual(log, [], 'a full group waits too while held');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(log, []);
+    holding = false;
+    assert.equal(await pending, 'held');
+    assert.deepEqual(log, ['group of 1']);
+  });
+
+  await t.test('nextCheckpoint: truncate only an idle, fully copied, large WAL', () => {
+    const idle = { ...quiet, idleMs: 20_000, lastComplete: true, walBytes: 100 << 20 };
+    assert.equal(nextCheckpoint(idle), 'truncate');
+    assert.equal(nextCheckpoint({ ...idle, idleMs: 5000 }), 'none', 'the writer may still be busy');
+    assert.equal(nextCheckpoint({ ...idle, lastComplete: false }), 'none', 'frames left: truncate would hold the write lock while copying');
+    assert.equal(nextCheckpoint({ ...idle, walBytes: 1 << 20 }), 'none', 'a small WAL is not worth a write lock');
+    assert.equal(nextCheckpoint({ ...idle, dirty: true, sinceCheckpointMs: 5000 }), 'passive', 'new writes come first');
+  });
+
+  await t.test('checkpointMode: a silent worker or a runaway WAL moves checkpointing back inline', () => {
+    const ok = { heartbeatAgeMs: 300, staleMs: 60_000, walBytes: 40 << 20, hardLimitBytes: 512 << 20 };
+    assert.equal(checkpointMode(ok), 'worker');
+    assert.equal(checkpointMode({ ...ok, heartbeatAgeMs: 61_000 }), 'inline');
+    assert.equal(checkpointMode({ ...ok, walBytes: 600 << 20 }), 'inline');
+  });
+
+  /* ================= vector_changes ================= */
+
+  await t.test('vectorChangesFloor: prunes in steps, keeping the most recent revisions', () => {
+    assert.equal(vectorChangesFloor(100, 0, 4096, 1024), null);
+    assert.equal(vectorChangesFloor(4096 + 1023, 0, 4096, 1024), null);
+    assert.equal(vectorChangesFloor(4096 + 1024, 0, 4096, 1024), 1024);
+    assert.equal(vectorChangesFloor(4096 + 1500, 1024, 4096, 1024), null, 'not again before the next step');
+  });
+
+  await t.test('cacheDecision: a cache older than the pruned floor resets instead of invalidating', () => {
+    const cache = { model: 'bge-m3', revision: 5, dataVersion: 12 };
+    assert.equal(cacheDecision(cache, 'bge-m3', 9, 13, 0, 5), 'invalidate', 'every marker above 5 is still there');
+    assert.equal(cacheDecision(cache, 'bge-m3', 9, 13, 0, 6), 'reset', 'the marker of revision 6 may be gone');
   });
 });
