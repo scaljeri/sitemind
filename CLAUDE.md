@@ -1537,8 +1537,10 @@ paths on temporary data.
     `scripts/upload.js`.
 - **The user wants an exact item total and a fixed progress bar.** That is why
   `countItems()` counts regular JSON files up front, arrays included, with at
-  most four concurrent reads. Only the counts are kept; after that the upload
-  pipeline reads the files again in its bounded buffers. This explicit wish
+  most four concurrent reads. Only the counts are kept — plus, with the
+  fingerprint pre-check on, a verdict per item (the survey, see "Bulk upload"
+  below); after that the upload pipeline reads again only the files that hold
+  something to send, in its bounded buffers. This explicit wish
   replaces the earlier agreement to count only files and to read no content
   before the first upload. No silent counting phase: the terminal first shows
   `Counting items...` with the file progress.
@@ -1662,6 +1664,37 @@ in one of the two — two places that claim the same thing drift apart.
   the files is most of what is left). The old 25 ms partial flush sent batches
   of about five items, each with a check of its own. A timer also sends a partial batch while the next file is slow. So the
   existing FIFO test has to keep passing.
+- **The counting pass is also the check pass (`Survey`).** It parses every
+  item anyway, so with the pre-check on it fingerprints each one and sends the
+  `/check` batches (500 items, at most `concurrency` at once, counting waits
+  for a slot) while it reads. When counting ends the uploader knows every
+  verdict: a file whose items are all unchanged is *replayed* from the survey
+  (`replayFile`: id, url, format per item, through the same `admit()` identity
+  rules as `readOneFile`) and not read again; a file with a changed item is
+  read, and its changed items go out without a second check; the upload
+  batches are then upload-sized. Answers are matched by position and id —
+  swapped answers count as none. A file is only trusted as surveyed while its
+  stamp (size, mtime in ns, inode — `fileStamp`, taken from the open file
+  before the read) is unchanged; otherwise, or when an item has no verdict,
+  it takes the old path of check batch plus upload (`fileAction`). One
+  unanswered check ends the survey — against an app that is down every batch
+  would spend its retries — and the upload pass's own reachability rule
+  decides. Memory: a small integer per item plus `{id, url, format}` stubs
+  until a file turns out to need reading, never a body.
+  Small regular files (≤ 1 MiB) are read with one synchronous
+  open/fstat/read/close (`readSmallFile`, `O_NONBLOCK` so a FIFO cannot block
+  the open), and a file holding one object is one `JSON.parse` without the
+  scanner (`textItems`, which falls back to the scanner for its error text).
+  A read stream per file cost 300–600 ms for 3000 files, one sync read 50–95 ms.
+  Measured 2026-09-28 on the Pi 5, paired runs against the real app with an
+  instant embed stub, old script vs new, load 7–17 throughout (another agent
+  kept it there; the < 1.5 gate never opened in 30 min): rerun of 3000
+  unchanged one-item files 3.49 → 0.84 s median (7 pairs, paired ratio
+  0.25); 3000 unchanged items in 60 array files 1.74 → 1.16 s (0.68 — arrays
+  of 500 KB were never stream-bound, only the second pass goes); 50 % changed,
+  one-item files 22.6 → 18.3 s (3 pairs, 0.78), arrays 16.6 → 16.9 s (1.03,
+  the upload dominates); first upload of 1000 items 25.2 → 19.8 s (0.77, not
+  slower). Requests on a rerun: 7–9 → 6.
 - The whole API request is limited to `maxUploadBytes` and 1000 items. The API
   processes at most `uploadItemConcurrency` items per active request; the same
   `(source,id)` still shares a lock with DELETE. Match results on ID, because
@@ -1737,7 +1770,7 @@ in one of the two — two places that claim the same thing drift apart.
   rowid can be reused between the two reads.
 
 - `scripts/upload.js` streams both read passes, within a single JSON array as
-  well. The exact total is preserved. Keep JSON framing (strings/escapes/nesting)
+  well; only a regular file of at most 1 MiB is read whole, in one call. The exact total is preserved. Keep JSON framing (strings/escapes/nesting)
   and JSON validation separate; the second happens per item with JSON.parse.
   Respect backpressure and close streams on errors or on stopping early. Regular
   files with syntax errors are rejected in full during the counting phase; never
