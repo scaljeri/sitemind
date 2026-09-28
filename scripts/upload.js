@@ -19,7 +19,7 @@
  */
 
 import { readdir, stat } from 'node:fs/promises';
-import { createReadStream, realpathSync } from 'node:fs';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
@@ -327,8 +327,65 @@ export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
   if (state !== 'end') throw new SyntaxError('incomplete JSON document');
 }
 
-export async function* jsonItems(file) {
+/** A regular file up to this size is read in one call instead of streamed. */
+const SMALL_FILE = 1024 * 1024;
+
+/** A regular file's identity: size, mtime to the nanosecond, inode. See `fileStamp`. */
+const stampOf = (info) => (info.isFile() ? `${info.size}:${info.mtimeNs}:${info.ino}` : null);
+
+/**
+ * The whole text of a regular file of at most `limit` bytes, or `text: null`
+ * for anything else — a larger file, a FIFO, a file that cannot be opened —
+ * which then goes through the stream and reports its own error there.
+ * `stamp` comes from the open file, before it is read.
+ *
+ * Measured on 3000 one-item files (31 MiB) on the Pi 5: a read stream per
+ * file took 300–600 ms, this 50–95 ms. A stream costs several thread-pool
+ * round trips per file (open, read, read to EOF, close); for a file that fits
+ * in one read that is nearly all of the work. `O_NONBLOCK` is what keeps a
+ * FIFO from blocking the open; the `fstat` then sends it to the stream path.
+ * One such file is in memory per reader at a time, so memory stays bounded.
+ */
+export function readSmallFile(file, limit = SMALL_FILE) {
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return { text: null, stamp: null }; }
+  try {
+    const info = fstatSync(fd, { bigint: true });
+    if (!info.isFile() || info.size > BigInt(limit)) return { text: null, stamp: stampOf(info) };
+    return { text: readFileSync(fd, 'utf8'), stamp: stampOf(info) };
+  } finally { closeSync(fd); }
+}
+
+const isJsonSpace = (c) => c === 32 || c === 10 || c === 13 || c === 9;
+
+/**
+ * The frames of a file read whole. A single object — one item per file, the
+ * usual export — is one `JSON.parse` and needs no scanner; the scanner was a
+ * third of what was left of a rerun after the survey. Anything else, and any
+ * text `JSON.parse` refuses, goes through `parseJsonItems`, so an error reads
+ * the same whichever path found it.
+ */
+export async function* textItems(text) {
+  let start = 0, end = text.length;
+  while (start < end && isJsonSpace(text.charCodeAt(start))) start++;
+  while (end > start && isJsonSpace(text.charCodeAt(end - 1))) end--;
+  if (text[start] === '{') {
+    let value, parsed = false;
+    try { value = JSON.parse(text); parsed = true; } catch { /* the scanner says what is wrong */ }
+    if (parsed) {
+      yield { value, error: null, index: 0, array: false, bytes: Buffer.byteLength(start === 0 && end === text.length ? text : text.slice(start, end)) };
+      return;
+    }
+  }
+  yield* parseJsonItems([text]);
+}
+
+/** The frames of one file. `onStamp` hears the file's stamp before it is read. */
+export async function* jsonItems(file, onStamp) {
   interrupt.signal.throwIfAborted();
+  const { text, stamp } = readSmallFile(file);
+  if (text !== null) { onStamp?.(stamp); yield* textItems(text); return; }
+  onStamp?.(stamp ?? fileStamp(file));
   const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: 64 * 1024 });
   const iterator = stream[Symbol.asyncIterator]();
   async function* chunks() {
@@ -343,8 +400,16 @@ export async function* jsonItems(file) {
   try { yield* parseJsonItems(chunks()); } finally { stream.destroy(); }
 }
 
-/** Count entries, not files; discard each document immediately after counting. */
-export async function countItems(files, countable, onProgress, errors = new Map()) {
+/**
+ * Count entries, not files; discard each document immediately after counting.
+ *
+ * With a `survey` (see `Survey`) the same pass also fingerprints every item
+ * and asks the app about it, so the upload pass knows what is unchanged
+ * without reading it again.
+ *
+ * @param {Survey | null} [survey]
+ */
+export async function countItems(files, countable, onProgress, errors = new Map(), survey = null) {
   const sizes = new Map();
   let next = 0, scanned = 0;
   onProgress(0, files.length);
@@ -352,11 +417,17 @@ export async function countItems(files, countable, onProgress, errors = new Map(
     while (next < files.length && !interrupted) {
       const file = files[next++];
       if (countable.has(file)) {
+        const plan = survey?.open(file) ?? null;
         try {
           let count = 0;
-          for await (const _item of jsonItems(file)) count++;
+          for await (const frame of jsonItems(file, plan ? (stamp) => { plan.stamp = stamp; } : undefined)) {
+            if (plan) await survey.item(plan, frame);
+            count++;
+          }
           sizes.set(file, count);
+          if (plan) plan.count = count;
         } catch (err) {
+          survey?.discard(file);
           if (interrupted) return;
           sizes.set(file, 1); errors.set(file, `cannot read JSON: ${err.message}`);
         } // An unreadable/malformed file is one failed input.
@@ -380,11 +451,41 @@ export function newSeen() {
 }
 
 /**
+ * One item as the upload pass sees it: a rejection (`reason`) or an item.
+ * @typedef {{ where: string, reason?: string, item?: any, warning?: string, bytes?: number, index?: number }} Entry
+ */
+
+/** How a file is named in reports: relative to the folder given, else its own name. */
+function displayName(file, abs) {
+  return file.startsWith(abs) ? file.slice(abs.length + 1) || file.split(sep).pop() : file;
+}
+
+/**
+ * The run-wide identity rules for one valid item: a duplicate id is rejected,
+ * a shared URL is a warning. One place, because an item replayed from the
+ * survey has to meet exactly the rules of an item read from its file.
+ */
+function admit(seen, where, item) {
+  const sameId = seen.id.get(item.id);
+  if (sameId !== undefined) return { where, reason: `duplicate id "${item.id}", already seen in ${sameId}` };
+  seen.id.set(item.id, where);
+  // Two ids on one URL are accepted (the URL is metadata), but it is the
+  // one way duplicate content gets in, so say so instead of staying quiet.
+  const sameUrl = seen.url.get(item.url);
+  if (sameUrl === undefined) seen.url.set(item.url, { id: item.id, where });
+  return { where, item, warning: sameUrl && sameUrl.id !== item.id
+    ? `shares its URL with id "${sameUrl.id}" (${sameUrl.where}); both become separate pages` : undefined };
+}
+
+/**
  * Streams one object or array, yielding a validated item or rejection at a time.
  * Malformed regular files found during counting are rejected before any upload.
+ * `index` is the item's position in its file: how a survey verdict finds it.
+ *
+ * @returns {AsyncGenerator<Entry>}
  */
 export async function* readOneFile(file, abs, seen, priorError) {
-  const name = file.startsWith(abs) ? file.slice(abs.length + 1) || file.split(sep).pop() : file;
+  const name = displayName(file, abs);
   if (priorError) { yield { where: name, reason: priorError }; return; }
   try {
     for await (const frame of jsonItems(file)) {
@@ -393,21 +494,161 @@ export async function* readOneFile(file, abs, seen, priorError) {
       const reason = frame.error ?? validate(item);
       if (reason) { yield { where, reason }; continue; }
       item.id = item.id.trim();
-      const sameId = seen.id.get(item.id);
-      if (sameId !== undefined) {
-        yield { where, reason: `duplicate id "${item.id}", already seen in ${sameId}` };
-        continue;
-      }
-      seen.id.set(item.id, where);
-      // Two ids on one URL are accepted (the URL is metadata), but it is the
-      // one way duplicate content gets in, so say so instead of staying quiet.
-      const sameUrl = seen.url.get(item.url);
-      if (sameUrl === undefined) seen.url.set(item.url, { id: item.id, where });
-      yield { where, item, bytes: frame.bytes, warning: sameUrl && sameUrl.id !== item.id
-        ? `shares its URL with id "${sameUrl.id}" (${sameUrl.where}); both become separate pages` : undefined };
+      yield { ...admit(seen, where, item), bytes: frame.bytes, index: frame.index };
     }
   } catch (err) {
     if (!interrupted) yield { where: name, reason: `cannot read JSON: ${err.message}` };
+  }
+}
+
+/* ---------------- the survey: checking while counting ---------------- */
+
+/**
+ * What the app said about one item during the counting pass. `UNKNOWN` is
+ * "not asked, or no usable answer": such an item takes the ordinary path of
+ * a check batch followed by an upload.
+ */
+export const VERDICT = { UNKNOWN: 0, UNCHANGED: 1, NEEDED: 2, NEEDED_NEW: 3, NEEDED_EXISTING: 4, REJECTED: 5 };
+
+/** One `/check` result as a verdict. */
+export function verdictOf(result) {
+  if (!result || typeof result !== 'object' || typeof result.needed !== 'boolean') return VERDICT.UNKNOWN;
+  if (!result.needed) return VERDICT.UNCHANGED;
+  if (result.exists === true) return VERDICT.NEEDED_EXISTING;
+  if (result.exists === false) return VERDICT.NEEDED_NEW;
+  return VERDICT.NEEDED;
+}
+
+/** Whether the app asked for this item: it goes out without another check. */
+export function isNeeded(verdict) {
+  return verdict === VERDICT.NEEDED || verdict === VERDICT.NEEDED_NEW || verdict === VERDICT.NEEDED_EXISTING;
+}
+
+/** Whether a needed item existed before this run: true, false, or undefined (unknown). */
+export function existedOf(verdict) {
+  return verdict === VERDICT.NEEDED_EXISTING ? true : verdict === VERDICT.NEEDED_NEW ? false : undefined;
+}
+
+/**
+ * A file's identity for "is this still what the survey read?": size, mtime
+ * to the nanosecond and inode (a rewrite-and-rename changes the inode). The
+ * survey takes it before it reads the file, so a write during that read shows
+ * too. A
+ * write that keeps size and mtime is beyond it; the next run compares again,
+ * as it does for every item.
+ */
+export function fileStamp(file) {
+  try { return stampOf(statSync(file, { bigint: true })); } catch { return null; }
+}
+
+/**
+ * What the upload pass does with a file the survey read:
+ *   'skip'  — replay it from the survey: every item is unchanged or was
+ *             rejected, and the file is as the survey saw it. Not read again.
+ *   'known' — read it, and use the survey's verdict per item: an unchanged
+ *             item is skipped, a changed one goes out without another check.
+ *   'read'  — read and check it as if there had been no survey: the file
+ *             changed since, or its survey is incomplete.
+ */
+export function fileAction(plan, stamp) {
+  if (!plan || plan.count === null || plan.verdicts.length !== plan.count || stamp === null || stamp !== plan.stamp) return 'read';
+  if (plan.stubs && plan.stubs.length === plan.count &&
+    plan.verdicts.every((v) => v === VERDICT.UNCHANGED || v === VERDICT.REJECTED)) return 'skip';
+  return 'known';
+}
+
+/**
+ * The counting pass, extended: it already parses every item, so it also
+ * fingerprints each one and asks the app about them in check batches while it
+ * goes on reading. By the end of counting the uploader knows which items need
+ * sending, and a file whose items are all unchanged is not read again.
+ *
+ * Why: on a rerun of 3000 unchanged items, reading and parsing everything a
+ * second time and then checking it was most of the run (see CLAUDE.md).
+ *
+ * Memory per item is a verdict (a small integer) and, until an item of its
+ * file turns out to be needed, a stub of `{ id, url, format }` — keys, never
+ * a body; the same order of size as the run's duplicate-id register. At most
+ * `concurrency` check requests are out at once plus one buffer; when all are
+ * out, counting waits.
+ */
+export class Survey {
+  plans = new Map();
+  buffer = [];
+  running = new Set();
+  gaveUp = false;
+  /**
+   * @param {{ size: number, concurrency: number, format?: string }} options
+   * @param {(checks: object[]) => Promise<object[] | null>} ask one `/check`
+   *   request: answers in request order, or null when the app could not be asked.
+   */
+  constructor(options, ask) { this.options = options; this.ask = ask; }
+  open(file) {
+    // `stamp` is set by the read, from the open file (see `jsonItems`).
+    const plan = { stamp: null, count: null, array: false, verdicts: [], stubs: [] };
+    this.plans.set(file, plan);
+    return plan;
+  }
+  discard(file) { this.plans.delete(file); }
+  async item(plan, frame) {
+    const i = frame.index;
+    plan.array = frame.array;
+    const item = frame.value;
+    const reason = frame.error ?? validate(item);
+    if (reason) { plan.verdicts[i] = VERDICT.REJECTED; plan.stubs?.push({ reason }); return; }
+    const id = item.id.trim();
+    plan.verdicts[i] = VERDICT.UNKNOWN;
+    plan.stubs?.push({ id, url: item.url, format: item.format });
+    if (this.gaveUp) { plan.stubs = null; return; }
+    // The upload applies a --format default before it sends, and the
+    // fingerprint covers the format: hash what will be sent.
+    const format = item.format ?? this.options.format;
+    this.buffer.push({ plan, index: i, check: { id, url: item.url,
+      hash: fingerprint({ title: item.title, format, body: item.body }), lastUpdated: parseLastUpdated(item.lastUpdated) } });
+    if (this.buffer.length >= this.options.size) await this.flush();
+  }
+  async flush() {
+    const batch = this.buffer; this.buffer = [];
+    if (!batch.length || this.gaveUp) return;
+    while (this.running.size >= this.options.concurrency) await Promise.race(this.running);
+    if (this.gaveUp) return;
+    const work = this.send(batch).finally(() => this.running.delete(work));
+    this.running.add(work);
+  }
+  async send(batch) {
+    const results = await this.ask(batch.map((b) => b.check)).catch(() => null);
+    // Answers come in request order; a list that does not line up is no answer.
+    // One check the app did not answer ends the survey: its retries already
+    // took seconds, and against an app that is down the rest would each take
+    // as long. The upload pass then checks as it always did, and its own
+    // reachability rule decides when to stop.
+    if (!results || results.length !== batch.length) { this.gaveUp = true; return; }
+    batch.forEach(({ plan, index, check }, j) => {
+      const verdict = results[j]?.id === check.id ? verdictOf(results[j]) : VERDICT.UNKNOWN;
+      plan.verdicts[index] = verdict;
+      // A file with an item to send is read again; its stubs are not needed.
+      if (verdict !== VERDICT.UNCHANGED) plan.stubs = null;
+    });
+  }
+  async finish() {
+    await this.flush();
+    while (this.running.size) await Promise.race(this.running);
+  }
+}
+
+/**
+ * A 'skip' file, from its survey: the entries `readOneFile` would yield,
+ * through the same identity rules, without reading or parsing the file. The
+ * item is `{ id, url, format }` — all that is reported about a skipped item.
+ *
+ * @returns {Generator<Entry>}
+ */
+export function* replayFile(file, abs, seen, plan) {
+  const name = displayName(file, abs);
+  for (const [i, stub] of plan.stubs.entries()) {
+    const where = plan.array ? `${name}#${i}` : name;
+    if (stub.reason) { yield { where, reason: stub.reason }; continue; }
+    yield { ...admit(seen, where, { id: stub.id, url: stub.url, format: stub.format }), index: i };
   }
 }
 
@@ -795,9 +1036,22 @@ export async function sendBatch(run, entries, onItem = () => {}) {
  * back to full bodies is exactly the extra load a busy app does not need.
  */
 export async function checkBatch(run, entries) {
-  const { base, source, token, timeoutMs, metrics } = run;
-  const payload = JSON.stringify(entries.map(({ item }) => ({ id: item.id, url: item.url,
+  const results = await askCheck(run, entries.map(({ item }) => ({ id: item.id, url: item.url,
     hash: fingerprint(item), lastUpdated: parseLastUpdated(item.lastUpdated) })));
+  if (!results) return null;
+  return { unchanged: new Set(results.filter((r) => r.needed === false).map((r) => r.id)),
+    // An older app does not say; `undefined` then means "unknown".
+    exists: new Map(results.filter((r) => typeof r.exists === 'boolean').map((r) => [r.id, r.exists])) };
+}
+
+/**
+ * One `POST …/check` of ready-made fingerprints. The results with an id, in
+ * the app's order (which is the request's), or null when the app could not
+ * be asked.
+ */
+export async function askCheck(run, checks) {
+  const { base, source, token, timeoutMs, metrics } = run;
+  const payload = JSON.stringify(checks);
   for (let attempt = 0; ; attempt++) {
     if (interrupted) return null;
     let status = null, response;
@@ -809,12 +1063,7 @@ export async function checkBatch(run, entries) {
       });
       status = response.status;
       const body = await response.json();
-      if (response.ok && Array.isArray(body.results)) {
-        const results = body.results.filter((r) => r && typeof r.id === 'string');
-        return { unchanged: new Set(results.filter((r) => r.needed === false).map((r) => r.id)),
-          // An older app does not say; `undefined` then means "unknown".
-          exists: new Map(results.filter((r) => typeof r.exists === 'boolean').map((r) => [r.id, r.exists])) };
-      }
+      if (response.ok && Array.isArray(body.results)) return body.results.filter((r) => r && typeof r.id === 'string');
     } catch { /* retried below when it makes sense */ }
     if (interrupted || !mayRetry(status, attempt)) return null;
     metrics.retries++; await sleep(retryDelay(response, attempt));
@@ -1171,7 +1420,27 @@ export async function main(argv = process.argv.slice(2)) {
   const seen = newSeen();
   const display = progress(args.quiet);
   const fileErrors = new Map();
-  const sizes = await countItems(files, countable, (done, total) => display.counting(done, total), fileErrors);
+  const metrics = { requests: 0, bytes: 0, retries: 0, queueMs: 0, extractMs: 0, embedMs: 0, storeMs: 0, embeddedChunks: 0, reusedChunks: 0 };
+  const run = { base, source, token, force: args.force, timeoutMs, metrics };
+  const sourcePages = sources.find((s) => s.id === source)?.pages;
+  // A fingerprint proves the content is present, but cannot prove --force
+  // reprocessed it; so neither the pre-check nor the recovery runs with it.
+  const canVerify = !args.force && capabilities?.fingerprintVersion === 1;
+  const checking = args.check && canVerify && sourcePages > 0;
+  const uploadSize = Math.min(args.batchSize, capabilities?.maxItems ?? 1000);
+  const uploadBytes = Math.min(args.batchBytes, capabilities?.maxBytes ?? args.batchBytes);
+  const checkSize = Math.min(CHECK_BATCH, capabilities?.maxItems ?? 1000);
+  // With the pre-check on, counting asks the app about every item as it goes.
+  const survey = checking && !args.dryRun
+    ? new Survey({ size: checkSize, concurrency: args.concurrency, format: args.format }, (checks) => askCheck(run, checks))
+    : null;
+  const sizes = await countItems(files, countable, (done, total) => display.counting(done, total), fileErrors, survey);
+  await survey?.finish();
+  // Every file has its verdicts: the upload pass sends only what is needed,
+  // so its batches are upload batches. A FIFO, or a check that failed, keeps
+  // the check batches for the items without one.
+  const surveyed = survey !== null && files.every((f) => fileErrors.has(f) ||
+    survey.plans.get(f)?.verdicts.every((v) => v !== VERDICT.UNKNOWN));
   let totalItems = sizes.size === files.length ? [...sizes.values()].reduce((sum, n) => sum + n, 0) : null;
   let read = 0;
   let rejectedCount = 0;
@@ -1195,7 +1464,6 @@ export async function main(argv = process.argv.slice(2)) {
   const handledCount = () => Object.values(counts).reduce((sum, n) => sum + n, 0);
   const tick = () => display.update(args.dryRun ? read + rejectedCount : handledCount(), totalItems, counts);
   tick();
-  const metrics = { requests: 0, bytes: 0, retries: 0, queueMs: 0, extractMs: 0, embedMs: 0, storeMs: 0, embeddedChunks: 0, reusedChunks: 0 };
   const record = ({ where, item }, outcome) => {
     if (outcome.interrupted || outcome.notSent) { if (outcome.inFlight) inFlight++; else notSent++; return; }
     const status = Object.hasOwn(counts, outcome.status) ? outcome.status : 'failed';
@@ -1209,14 +1477,6 @@ export async function main(argv = process.argv.slice(2)) {
     tick();
     if (args.verbose) display.log(report(status, where, item, outcome.reason));
   };
-  const run = { base, source, token, force: args.force, timeoutMs, metrics };
-  const sourcePages = sources.find((s) => s.id === source)?.pages;
-  // A fingerprint proves the content is present, but cannot prove --force
-  // reprocessed it; so neither the pre-check nor the recovery runs with it.
-  const canVerify = !args.force && capabilities?.fingerprintVersion === 1;
-  const checking = args.check && canVerify && sourcePages > 0;
-  const uploadSize = Math.min(args.batchSize, capabilities?.maxItems ?? 1000);
-  const uploadBytes = Math.min(args.batchBytes, capabilities?.maxBytes ?? args.batchBytes);
 
   /**
    * Items whose answer was lost — a timeout, a broken connection — asked about
@@ -1252,9 +1512,11 @@ export async function main(argv = process.argv.slice(2)) {
     // With the pre-check on, the buffer is a *check* batch: one request asks
     // about up to 500 items, and only the changed ones go out, in upload-sized
     // slices. Measured on a rerun of unchanged items: see CLAUDE.md.
-    batchSize: checking ? Math.min(CHECK_BATCH, capabilities?.maxItems ?? 1000) : uploadSize,
-    batchBytes: checking ? CHECK_BYTES : uploadBytes,
-    flushMs: checking ? 300 : 25,
+    // Once the survey has answered for every item, only changed items reach
+    // the uploader and they go out in upload batches straight away.
+    batchSize: checking && !surveyed ? checkSize : uploadSize,
+    batchBytes: checking && !surveyed ? CHECK_BYTES : uploadBytes,
+    flushMs: checking && !surveyed ? 300 : 25,
   }, async (batch) => {
     const open = new Set(batch);
     const complete = (entry, outcome) => { if (open.delete(entry)) record(entry, outcome); };
@@ -1262,12 +1524,14 @@ export async function main(argv = process.argv.slice(2)) {
       let needed = batch;
       // A source that was empty when the run began held none of these ids.
       if (sourcePages === 0) batch.forEach((e) => { e.existed = false; });
-      if (checking) {
-        const known = await checkBatch(run, batch);
+      // Items the survey already found changed are not asked about again.
+      const unknown = checking ? batch.filter((e) => !e.surveyed) : [];
+      if (unknown.length) {
+        const known = await checkBatch(run, unknown);
         if (known) {
-          batch.forEach((e) => { e.existed = known.exists.get(e.item.id); });
-          needed = batch.filter((e) => !known.unchanged.has(e.item.id));
-          batch.filter((e) => known.unchanged.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
+          unknown.forEach((e) => { e.existed = known.exists.get(e.item.id); });
+          needed = batch.filter((e) => e.surveyed || !known.unchanged.has(e.item.id));
+          unknown.filter((e) => known.unchanged.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
         }
       }
       for (const slice of slices(needed, uploadSize, uploadBytes)) {
@@ -1287,7 +1551,10 @@ export async function main(argv = process.argv.slice(2)) {
   for (const file of files) {
     if (interrupted || unreachable) break;
     let actual = 0;
-    for await (const entry of readOneFile(file, abs, seen, fileErrors.get(file))) {
+    const plan = survey?.plans.get(file);
+    const action = plan ? fileAction(plan, fileStamp(file)) : 'read';
+    const entries = action === 'skip' ? replayFile(file, abs, seen, plan) : readOneFile(file, abs, seen, fileErrors.get(file));
+    for await (const entry of entries) {
       if (interrupted || unreachable) break;
       actual++;
       if (entry.reason) {
@@ -1303,10 +1570,16 @@ export async function main(argv = process.argv.slice(2)) {
         if (entry.item.format === undefined) {
           if (args.format) { entry.item.format = args.format; defaulted++; }
         } else if (args.format) ownFormat++;
-        if (!args.dryRun) await uploader.add(entry);
+        const verdict = action === 'read' ? VERDICT.UNKNOWN : plan.verdicts[entry.index] ?? VERDICT.UNKNOWN;
+        if (verdict === VERDICT.UNCHANGED) record(entry, { status: 'skipped', reason: 'unchanged: fingerprint matched' });
+        else if (!args.dryRun) {
+          if (isNeeded(verdict)) { entry.surveyed = true; entry.existed = existedOf(verdict); }
+          await uploader.add(entry);
+        }
       }
       tick();
     }
+    survey?.discard(file);
     if (interrupted || unreachable) break;
     if (totalItems !== null) totalItems += actual - sizes.get(file);
     sizes.set(file, actual);

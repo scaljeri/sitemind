@@ -138,6 +138,29 @@ test('Upload script against the real app', async (t) => {
       assert.equal(embedCalls.length, 0);
       assert.equal(store.pageState({ source: 'a', externalId: 'unicode' })?.sourceUpdated, Date.parse('2026-09-11T10:00:00Z'));
     });
+    await t.test('A rerun asks about each item once, while counting, and sends only what changed', async () => {
+      // One changed file among 80, and one changed item in the middle of an
+      // array: the survey's verdicts must land on exactly those, by position,
+      // and the upload pass must not check them a second time.
+      writeFileSync(join(folder, '7.json'), JSON.stringify({ ...items[7], body: `${items[7]!.body} Revised.` }));
+      const list = join(dir, 'list.json');
+      const listItems = Array.from({ length: 5 }, (_, i) => ({ id: `list-${i}`, url: `https://example.test/list/${i}`,
+        format: 'text', body: `List entry ${i} explains the plugin settings of the workspace in some detail.` }));
+      writeFileSync(list, JSON.stringify(listItems));
+      assert.match((await invoke(base, list)).stdout, /5 new/);
+      uploads = 0; checks = 0; checkedItems = []; uploadedItems = [];
+      const rerun = await invoke(base, folder);
+      assert.match(rerun.stdout, /0 new, 1 updated, 79 skipped, 0 failed/);
+      assert.deepEqual(uploadedItems, [1]); assert.equal(checkedItems.reduce((sum, n) => sum + n, 0), 80);
+      writeFileSync(list, JSON.stringify(listItems.map((item, i) => (i === 3 ? { ...item, body: `${item.body} Changed.` } : item))));
+      uploads = 0; checks = 0; checkedItems = []; uploadedItems = []; embedCalls = [];
+      const partial = await invoke(base, list);
+      assert.match(partial.stdout, /0 new, 1 updated, 4 skipped, 0 failed/);
+      assert.deepEqual(uploadedItems, [1]); assert.deepEqual(checkedItems, [5]);
+      // The item sent is the one that changed, not its neighbour by position.
+      const embedded = embedCalls.flat().join('\n');
+      assert.match(embedded, /List entry 3 .*Changed\./s); assert.doesNotMatch(embedded, /List entry [0124]/);
+    });
     await t.test('A small text change reuses the unchanged chunk, a title change does not', async () => {
       const page = { id: 'sections', url: 'https://example.test/sections', title: 'Manual', format: 'markdown',
         body: '## Installation\n\nInstall the plugin using the workspace settings. Follow the installation instructions carefully.\n\n' +

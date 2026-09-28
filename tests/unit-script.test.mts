@@ -14,11 +14,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync, renameSync, utimesSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   BatchUploader, UNREACHABLE_AFTER, describeNetworkError, fingerprint, formatDuration, newSeen, normalizeBase,
   parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
   snapshotDue, validate, mayRetry, RETRIES, errorText, parseLastUpdated, recoveredStatus, slices,
-  interruptLine, timeoutHint, idleDeadline,
+  interruptLine, timeoutHint, idleDeadline, Survey, VERDICT, verdictOf, existedOf, isNeeded, fileAction,
+  fileStamp, replayFile, readOneFile, countItems, textItems, readSmallFile,
 } from '../scripts/upload.js';
 
 /** A stream that remembers what was written to it, instead of a terminal. */
@@ -707,5 +712,193 @@ test('Unit — scripts/upload.js', async (t) => {
     // A test process that imports it would otherwise ignore its runner's SIGTERM.
     assert.equal(process.listenerCount('SIGTERM'), 0);
     assert.equal(process.listenerCount('SIGHUP'), 0);
+  });
+
+  /* ---------------- the survey: checking while counting ---------------- */
+
+  const collect = async <T,>(iterable: AsyncIterable<T> | Iterable<T>) => { const out: T[] = []; for await (const x of iterable) out.push(x); return out; };
+  /** A check that answers "needed" for the ids in `needed` and "unchanged" for the rest, in request order. */
+  const answering = (needed: Set<string>, log: { id: string, hash: string }[][] = []) =>
+    async (checks: { id: string, hash: string }[]) => { log.push(checks); return checks.map((c) => ({ id: c.id, exists: true, needed: needed.has(c.id) })); };
+  const survey = async (files: string[], ask: (checks: any[]) => Promise<any>, options = {}) => {
+    const s = new Survey({ size: 500, concurrency: 2, ...options }, ask);
+    const sizes = await countItems(files, new Set(files), () => {}, new Map(), s);
+    await s.finish();
+    return { s, sizes };
+  };
+  const tmp = () => mkdtempSync(join(tmpdir(), 'sitemind-survey-'));
+
+  await t.test('verdictOf: an answer becomes a verdict, and anything unusable is unknown', () => {
+    assert.equal(verdictOf({ id: 'a', needed: false, exists: true }), VERDICT.UNCHANGED);
+    assert.equal(verdictOf({ id: 'a', needed: true, exists: true }), VERDICT.NEEDED_EXISTING);
+    assert.equal(verdictOf({ id: 'a', needed: true, exists: false }), VERDICT.NEEDED_NEW);
+    assert.equal(verdictOf({ id: 'a', needed: true }), VERDICT.NEEDED); // an older app does not say
+    for (const junk of [null, undefined, 'x', {}, { needed: 'no' }]) assert.equal(verdictOf(junk), VERDICT.UNKNOWN);
+    assert.deepEqual([VERDICT.NEEDED_EXISTING, VERDICT.NEEDED_NEW, VERDICT.NEEDED].map(existedOf), [true, false, undefined]);
+    assert.deepEqual(Object.values(VERDICT).filter(isNeeded), [VERDICT.NEEDED, VERDICT.NEEDED_NEW, VERDICT.NEEDED_EXISTING]);
+  });
+
+  await t.test('fileAction: a file is replayed only when it is as surveyed and nothing in it is needed', () => {
+    const plan = (verdicts: number[], stubs: object[] | null = verdicts.map(() => ({ id: 'x', url: 'u' }))) =>
+      ({ stamp: 's1', count: verdicts.length, array: true, verdicts, stubs });
+    const { UNCHANGED: U, REJECTED: R, NEEDED_EXISTING: N, UNKNOWN: Q } = VERDICT;
+    assert.equal(fileAction(plan([U, R, U]), 's1'), 'skip');
+    assert.equal(fileAction(plan([U, R, U]), 's2'), 'read'); // changed since the survey
+    assert.equal(fileAction(plan([U, R, U]), null), 'read'); // gone, or no longer a regular file
+    assert.equal(fileAction(plan([U, N, U], null), 's1'), 'known');
+    assert.equal(fileAction(plan([U, Q]), 's1'), 'known'); // unasked items take the ordinary path
+    assert.equal(fileAction({ ...plan([U]), count: null }, 's1'), 'read'); // the survey never finished it
+    assert.equal(fileAction({ ...plan([U, U]), count: 3 }, 's1'), 'read');
+    assert.equal(fileAction(undefined, 's1'), 'read');
+  });
+
+  await t.test('Survey: verdicts land by position; a needed item drops its file\'s stubs', async () => {
+    const dir = tmp();
+    try {
+      const one = join(dir, 'one.json'), list = join(dir, 'list.json');
+      writeFileSync(one, JSON.stringify({ id: ' a ', url: 'https://x.test/a', body: 'A' }));
+      writeFileSync(list, JSON.stringify([{ id: 'b', url: 'https://x.test/b', body: 'B' }, { id: 'c', url: 'https://x.test/c', body: 'C' },
+        { id: 'd', url: 'javascript:alert(1)', body: 'D' }, { id: 'e', url: 'https://x.test/e', body: 'E' }]));
+      const log: { id: string, hash: string }[][] = [];
+      const { s, sizes } = await survey([one, list], answering(new Set(['c']), log));
+      assert.equal(sizes.get(list), 4);
+      assert.deepEqual(log.flat().map((c) => c.id).sort(), ['a', 'b', 'c', 'e']); // trimmed, and never the rejected one
+      const a = s.plans.get(one), l = s.plans.get(list);
+      assert.deepEqual(a.verdicts, [VERDICT.UNCHANGED]);
+      assert.deepEqual(a.stubs, [{ id: 'a', url: 'https://x.test/a', format: undefined }]);
+      assert.equal(fileAction(a, fileStamp(one)), 'skip');
+      assert.deepEqual(l.verdicts, [VERDICT.UNCHANGED, VERDICT.NEEDED_EXISTING, VERDICT.REJECTED, VERDICT.UNCHANGED]);
+      assert.equal(l.stubs, null);
+      assert.equal(fileAction(l, fileStamp(list)), 'known');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('Survey: answers that do not line up count as no answer', async () => {
+    const dir = tmp();
+    try {
+      const list = join(dir, 'list.json');
+      writeFileSync(list, JSON.stringify([{ id: 'b', url: 'https://x.test/b', body: 'B' }, { id: 'c', url: 'https://x.test/c', body: 'C' }]));
+      // Swapped: the verdict of c must never land on b.
+      const { s } = await survey([list], async (checks) => [...checks].reverse().map((c) => ({ id: c.id, needed: false })));
+      assert.deepEqual(s.plans.get(list).verdicts, [VERDICT.UNKNOWN, VERDICT.UNKNOWN]);
+      assert.equal(fileAction(s.plans.get(list), fileStamp(list)), 'known');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('Survey: one unanswered check ends it, and the rest takes the ordinary path', async () => {
+    const dir = tmp();
+    try {
+      const files = Array.from({ length: 6 }, (_, i) => join(dir, `${i}.json`));
+      files.forEach((f, i) => writeFileSync(f, JSON.stringify({ id: String(i), url: `https://x.test/${i}`, body: 'x' })));
+      let asked = 0;
+      const { s } = await survey(files, async () => { asked++; return null; }, { size: 2, concurrency: 1 });
+      // An app that is down would otherwise cost every check batch its retries.
+      assert.equal(asked, 1);
+      for (const f of files) assert.notEqual(fileAction(s.plans.get(f), fileStamp(f)), 'skip');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('Survey: never more checks at once than concurrency, and counting waits for a slot', async () => {
+    const dir = tmp();
+    try {
+      const files = Array.from({ length: 12 }, (_, i) => join(dir, `${i}.json`));
+      files.forEach((f, i) => writeFileSync(f, JSON.stringify({ id: String(i), url: `https://x.test/${i}`, body: 'x' })));
+      let active = 0, peak = 0, asked = 0;
+      const { s } = await survey(files, async (checks) => {
+        asked++; peak = Math.max(peak, ++active);
+        await new Promise((r) => setTimeout(r, 20));
+        active--; return checks.map((c: { id: string }) => ({ id: c.id, needed: false }));
+      }, { size: 1, concurrency: 2 });
+      assert.equal(asked, 12); assert.equal(peak, 2);
+      assert(files.every((f) => fileAction(s.plans.get(f), fileStamp(f)) === 'skip'));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('Survey: the fingerprint is of what will be sent, --format default included', async () => {
+    const dir = tmp();
+    try {
+      const file = join(dir, 'a.json');
+      const item = { id: 'a', url: 'https://x.test/a', title: 'T', body: '# Heading', lastUpdated: '2026-09-01T10:00:00' };
+      writeFileSync(file, JSON.stringify(item));
+      const log: { id: string, hash: string, lastUpdated?: number }[][] = [];
+      await survey([file], answering(new Set(), log), { format: 'markdown' });
+      assert.equal(log[0]![0]!.hash, fingerprint({ ...item, format: 'markdown' }));
+      assert.notEqual(log[0]![0]!.hash, fingerprint(item));
+      assert.equal(log[0]![0]!.lastUpdated, Date.UTC(2026, 8, 1, 10));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('replayFile yields what readOneFile yields, identity rules included', async () => {
+    const dir = tmp();
+    try {
+      const files = [join(dir, 'a.json'), join(dir, 'b.json'), join(dir, 'c.json')];
+      writeFileSync(files[0]!, JSON.stringify([{ id: 'x', url: 'https://x.test/shared', body: 'X', format: 'html' },
+        { id: 'y', url: 'https://x.test/y' }, { id: 'z', url: 'https://x.test/shared', body: 'Z' }]));
+      writeFileSync(files[1]!, JSON.stringify({ id: ' x ', url: 'https://x.test/other', body: 'duplicate id' }));
+      writeFileSync(files[2]!, JSON.stringify({ id: 'w', url: 'https://x.test/w', body: 'W' }));
+      const { s } = await survey(files, answering(new Set()));
+      const shape = (e: any) => ({ where: e.where, reason: e.reason, warning: e.warning, index: e.reason ? undefined : e.index,
+        item: e.item && { id: e.item.id, url: e.item.url, format: e.item.format } });
+      const read = newSeen(), replayed = newSeen();
+      for (const file of files) {
+        assert.equal(fileAction(s.plans.get(file), fileStamp(file)), 'skip');
+        assert.deepEqual((await collect(replayFile(file, dir, replayed, s.plans.get(file)))).map(shape),
+          (await collect(readOneFile(file, dir, read))).map(shape));
+      }
+      assert.deepEqual([...replayed.id], [...read.id]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('fileStamp: a file written after the survey is read again, not replayed', async () => {
+    const dir = tmp();
+    try {
+      const file = join(dir, 'a.json'), other = join(dir, 'b.json');
+      const write = (body: string) => writeFileSync(file, JSON.stringify({ id: 'a', url: 'https://x.test/a', body }));
+      const surveyed = async () => (await survey([file], answering(new Set()))).s.plans.get(file);
+      write('one');
+      let plan = await surveyed();
+      assert.equal(fileAction(plan, fileStamp(file)), 'skip');
+      write('four'); // a different size
+      assert.equal(fileAction(plan, fileStamp(file)), 'read');
+      plan = await surveyed();
+      write('five'); // the same size: only the mtime tells
+      const { atime, mtime } = statSync(file);
+      utimesSync(file, atime, new Date(mtime.getTime() + 1000));
+      assert.equal(fileAction(plan, fileStamp(file)), 'read');
+      plan = await surveyed();
+      writeFileSync(other, JSON.stringify({ id: 'a', url: 'https://x.test/a', body: 'five' }));
+      utimesSync(other, statSync(file).atime, statSync(file).mtime);
+      renameSync(other, file); // replaced by rename: same size and mtime, another inode
+      assert.equal(fileAction(plan, fileStamp(file)), 'read');
+      rmSync(file);
+      assert.equal(fileAction(plan, fileStamp(file)), 'read');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('textItems: a whole object skips the scanner but frames and fails like it', async () => {
+    for (const text of ['{"id":"a","body":"é😀"}', ' \n{ "id": "a" }\t\r\n', '[{"id":1},{"id":2}]', '"just a string"', '{}']) {
+      assert.deepEqual(await collect(textItems(text)), await collect(parseJsonItems([text])), text);
+    }
+    for (const text of ['{} {}', '{"x":}', '{"a":1} extra', '{"unterminated', '﻿{}']) {
+      const expected = await collect(parseJsonItems([text])).then(() => null, (err: Error) => err.message);
+      assert(expected, text);
+      await assert.rejects(collect(textItems(text)), { message: expected });
+    }
+  });
+
+  await t.test('readSmallFile: a large file or a FIFO is left to the stream, without blocking', async () => {
+    const dir = tmp();
+    try {
+      const file = join(dir, 'a.json');
+      writeFileSync(file, '{"id":"a"}');
+      assert.deepEqual(readSmallFile(file), { text: '{"id":"a"}', stamp: fileStamp(file) });
+      assert.deepEqual(readSmallFile(file, 4), { text: null, stamp: fileStamp(file) });
+      assert.deepEqual(readSmallFile(join(dir, 'missing.json')), { text: null, stamp: null });
+      const fifo = join(dir, 'f.json');
+      const made = await new Promise<boolean>((r) => execFile('mkfifo', [fifo], (err) => r(!err)));
+      if (!made) return;
+      // Without O_NONBLOCK this open would wait for a writer forever.
+      assert.deepEqual(readSmallFile(fifo), { text: null, stamp: null });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
