@@ -36,6 +36,27 @@ export class ModelError extends Error {
 }
 
 /**
+ * The model server answered, but the answer cannot be used: the wrong number
+ * of vectors, vectors of differing length, or a dimension that no longer
+ * matches the index. A subclass of `ModelError` so that it still reaches the
+ * uploader with its message, but *not* an outage — `countsAsOutage` in
+ * request.ts says no to it. Its status used to be `null`, the shape of a refused
+ * connection, so one item with a mismatch put the app offline for every visitor
+ * and started a reconnect loop that could not fix anything: the server was up,
+ * the content or the config was wrong. Not retried and not split either; the
+ * same input gives the same answer.
+ */
+export class ModelOutputError extends ModelError {
+  constructor(message: string, hint?: string) {
+    super(message, hint, null);
+    this.name = 'ModelOutputError';
+  }
+}
+
+/** What a request is for; the hint on an HTTP error differs per kind. */
+export type CallKind = 'chat' | 'embed';
+
+/**
  * How long we wait on the model server before we call it an outage. Without
  * this limit a request hung until undici's default of 300 s: measured, a
  * hanging server only came back after 396 s, and then as a bare `TypeError:
@@ -78,20 +99,84 @@ export function isCompleteFinish(reason: string | null | undefined): boolean {
  * the deadline therefore applies up to the headers; after that `IDLE_TIMEOUT_MS`
  * takes over (silence is the real failure signal).
  */
-export function withDeadline(signal: AbortSignal | undefined, ms: number): {
+export function withDeadline(signal: AbortSignal | undefined, ms: number, turn?: LineTurn): {
   signal: AbortSignal;
   detach: () => void;
 } {
   const deadline = new AbortController();
-  const timer = setTimeout(
-    () => deadline.abort(new DOMException(`Timeout after ${ms} ms`, 'TimeoutError')),
-    ms,
-  );
-  timer.unref?.();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      unwatch?.();
+      deadline.abort(new DOMException(`Timeout after ${ms} ms`, 'TimeoutError'));
+    }, ms);
+    timer.unref?.();
+  };
+  // Every answer the host gives to one of our other requests restarts this
+  // clock, a bounded number of times; see `HostLine`.
+  let restarts = 0;
+  const unwatch = turn?.watch(() => {
+    if (deadline.signal.aborted || restarts >= turn.peakOthers()) return;
+    restarts++;
+    arm();
+  });
+  arm();
   return {
     signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
-    detach: () => clearTimeout(timer),
+    detach: () => { clearTimeout(timer); unwatch?.(); },
   };
+}
+
+/** One request's place on a `HostLine`. */
+export interface LineTurn {
+  /** Calls `onProgress` whenever the host answers another request; returns the unsubscribe. */
+  watch(onProgress: () => void): () => void;
+  /** The most other requests that were on the line together with this one. */
+  peakOthers(): number;
+  /** `answered`: the host gave an HTTP answer, so it made progress. */
+  leave(answered: boolean): void;
+}
+
+/**
+ * Our own in-flight requests to one host, so that a deadline measures whether
+ * the *host* still makes progress rather than how long this request waited.
+ *
+ * A CPU Ollama embeds one request at a time; a second request waits inside
+ * Ollama until the first is done. With the clock running from the moment it
+ * was sent, that wait counted towards its 120 s: measured with bge-m3 on a Pi
+ * 5, the second slot's batch passed the deadline without having started, was
+ * split, and every half was computed again.
+ *
+ * So each answer the host gives to one of our requests restarts the clock of
+ * the others. "Start the clock when the requests sent earlier are done" is not
+ * enough: two requests sent in the same tick reach the server in either order
+ * (a reused keep-alive socket beats a new connection), and the one that was
+ * "first" then timed out behind the other. The restarts are bounded by the
+ * most other requests that shared the line with it, so on a parallel server
+ * (a GPU) a request that hangs while the others keep finishing still fails,
+ * after at most that many deadlines — and the line is never longer than
+ * `server.embedConcurrency`. On a parallel server nothing else changes: a
+ * deadline is a failure detector, not a pace.
+ */
+export class HostLine {
+  private turns = new Set<{ peak: number; listeners: Set<() => void> }>();
+
+  enter(): LineTurn {
+    const others = this.turns.size;
+    for (const t of this.turns) t.peak = Math.max(t.peak, others);
+    const turn = { peak: others, listeners: new Set<() => void>() };
+    this.turns.add(turn);
+    return {
+      watch: (fn) => { turn.listeners.add(fn); return () => turn.listeners.delete(fn); },
+      peakOthers: () => turn.peak,
+      leave: (answered) => {
+        if (!this.turns.delete(turn)) return;
+        if (!answered) return;
+        for (const t of this.turns) for (const fn of t.listeners) fn();
+      },
+    };
+  }
 }
 
 /**
@@ -129,13 +214,15 @@ export function unwrapError(detail: string): string {
   }
 }
 
+
 /**
  * Every status has its own next step; "try again" helps nobody. The next step
  * differs per protocol: with Ollama you fetch a model with `ollama pull`, with
  * vLLM the model is fixed when the server starts and a 404 is therefore a wrong
  * name in the config.
  */
-export function hintForStatus(status: number, protocol: Protocol): string | undefined {
+export function hintForStatus(status: number, protocol: Protocol, call: CallKind = 'chat'): string | undefined {
+  if (call === 'embed' && [400, 413, 422].includes(status)) return embedInputHint(status, protocol);
   if (status === 404) {
     return protocol === 'ollama'
       ? 'Fetch the model with `ollama pull <model>`, or check the name.'
@@ -148,6 +235,20 @@ export function hintForStatus(status: number, protocol: Protocol): string | unde
   }
   if (status >= 500) return 'Not enough memory or a crashed model process; look in the server log.';
   return undefined;
+}
+
+/**
+ * An embed request that is refused is about its input, not about a chat
+ * template: it used to carry the chat hint about Gemma's system role, which
+ * sends you looking in the wrong half of the config. The usual cause is a text
+ * longer than the embedding model's window, or a batch larger than the server
+ * takes in one go.
+ */
+function embedInputHint(status: number, protocol: Protocol): string {
+  if (status === 413) return 'The embed request was too large for this server; lower "server.embedBatchBytes" or "server.embedBatchSize".';
+  return protocol === 'ollama'
+    ? 'Ollama refused the embed input. Check that "embed.model" is an embedding model; a text longer than the model\'s window is the other usual cause — lower "chunk.targetChars".'
+    : 'The embedding server refused the input, usually because a text is longer than the embedding model\'s window. Lower "chunk.targetChars", or raise the window at the server (vLLM: --max-model-len; llama.cpp: --ubatch-size).';
 }
 
 const OLLAMA_NOT_STARTED =
@@ -166,15 +267,22 @@ export function unreachableHint(protocol: Protocol | null): string {
  * body: a JSON call used to leave its timer plus an `AbortSignal.any` behind
  * for the full 120 s — thousands of them during a bulk upload.
  */
+interface CallOptions {
+  signal?: AbortSignal;
+  timeoutMs: number;
+  call: CallKind;
+  /** This request's place among our requests to the host; see `HostLine`. */
+  turn?: LineTurn;
+}
+
 async function open(
   host: string,
   path: string,
   body: unknown,
   protocol: Protocol,
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
+  { signal, timeoutMs, call, turn }: CallOptions,
 ): Promise<{ res: Response; deadline: ReturnType<typeof withDeadline> }> {
-  const deadline = withDeadline(signal, timeoutMs);
+  const deadline = withDeadline(signal, timeoutMs, turn);
   let res: Response;
   try {
     res = await fetch(new URL(path, host), {
@@ -219,7 +327,7 @@ async function open(
     deadline.detach();
     throw new ModelError(
       `${host}${path} gave HTTP ${res.status}: ${unwrapError(detail).slice(0, 400)}`,
-      hintForStatus(res.status, protocol),
+      hintForStatus(res.status, protocol, call),
       res.status,
     );
   }
@@ -240,7 +348,7 @@ export async function postStream(
   signal: AbortSignal | undefined,
   timeoutMs: number,
 ): Promise<Response> {
-  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  const { res, deadline } = await open(host, path, body, protocol, { signal, timeoutMs, call: 'chat' });
   deadline.detach();
   return res;
 }
@@ -251,10 +359,10 @@ export async function postJson(
   path: string,
   body: unknown,
   protocol: Protocol,
-  signal?: AbortSignal,
-  timeoutMs = REQUEST_TIMEOUT_MS,
+  opts: { signal?: AbortSignal; timeoutMs?: number; call?: CallKind; turn?: LineTurn } = {},
 ): Promise<unknown> {
-  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  const { signal, timeoutMs = REQUEST_TIMEOUT_MS, call = 'embed', turn } = opts;
+  const { res, deadline } = await open(host, path, body, protocol, { signal, timeoutMs, call, turn });
   try {
     return await readJson(res, signal);
   } catch (err) {
@@ -281,7 +389,7 @@ export async function postDiscard(
   signal?: AbortSignal,
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<void> {
-  const { res, deadline } = await open(host, path, body, protocol, signal, timeoutMs);
+  const { res, deadline } = await open(host, path, body, protocol, { signal, timeoutMs, call: 'chat' });
   try {
     await res.body?.cancel().catch(() => {});
   } finally {

@@ -395,3 +395,58 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('An unusable embedding answer fails the item and leaves the model server online', async () => {
+  // A vector count or a dimension that is off came out as a ModelError with
+  // status null — the shape of a refused connection — so one item put the app
+  // offline for every visitor and started a reconnect that fixed nothing.
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-mismatch-'));
+  let mode: 'ok' | 'dims' | 'count' = 'ok';
+  const model = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'embed' }, { id: 'chat' }] }));
+    if (req.url === '/v1/embeddings') {
+      const input: string[] = mode === 'count' ? body.input.slice(1) : body.input;
+      return res.end(JSON.stringify({ data: input.map((_: string, index: number) => ({
+        index, embedding: mode === 'dims' ? [1, 0] : [1, 0, 0] })) }));
+    }
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve));
+  const host = `http://127.0.0.1:${(model.address() as { port: number }).port}`;
+  const configFile = join(dir, 'config.json');
+  writeFileSync(configFile, JSON.stringify({
+    sources: [{ id: 'a', title: 'A' }],
+    chat: { host, protocol: 'openai', model: 'chat', warmup: false },
+    embed: { host, protocol: 'openai', model: 'embed' }, dbPath: join(dir, 'app.db'),
+  }));
+  const cfg = await loadConfig(configFile);
+  const { app, connectModels } = await createApp(cfg, 'test-token');
+  const push = async (id: string) => (await app.inject({ method: 'POST', url: '/api/upload/a',
+    headers: { authorization: 'Bearer test-token' },
+    payload: { id, url: `https://example.test/${id}`, format: 'text', body: `Plugin ${id} is configured in the settings file.` } })).json();
+  try {
+    assert((await connectModels()).ok);
+    assert.equal((await push('first')).new, 1);
+
+    mode = 'dims';
+    const dims = await push('second');
+    assert.equal(dims.failed, 1);
+    assert.match(dims.results[0].reason, /2 dimensions while the index contains 3/);
+    assert.equal((await app.inject('/api/status')).json().ollama.ok, true, 'a dimension mismatch put the app offline');
+
+    mode = 'count';
+    const count = await push('third');
+    assert.equal(count.failed, 1);
+    assert.match(count.results[0].reason, /0 embeddings for 1 texts/);
+    assert.equal((await app.inject('/api/status')).json().ollama.ok, true, 'a count mismatch put the app offline');
+  } finally {
+    await app.close();
+    model.closeAllConnections();
+    await new Promise<void>((resolve) => model.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

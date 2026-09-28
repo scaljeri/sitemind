@@ -335,7 +335,7 @@ export function rewriteAnchor(oldUrl: string, newUrl: string, anchorUrl: string)
 
 /**
  * A page whose vectors have a different dimension than the model's pinned one.
- * `indexPage` turns it into a `ModelError` with the next step; the store only
+ * `indexPage` turns it into a `ModelOutputError` with the next step; the store only
  * knows that the numbers differ.
  */
 export class EmbedDimensionConflict extends Error {

@@ -1,13 +1,17 @@
 import type { AppConfig } from './config.js';
 import { embeddableText } from './chunk.js';
 import { runJob } from './extract-pool.js';
-import { ModelError, resolveEmbedModel } from './provider.js';
+import { resolveEmbedModel } from './provider.js';
+import { ModelOutputError } from './model.js';
 import { embedDocuments } from './embed-batcher.js';
 import { EmbedDimensionConflict, type Store } from './store.js';
 
-/** The index-wide dimension check failed; see `indexPage`. */
-export function dimensionError(model: string, dim: number, known: number): ModelError {
-  return new ModelError(
+/**
+ * The index-wide dimension check failed; see `indexPage`. Not an outage: the
+ * server answered, the index and the model disagree.
+ */
+export function dimensionError(model: string, dim: number, known: number): ModelOutputError {
+  return new ModelOutputError(
     `Model "${model}" now yields ${dim} dimensions while the index contains ${known}. ` +
       `All existing pages would become unfindable by meaning. Give the model a ` +
       `different name in the config, or delete the index (index.db, index.db-wal, index.db-shm) ` +
@@ -125,8 +129,8 @@ export async function indexPage(
   });
   // All missing texts in one call. Slicing them here and awaiting slice after
   // slice kept a large page at one batch in flight, while the batcher already
-  // cuts to `embedBatchSize`/`embedBatchBytes` and fills every
-  // `embedConcurrency` slot on its own.
+  // cuts to `embedBatchSize`/`embedBatchBytes` and fills every document slot
+  // (`documentSlots`) on its own.
   if (missing.length) {
     const generated = await embedDocuments(cfg, missing.map((c) => c.text), signal);
     missing.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
@@ -138,7 +142,7 @@ export async function indexPage(
     generated.forEach((v, j) => { vectors[j] = v; });
     reusable.clear();
   }
-  if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelError('Embedding dimensions differ within one document.');
+  if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelOutputError('Embedding dimensions differ within one document.');
   // The index-wide check. The one above only looks within one document, and
   // `pages.embed_model` is a name — that does not change when the model
   // underneath it does change. If a build with 768 dimensions arrives under the

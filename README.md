@@ -285,8 +285,20 @@ IDs.
 - `embedBatchSize` and `embedBatchBytes`: at most 32 texts and 128 KiB of UTF-8
   text per document embedding request. A single larger text goes on its own; a
   model that rejects a batch with 400/413/422 is retried with smaller batches.
-- `embedConcurrency`: shared capacity for question and document embeddings.
-  Waiting questions take priority over waiting document batches.
+  On a slow embedder (a CPU) the app shrinks batches further, to about two
+  seconds of work each, so that a question during an upload waits for at most
+  one short batch; on a CPU that costs no throughput.
+- `embedConcurrency`: how many embedding requests the app sends to the embed
+  server at once, for questions and documents together. Set it to what the
+  server really computes in parallel. Document batches use one slot fewer, so a
+  question never waits behind them. The default of 2 suits a CPU Ollama, which
+  computes one request at a time: one document batch plus room for a question.
+  A GPU server that runs several requests in parallel (Ollama with
+  `OLLAMA_NUM_PARALLEL=4`, vLLM, TEI) indexes faster with `"embedConcurrency":
+  4`; more slots than the server computes in parallel give no extra throughput.
+  The embed deadline counts from the host's last answer to one of the app's
+  requests, so a request that waits behind another inside the server does not
+  time out on that wait.
 - `maxQueuedRequests`: maximum waiting requests per queue. A full queue yields
   HTTP 429, or an error event on an SSE stream that is already open.
 

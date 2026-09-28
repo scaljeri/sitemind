@@ -8,10 +8,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { truncateToBudget, stripSkillPreamble, tokenCost, parseMode, selectContext } from '../src/answer.js';
-import { retryDelayMs, maySplit, takeBatch } from '../src/embed-batcher.js';
+import { retryDelayMs, maySplit, takeBatch, documentSlots, batchByteLimit, nextMsPerByte, BATCH_TARGET_MS, FIRST_BATCH_BYTES } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
 import {
-  IDLE_TIMEOUT_MS, ModelError, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
+  IDLE_TIMEOUT_MS, ModelError, ModelOutputError, HostLine, withDeadline, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
 } from '../src/model.js';
 import {
   findModel, looksLikeSystemRoleError, modelAvailable, shouldPreload, initialStatus, modelInfo,
@@ -167,6 +167,42 @@ test('Unit — core logic', async (t) => {
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 99, false), null);
   });
 
+  await t.test('retryDelayMs: an unusable answer is not retried, although its status is null', () => {
+    assert.equal(retryDelayMs(new ModelOutputError('Ollama gave 1 embeddings for 2 texts.'), 0, false), null);
+    assert.equal(maySplit(new ModelOutputError('dimensions differ'), 8), false);
+  });
+
+  await t.test('documentSlots: document batches leave one embed slot free for questions', () => {
+    // With every slot held by a batch, question priority reordered nothing:
+    // a search waited for a whole document batch during a bulk upload.
+    assert.equal(documentSlots(2), 1);
+    assert.equal(documentSlots(4), 3);
+    // One slot: nothing to keep free, and indexing must not stop.
+    assert.equal(documentSlots(1), 1);
+  });
+
+  await t.test('batchByteLimit: batches shrink to about two seconds on a slow embedder, and only there', () => {
+    // bge-m3 on a Pi 5 CPU: ~850 ms for a ~1 KB chunk. A full 128 KiB batch
+    // took ~30 s, and every question during an upload waited for it.
+    const cpu = 850 / 1000;
+    assert.equal(batchByteLimit(cpu, 131072), Math.floor(BATCH_TARGET_MS / cpu));
+    assert(batchByteLimit(cpu, 131072) < 3000);
+    // A GPU: 32 texts of 1 KB in ~21 ms. The configured limit decides.
+    assert.equal(batchByteLimit(21 / 32000, 131072), 131072);
+    // Nothing measured yet: a small first batch, never above the configured limit.
+    assert.equal(batchByteLimit(null, 131072), FIRST_BATCH_BYTES);
+    assert.equal(batchByteLimit(null, 1000), 1000);
+    // A pathological measurement cannot stop the batcher.
+    assert.equal(batchByteLimit(1e9, 131072), 1);
+    assert.equal(batchByteLimit(0, 131072), 131072);
+  });
+
+  await t.test('nextMsPerByte: a moving average, so one slow batch does not swing the size', () => {
+    assert.equal(nextMsPerByte(null, 1000, 1000), 1);
+    assert.equal(nextMsPerByte(1, 10_000, 1000), 0.7 + 3);
+    assert.equal(nextMsPerByte(null, 5, 0), 5);  // no division by zero
+  });
+
   await t.test('retryDelayMs: a cancelled consumer gets no retry', () => {
     assert.equal(retryDelayMs(new ModelError('gone', undefined, null), 0, true), null);
   });
@@ -270,6 +306,68 @@ test('Unit — core logic', async (t) => {
     assert.match(hintForStatus(404, 'openai')!, /v1\/models/);
     assert.match(hintForStatus(400, 'ollama')!, /keepAlive/);
     assert.match(hintForStatus(400, 'openai')!, /system role/);
+  });
+
+  await t.test('hintForStatus: a refused embed request gets an input hint, not the chat-template hint', () => {
+    // An embed 400 carried "Gemma-like chat templates … system role": the
+    // wrong half of the config. For an embedding it is the input.
+    for (const protocol of ['ollama', 'openai'] as const) {
+      for (const status of [400, 422]) {
+        const hint = hintForStatus(status, protocol, 'embed')!;
+        assert.doesNotMatch(hint, /system role|keepAlive/, `${protocol} ${status}`);
+        assert.match(hint, /chunk\.targetChars/, `${protocol} ${status}`);
+      }
+    }
+    assert.match(hintForStatus(413, 'openai', 'embed')!, /embedBatchBytes/);
+    // Chat keeps its own hints; 404 and 5xx are the same for both.
+    assert.match(hintForStatus(400, 'openai', 'chat')!, /system role/);
+    assert.match(hintForStatus(404, 'ollama', 'embed')!, /ollama pull/);
+  });
+
+  await t.test('withDeadline: an answer to another request on the host restarts the clock, a bounded number of times', async () => {
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const line = new HostLine();
+    const queued = line.enter();
+    const other = line.enter();
+    const d = withDeadline(undefined, 120, queued);
+    await wait(80);
+    other.leave(true);  // the host answered the other request: progress
+    await wait(80);
+    assert.equal(d.signal.aborted, false, 'the clock kept counting while the host made progress');
+    await wait(150);
+    assert.equal(d.signal.aborted, true, 'one other request gives one restart, not more');
+    d.detach();
+
+    // A request that left without an answer (timeout, refused) is no progress.
+    const line2 = new HostLine();
+    const a = line2.enter();
+    const b = line2.enter();
+    const d2 = withDeadline(undefined, 120, a);
+    await wait(80);
+    b.leave(false);
+    await wait(80);
+    assert.equal(d2.signal.aborted, true);
+    d2.detach();
+  });
+
+  await t.test('HostLine: the restart budget is the most requests that ever shared the line', () => {
+    const line = new HostLine();
+    const a = line.enter();
+    assert.equal(a.peakOthers(), 0);
+    const b = line.enter();
+    const c = line.enter();
+    assert.equal(a.peakOthers(), 2);
+    assert.equal(c.peakOthers(), 2);
+    b.leave(true);
+    c.leave(true);
+    // Leaving lowers the line, not the peak: those were served ahead of `a`.
+    assert.equal(a.peakOthers(), 2);
+    const seen: number[] = [];
+    a.watch(() => seen.push(1));
+    const d = line.enter();
+    d.leave(true);
+    d.leave(true);  // a second leave is a no-op
+    assert.deepEqual(seen, [1]);
   });
 
   await t.test('hintForStatus: 5xx is the only open-ended branch, the rest stays silent', () => {

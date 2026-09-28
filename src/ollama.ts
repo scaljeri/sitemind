@@ -3,8 +3,8 @@
  * the protocol lives here; who uses which model and which server is addressed
  * for it is decided by `provider.ts`.
  */
-import type { ChatMessage, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
+import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
+import { ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, normalize, postDiscard, postJson, postStream, readJson } from './model.js';
 
 export interface OllamaModel {
   name: string;
@@ -55,16 +55,18 @@ export async function embed(
   input: string[],
   keepAlive: string | number,
   signal?: AbortSignal,
+  turn?: LineTurn,
 ): Promise<Float32Array[]> {
-  const data = (await postJson(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama', signal)) as {
+  const data = (await postJson(host, '/api/embed', { model, input, keep_alive: keepAlive }, 'ollama',
+    { signal, turn })) as {
     embeddings?: number[][];
   };
   const vectors = data.embeddings ?? [];
   if (vectors.length !== input.length) {
-    throw new ModelError(`Ollama gave ${vectors.length} embeddings for ${input.length} texts.`);
+    throw new ModelOutputError(`Ollama gave ${vectors.length} embeddings for ${input.length} texts.`);
   }
   if (vectors.some((v) => !v.length || !v.every(Number.isFinite) || v.length !== vectors[0]!.length)) {
-    throw new ModelError('Ollama gave invalid embedding vectors.');
+    throw new ModelOutputError('Ollama gave invalid embedding vectors.');
   }
   return vectors.map((v) => normalize(Float32Array.from(v)));
 }

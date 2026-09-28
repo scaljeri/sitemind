@@ -7,7 +7,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
-import { withDeadline } from '../src/model.js';
+import { HostLine, ModelError, postJson, withDeadline } from '../src/model.js';
 import { describeFetchError } from '../src/neterror.js';
 import { checkedTest, baseConfig, close, closedPort, listen } from './helpers.mjs';
 
@@ -208,6 +208,56 @@ checkedTest('Deadline does not cut the answer in half', async (check) => {
     visitor.abort();
     check('detach does not touch the visitor signal', combined.signal.aborted);
   } finally {
+    await close(server);
+  }
+});
+
+/**
+ * A CPU Ollama embeds one request at a time. The second slot's request waited
+ * inside the server, and that wait counted towards its deadline: measured with
+ * bge-m3 on a Pi 5, it timed out without having started, was split, and every
+ * half was computed again. With `HostLine` an answer to another request
+ * restarts the clock. The second round runs on reused keep-alive sockets plus
+ * new ones, so the requests reach the server out of send order — which is what
+ * broke a first version that started the clock once the earlier-sent requests
+ * were done.
+ */
+checkedTest('Embed deadline on a serial server', async (check) => {
+  // Works one request at a time, 150 ms each, like a CPU embedder.
+  let busy = Promise.resolve();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      busy = busy.then(() => new Promise<void>((resolve) => setTimeout(() => {
+        res.setHeader('content-type', 'application/json');
+        res.end('{"ok":true}');
+        resolve();
+      }, 150)));
+    });
+  });
+  const port = await listen(server);
+  const host = `http://127.0.0.1:${port}`;
+  const call = async (line: HostLine | null) => {
+    const turn = line?.enter();
+    try {
+      await postJson(host, '/api/embed', {}, 'ollama', { timeoutMs: 400, turn });
+      turn?.leave(true);
+      return 'ok';
+    } catch (err) {
+      turn?.leave(false);
+      return err instanceof ModelError && err.timedOut ? 'timeout' : String(err);
+    }
+  };
+  try {
+    const without = await Promise.all([call(null), call(null), call(null), call(null)]);
+    check('without the line, a request queued in the server runs into its deadline', without.includes('timeout'),
+      without.join(', '));
+    await busy;
+    const line = new HostLine();
+    const withLine = await Promise.all([call(line), call(line), call(line), call(line)]);
+    check('with the line, four queued requests all finish', withLine.every((r) => r === 'ok'), withLine.join(', '));
+  } finally {
+    await busy;
     await close(server);
   }
 });

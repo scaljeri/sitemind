@@ -199,7 +199,7 @@ You set these on the server (so before `ollama serve`), not in our config:
 | `OLLAMA_MODELS` | Directory where models are kept — handy when your system disk fills up. |
 | `OLLAMA_KEEP_ALIVE` | Default value for keeping models warm. Our app sends its own `keepAlive` with every request and therefore overrides this. |
 | `OLLAMA_MAX_LOADED_MODELS` | How many models may be in memory at once. We use two. |
-| `OLLAMA_NUM_PARALLEL` | Number of concurrent requests per model. Higher can speed up indexing, but costs memory. |
+| `OLLAMA_NUM_PARALLEL` | Number of concurrent requests per model. Higher can speed up indexing on a GPU, but costs memory. Set `server.embedConcurrency` in our config to the same number (see README); on a CPU leave both alone. |
 
 Example: putting Ollama on the network and models on an external disk.
 
