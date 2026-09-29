@@ -240,8 +240,8 @@ IDs.
     "topK": 8,
     "minScore": 0,
     "minVectorScore": 0.35,
-    "recencyBoost": 0.15,
-    "recencyHalfLifeDays": 180
+    "recencyBoost": 0.05,
+    "recencyHalfLifeDays": 365
   },
   "server": {
     "port": 4173,
@@ -274,7 +274,9 @@ IDs.
 - `minScore`: lower bound after RRF, before recency weighting; this is not a cosine
   score. With equal weights the maximum is roughly 0.033 for two search methods.
 - `recencyBoost`: influence of age, from 0 to 1; 0 disables it. Items without a
-  date weigh in neutrally.
+  date weigh in neutrally. Keep it small: it multiplies RRF scores that differ
+  by only a few percent per rank, so 0.15 already let a brand-new but unrelated
+  page climb about twenty places.
 - `maxUploadBytes`: upper bound for the whole HTTP upload request, 8 MiB by
   default.
 - `firstTokenTimeoutMs`: how long an answer may take to its first token (model
@@ -344,8 +346,9 @@ interested visitor leaves.
 For every passage the answering model gets the page title, section, source, URL and
 real modification date from `lastUpdated`. The upload date does not count as a
 change in content. Missing dates stay explicitly unknown. Recency already weighs
-into the search ranking through `recencyBoost` (0.15 by default) and
-`recencyHalfLifeDays` (180); these values are not a calibration for every dataset.
+into the search ranking through `recencyBoost` (0.05 by default) and
+`recencyHalfLifeDays` (365); these values were measured on a small corpus and are
+not a calibration for every dataset.
 
 Both answer modes get the same instructions for content and tone: answer the
 question directly, prefer more recent information when content is comparable, but
