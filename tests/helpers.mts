@@ -140,3 +140,50 @@ export function assertSameTopK(
     }
   });
 }
+
+/**
+ * Deterministic tag soup for extraction: every selector `extractPage` uses
+ * (furniture, noise, roles, classes, ids, `head > meta`, links in headings and
+ * code, templates, unclosed tags) in random nesting. A change to the extractor
+ * that claims to change nothing is checked against a hash of what these give.
+ * xorshift32, so a seed is the same corpus on every machine.
+ */
+export function randomHtmlDocuments(count: number, seed = 0x9e3779b9): { url: string; html: string; stripTopLevelChrome: boolean }[] {
+  let s = seed >>> 0;
+  const rnd = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; };
+  const pick = <T,>(list: readonly T[]): T => list[Math.floor(rnd() * list.length)]!;
+  const tags = ['div', 'p', 'span', 'b', 'i', 'a', 'ul', 'ol', 'li', 'dl', 'dd', 'dt', 'table', 'tr', 'td', 'th', 'tbody',
+    'thead', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'code', 'blockquote', 'figure', 'figcaption', 'summary', 'details',
+    'section', 'article', 'main', 'aside', 'header', 'footer', 'nav', 'br', 'script', 'style', 'noscript', 'template',
+    'svg', 'form', 'iframe', 'title', 'meta', 'link', 'em', 'strong', 'label', 'button', 'select', 'option', 'img', 'hr',
+    'font', 'center', 'caption'];
+  const attrs = ['', '', '', ' class="content"', ' class="sidebar"', ' class="toc x"', ' class="cookie"',
+    ' class="markdown-body"', ' id="content"', ' id="h-1"', ' role="main"', ' role="navigation"', ' role="banner"',
+    ' role="search"', ' role="contentinfo"', ' aria-hidden="true"', ' aria-hidden="TRUE"', ' class="skip-link"',
+    ' class="breadcrumb"', ' class="advertisement"', ' href="/x(1)|y"', ' href="#frag"', ' href="https://e.test/a"',
+    ' href="javascript:void(0)"', ' href="mailto:a@b"', ' colspan="2"', ' rowspan="2"', ' rowspan="0"', ' ROLE="Main"',
+    ' class="Content"', ' property="og:title" content="OG"', ' name="description" content="Desc"', ' id="anchor"',
+    ' lang="nl-BE"'];
+  const words = ['alpha', 'beta', 'gamma', 'x', '&amp;', '&nbsp;', 'a|b', '[c]', '  ', '\n', 'Plugins', 'δ', '`code`', '\t'];
+  const node = (depth: number): string => {
+    if (depth > 9 || rnd() < 0.3) return pick(words) + (rnd() < 0.5 ? ' ' : '');
+    const tag = pick(tags);
+    const attr = pick(attrs) + (rnd() < 0.2 ? pick(attrs) : '');
+    let inner = '';
+    const n = Math.floor(rnd() * 5);
+    for (let i = 0; i < n; i++) inner += node(depth + 1);
+    return `<${tag}${attr}>${inner}${rnd() < 0.85 ? `</${tag}>` : ''}`;
+  };
+  return Array.from({ length: count }, (_, i) => {
+    let body = '';
+    const n = 1 + Math.floor(rnd() * 8);
+    for (let j = 0; j < n; j++) body += node(0);
+    const meta = (rnd() < 0.3 ? '<meta property="og:title" content="OG">' : '') +
+      (rnd() < 0.3 ? '<meta name="description" content="D">' : '');
+    const head = rnd() < 0.5 ? `<head><title>T${i}</title>${meta}</head>` : '';
+    const lang = rnd() < 0.3 ? ' lang="en-GB"' : '';
+    const html = rnd() < 0.3 ? body
+      : `<!doctype html><html${lang}>${head}<body>${rnd() < 0.7 ? `<main>${body}</main>` : body}</body></html>`;
+    return { url: 'https://x.test/p/q', html, stripTopLevelChrome: rnd() >= 0.2 };
+  });
+}

@@ -90,7 +90,7 @@ behind. The `tests/unit-*.test.mts` files are the place for it:
   headless Chrome
 
 The other files are named after the module they exercise, not after the review
-that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`,
+that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`, `html-depth`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
 `app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
@@ -223,9 +223,40 @@ past the off-thread threshold. `textOf()` is the same string from an explicit
 stack; the clone in the `li` branch is a `skip` callback now. `runExtractJob`
 turns any stack overflow that is left into an `ExtractionError`, so inline and
 worker always agree. Membership in the root and "inside a `<pre>`" are sets
-filled in one pass, not a walk to the root per element. What remains quadratic
-in depth is not ours: parse5's scope checks and css-select take ~12 s and
-~0.3 s per selector on 20,000 nested `<div>`s on the Pi.
+filled in one pass, not a walk to the root per element.
+
+**Extraction — depth is bounded before parsing, and no selector searches the
+tree.** Two costs were quadratic in the nesting depth and neither was ours.
+parse5 walks its stack of open elements for every block start tag ("a `<p>` in
+button scope?"): 20,000 nested `<div>`s took ~12 s to parse, 4,000 nested
+`<ul><li>` 7 s. And every `$(sel)`/`.find()` ends in domutils' `find`, which
+keeps its stack with `unshift`/`shift` — ~0.3 s per query at 20,000 levels,
+4.9 s for 3,000 nested tables. So:
+
+- `extractPage` lists elements with its own walks (`elementsIn`, `findable`)
+  and matches them with `$(list).filter(sel)` — css-select's own matcher, one
+  element at a time, so the semantics stay exactly those of the query. Watch
+  three things a query did implicitly: a `<template>`'s content is a document
+  fragment that `$(sel)` enters but `root.find()` on the template does not;
+  `parents()` stops at such a fragment; parse5 can build a second `<body>`,
+  and then the fallback root is both. Byte-identical on every page the suite
+  extracts plus 42,000 random documents (the pinned hash in
+  `unit-ingest.test.mts` is the old queries' output).
+- `flattenDeepNesting()` in `src/html-depth.ts` runs a model of parse5's stack
+  (scope, list-item and button scope, table and select modes, templates,
+  foreign content, the adoption agency, raw text, framesets) and returns the
+  input untouched unless it nests past `TRIGGER_DEPTH` (1000). Past that it
+  cuts the start tags that would open at `KEEP_DEPTH` (128) or deeper, with
+  their end tags; a block leaves a line break, text stays in order (headings,
+  links, tables and hiding elements that deep become plain text). A hard
+  depth limit was rejected because a naive estimate counts thousands of
+  unclosed `<p>`s as levels; the model does not, and it errs towards closing
+  (on random tag soup it counted at most 2.3 times parse5's real stack, on
+  every suite page never deeper). Output changed only for input past the
+  trigger, so `EXTRACTOR_VERSION` stayed. After: 20,000 levels of div, li,
+  table, b take 100–200 ms. What is left at depth 999 is linear with a factor
+  of about two per tag, and foster-parented text in one huge table is still
+  quadratic inside parse5's tree adapter (`indexOf` per insertion).
 
 **Extraction — only `<head>` names the page.** `$('title')` read document-wide,
 so a `<title>` in an html body was glued onto the declared title and a body
