@@ -12,6 +12,22 @@ export class IncompleteAnswerError extends Error {
   constructor(reason: string) { super(`The answer is incomplete (${reason}). Please try again or ask a shorter question.`); }
 }
 
+/**
+ * A reasoning model spent the whole `chat.maxTokens` budget thinking and wrote
+ * no answer at all. Measured with Qwen3.6 on llama.cpp in page mode: 1475
+ * reasoning deltas, 57 s of an empty page, `finish_reason: length`, zero
+ * characters of content. The generic "ask a shorter question" is wrong advice
+ * there — the question was not the problem — so this names the knobs instead.
+ * No `code`, like a `ModelError`: the next step is for whoever runs the app.
+ */
+export class ReasoningBudgetError extends IncompleteAnswerError {
+  constructor(maxTokens: number) {
+    super('length');
+    this.message = `The model spent all ${maxTokens} tokens of "chat.maxTokens" on reasoning and wrote no answer. ` +
+      'Turn reasoning off on the model server, or raise "chat.maxTokens".';
+  }
+}
+
 export class ModelError extends Error {
   /**
    * The HTTP status if the server gave one, otherwise `null` (connection error
@@ -467,6 +483,15 @@ export interface StreamSlot {
   promptTokens: number | null;
   /** `stop`, `length`, … — anything but a natural ending is suspect. */
   reason: string | null;
+  /**
+   * Characters of reasoning the server sent apart from the answer
+   * (`reasoning_content`). Never shown; only there to tell "the budget went to
+   * thinking" apart from "the answer was long". Optional so that a slot built
+   * elsewhere does not have to know about it.
+   */
+  reasoningChars?: number;
+  /** Characters of answer that were actually yielded. */
+  contentChars?: number;
 }
 
 /**

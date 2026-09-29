@@ -28,6 +28,7 @@ import { createShutdown } from '../src/shutdown.js';
 import { applyHeadingAnchors, malformedField, parseIsoDate, readItem } from '../src/upload.js';
 import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
 import { fenceCode, applyHeading } from '../src/extract.js';
+import { inlineThinkFilter } from '../src/openai.js';
 import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
 import { dimensionConflict, isEmpty } from '../src/indexer.js';
 import { foldSystemIntoUser } from '../src/openai.js';
@@ -38,6 +39,39 @@ import { vectorChangesFloor } from '../src/store.js';
 test('Unit — core logic', async (t) => {
 
   /* ================= answer.ts ================= */
+
+  await t.test('inlineThinkFilter: a leading <think> block is reasoning, however the stream splits it', () => {
+    const run = (pieces: string[]) => {
+      const f = inlineThinkFilter();
+      const slot: { reasoningChars?: number } = {};
+      const out = pieces.map((p) => f.push(p, slot)).join('') + f.flush();
+      return { out, reasoning: slot.reasoningChars ?? 0 };
+    };
+    const whole = '<think>abc def</think>\n\nThe answer.';
+    for (let size = 1; size <= whole.length; size++) {
+      const pieces = whole.match(new RegExp(`[\\s\\S]{1,${size}}`, 'g'))!;
+      const { out, reasoning } = run(pieces);
+      assert.equal(out, 'The answer.', `pieces of ${size}`);
+      assert.equal(reasoning, 'abc def'.length, `pieces of ${size}`);
+    }
+    // Leading whitespace before the tag is still the tag.
+    assert.equal(run(['\n <think>x</think>ok']).out, 'ok');
+  });
+
+  await t.test('inlineThinkFilter: anything else passes untouched from the first character', () => {
+    const f = inlineThinkFilter();
+    assert.equal(f.push('Plain', {}), 'Plain');
+    assert.equal(f.push(' <think>quoted</think>', {}), ' <think>quoted</think>');
+    // HTML in page mode starts with a tag too; only `<think>` is held back.
+    const g = inlineThinkFilter();
+    assert.equal(g.push('<t', {}) + g.push('able>', {}), '<table>');
+    // A stream that ends on something that only looked like the tag keeps it.
+    const h = inlineThinkFilter();
+    assert.equal(h.push('<th', {}) + h.flush(), '<th');
+    // An unclosed think block is all reasoning.
+    const i = inlineThinkFilter();
+    assert.equal(i.push('<think>never closed', {}) + i.flush(), '');
+  });
 
   await t.test('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
     // ~3 bytes per token holds for prose. Measured upper bounds for other
