@@ -20,12 +20,30 @@ export interface Shutdown {
   readonly requested: boolean;
 }
 
+/**
+ * How long after the first signal another one counts as the same request.
+ *
+ * One stop request often arrives more than once. `pkill -f` or `kill -- -pgid`
+ * on a `bash -c "tsx src/server.ts"` job signals the wrapper, the tsx launcher
+ * and the app at once, and the launcher relays its copy to the app again
+ * whenever the app's event loop is too busy to acknowledge within 30 ms — which
+ * an upload in flight easily is. `npm start` forwards a terminal's Ctrl+C the
+ * same way. Measured on 2026-09-29, `kill -INT -- -pgid` with an upload in
+ * flight: 4 of 9 tries took the duplicate for "somebody who does not want to
+ * wait", exited 130 and left `index.db-wal` behind. Those copies land within
+ * tens of milliseconds; a person pressing Ctrl+C again because the stop takes
+ * too long does so well after a second.
+ */
+export const DUPLICATE_SIGNAL_MS = 1000;
+
 export function createShutdown(
   exit: (code: number) => void,
   report: (message: string) => void = (m) => console.error(m),
+  now: () => number = Date.now,
 ): Shutdown {
   let startup: Promise<Started> | null = null;
   let requested = false;
+  let firstAt = 0;
 
   async function close(): Promise<void> {
     // Wait until startup reaches a state that can be closed. A startup that
@@ -47,11 +65,14 @@ export function createShutdown(
       // first one is still closing, so this may leave a WAL behind — which is
       // what they asked for, and 130 says it was not a clean stop.
       if (requested) {
+        // The same request through another process; see `DUPLICATE_SIGNAL_MS`.
+        if (now() - firstAt < DUPLICATE_SIGNAL_MS) return;
         report('  ⚠️  Second signal: exiting without waiting for the shutdown to finish.');
         exit(130);
         return;
       }
       requested = true;
+      firstAt = now();
       void close().then(() => exit(0), (err: Error) => {
         report(`  ⚠️  Shutting down failed: ${err.message}`);
         exit(1);

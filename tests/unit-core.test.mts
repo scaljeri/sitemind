@@ -24,7 +24,7 @@ import { restartDecision } from '../src/search-worker-client.js';
 import {
   checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint, validateEndpoint, readEnv,
 } from '../src/config.js';
-import { createShutdown } from '../src/shutdown.js';
+import { createShutdown, DUPLICATE_SIGNAL_MS } from '../src/shutdown.js';
 import { applyHeadingAnchors, malformedField, parseIsoDate, readItem } from '../src/upload.js';
 import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
 import { fenceCode, applyHeading } from '../src/extract.js';
@@ -841,11 +841,32 @@ test('Unit — core logic', async (t) => {
 
   await t.test('createShutdown: a second signal forces exit 130', async () => {
     const exits: number[] = [];
-    const shutdown = createShutdown((code) => exits.push(code), () => {});
+    let clock = 0;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
     shutdown.starting(new Promise(() => {}));
     shutdown.onSignal();
+    clock += DUPLICATE_SIGNAL_MS;
     shutdown.onSignal();
     assert.deepEqual(exits, [130]);
+  });
+
+  await t.test('createShutdown: the same signal relayed by tsx or npm is not a second request', async () => {
+    // `kill -INT -- -pgid` on a `bash -c "tsx src/server.ts"` job with an upload
+    // in flight: the app got its own SIGINT plus the launcher's relayed copy, took
+    // that for impatience, exited 130 and left the WAL behind in 4 of 9 tries.
+    const exits: number[] = [];
+    let clock = 5_000;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
+    shutdown.starting(new Promise(() => {}));
+    shutdown.onSignal();
+    clock += 60;
+    shutdown.onSignal();
+    clock += 30;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [], 'copies within the window are ignored; the clean close goes on');
+    clock += DUPLICATE_SIGNAL_MS;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [130], 'a real second request after the window still forces the exit');
   });
 
   await t.test('createShutdown: a failed startup or a failed close still exits', async () => {
