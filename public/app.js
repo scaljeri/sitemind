@@ -1,6 +1,6 @@
 import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
 import {
-  checkedState, citeNumber, errorText, finishState, nextSources,
+  checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
   parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
   stripCodeFence,
 } from './view-state.js';
@@ -103,7 +103,9 @@ function showHome() {
 
 const currentQuery = () => parseQuestion(location.search);
 const currentMode = () => parseMode(location.search);
-const currentSources = () => parseSources(location.search);
+// Held against the config once it is there, the way the server does it; see
+// `knownSources`.
+const currentSources = () => knownSources(parseSources(location.search), state.config?.sources?.map((s) => s.id));
 
 function navigate(question, { replace = false, mode = currentMode(), sources = state.sources } = {}) {
   const url = questionUrl(location.pathname, question, mode, state.language, sources);
@@ -1171,6 +1173,8 @@ route();
 try {
   const config = await readJson(await fetch('/api/config'));
   state.config = config;
+  // `state.sources` was read before the config was there; now unknown ids can go.
+  state.sources = currentSources();
   setText('title', config.title);
   setText('subtitle', config.subtitle);
   // With a question on screen the title stays "<question> — <site name>"; only
