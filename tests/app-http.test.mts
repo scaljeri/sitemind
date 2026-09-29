@@ -164,7 +164,7 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
       await upload('a', { ...plain, url: 'https://example.test/untitled-new' });
       assert.equal(store.pageState({ source: 'a', externalId: 'untitled' })?.title, 'https://example.test/untitled-new');
       assert(embeddings > before);
-      store.removePage({ source: 'a', externalId: 'untitled' });
+      await store.removePageAsync({ source: 'a', externalId: 'untitled' });
     });
     await t.test('DELETE requires a token, is repeatable and removes only that source plus id', async () => {
       assert.equal((await app.inject({ method: 'DELETE', url: '/api/upload/b/1' })).statusCode, 401);
@@ -247,7 +247,7 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
         await upload('a', item({ id: 'worker', url: 'https://example.test/worker', body: 'Plugins have been updated for the worker check.' }));
         const after = await worker.searchCandidates('worker', new Float32Array([1, 0]), 20, 'embed', new Set(['a']));
         assert([...after.chunks.values()].some((c) => c.url.endsWith('/worker')));
-        store.removePage({ source: 'a', externalId: 'worker' });
+        await store.removePageAsync({ source: 'a', externalId: 'worker' });
         const deleted = await worker.searchCandidates('worker', new Float32Array([1, 0]), 20, 'embed', null);
         assert(![...deleted.chunks.values()].some((c) => c.url.endsWith('/worker')));
         await assert.rejects(async () => worker.searchCandidates('plugins', null, 20, '', null, AbortSignal.abort()), { name: 'AbortError' });
