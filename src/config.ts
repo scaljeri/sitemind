@@ -225,10 +225,15 @@ const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } 
     keepAlive: '10m',
   },
   chunk: { targetChars: 1400, overlapChars: 200, minChars: 120, stripTopLevelChrome: true },
-  // The two recency values are reasoned, not measured: there was no dated
-  // content yet to test them against. Set `recencyBoost` to 0 to turn the
+  // The recency values were 0.15 and 180, reasoned but not measured. Measured
+  // on 2026-09-29 (17 dated and undated chunks, 10 questions, bge-m3): RRF
+  // scores near the top differ by ~1.6 % per rank, so ±15 % outweighed about
+  // twenty ranks — a fresh party announcement reached top-3 for 3 of 9
+  // unrelated questions, and the right page was first for 4 of 10 (6 of 10
+  // with no weighting, 9 of 10 at 0.05/365). 0.05 still puts the newer of two
+  // equally relevant versions first. Set `recencyBoost` to 0 to turn the
   // weighting off and get exactly the old ordering back.
-  search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.15, recencyHalfLifeDays: 180 },
+  search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.05, recencyHalfLifeDays: 365 },
   server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024,
     questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 24,
     embedConcurrency: 2, embedBatchSize: 32, embedBatchBytes: 131072, maxQueuedRequests: 16 },

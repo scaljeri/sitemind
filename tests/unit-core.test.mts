@@ -24,10 +24,11 @@ import { restartDecision } from '../src/search-worker-client.js';
 import {
   checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint, validateEndpoint, readEnv,
 } from '../src/config.js';
-import { createShutdown } from '../src/shutdown.js';
+import { createShutdown, DUPLICATE_SIGNAL_MS } from '../src/shutdown.js';
 import { applyHeadingAnchors, malformedField, parseIsoDate, readItem } from '../src/upload.js';
 import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
 import { fenceCode, applyHeading } from '../src/extract.js';
+import { inlineThinkFilter } from '../src/openai.js';
 import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
 import { dimensionConflict, isEmpty } from '../src/indexer.js';
 import { foldSystemIntoUser } from '../src/openai.js';
@@ -38,6 +39,39 @@ import { vectorChangesFloor } from '../src/store.js';
 test('Unit — core logic', async (t) => {
 
   /* ================= answer.ts ================= */
+
+  await t.test('inlineThinkFilter: a leading <think> block is reasoning, however the stream splits it', () => {
+    const run = (pieces: string[]) => {
+      const f = inlineThinkFilter();
+      const slot: { reasoningChars?: number } = {};
+      const out = pieces.map((p) => f.push(p, slot)).join('') + f.flush();
+      return { out, reasoning: slot.reasoningChars ?? 0 };
+    };
+    const whole = '<think>abc def</think>\n\nThe answer.';
+    for (let size = 1; size <= whole.length; size++) {
+      const pieces = whole.match(new RegExp(`[\\s\\S]{1,${size}}`, 'g'))!;
+      const { out, reasoning } = run(pieces);
+      assert.equal(out, 'The answer.', `pieces of ${size}`);
+      assert.equal(reasoning, 'abc def'.length, `pieces of ${size}`);
+    }
+    // Leading whitespace before the tag is still the tag.
+    assert.equal(run(['\n <think>x</think>ok']).out, 'ok');
+  });
+
+  await t.test('inlineThinkFilter: anything else passes untouched from the first character', () => {
+    const f = inlineThinkFilter();
+    assert.equal(f.push('Plain', {}), 'Plain');
+    assert.equal(f.push(' <think>quoted</think>', {}), ' <think>quoted</think>');
+    // HTML in page mode starts with a tag too; only `<think>` is held back.
+    const g = inlineThinkFilter();
+    assert.equal(g.push('<t', {}) + g.push('able>', {}), '<table>');
+    // A stream that ends on something that only looked like the tag keeps it.
+    const h = inlineThinkFilter();
+    assert.equal(h.push('<th', {}) + h.flush(), '<th');
+    // An unclosed think block is all reasoning.
+    const i = inlineThinkFilter();
+    assert.equal(i.push('<think>never closed', {}) + i.flush(), '');
+  });
 
   await t.test('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
     // ~3 bytes per token holds for prose. Measured upper bounds for other
@@ -807,11 +841,32 @@ test('Unit — core logic', async (t) => {
 
   await t.test('createShutdown: a second signal forces exit 130', async () => {
     const exits: number[] = [];
-    const shutdown = createShutdown((code) => exits.push(code), () => {});
+    let clock = 0;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
     shutdown.starting(new Promise(() => {}));
     shutdown.onSignal();
+    clock += DUPLICATE_SIGNAL_MS;
     shutdown.onSignal();
     assert.deepEqual(exits, [130]);
+  });
+
+  await t.test('createShutdown: the same signal relayed by tsx or npm is not a second request', async () => {
+    // `kill -INT -- -pgid` on a `bash -c "tsx src/server.ts"` job with an upload
+    // in flight: the app got its own SIGINT plus the launcher's relayed copy, took
+    // that for impatience, exited 130 and left the WAL behind in 4 of 9 tries.
+    const exits: number[] = [];
+    let clock = 5_000;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
+    shutdown.starting(new Promise(() => {}));
+    shutdown.onSignal();
+    clock += 60;
+    shutdown.onSignal();
+    clock += 30;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [], 'copies within the window are ignored; the clean close goes on');
+    clock += DUPLICATE_SIGNAL_MS;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [130], 'a real second request after the window still forces the exit');
   });
 
   await t.test('createShutdown: a failed startup or a failed close still exits', async () => {

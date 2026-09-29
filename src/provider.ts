@@ -15,7 +15,7 @@ import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
 import { runJob } from './extract-pool.js';
 import { embeddingsFromBytes } from './embed-parse.js';
-import { IncompleteAnswerError } from './model.js';
+import { IncompleteAnswerError, ReasoningBudgetError } from './model.js';
 
 export type { ChatMessage } from './model.js';
 export { ModelError } from './model.js';
@@ -426,6 +426,30 @@ const thinkingPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
  */
 const foldSystemPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
+/**
+ * Whether to send `chat_template_kwargs: { enable_thinking: false }`.
+ *
+ * Ollama gets `think: false`; the OpenAI side had nothing, so a Qwen3-style
+ * model on vLLM or llama.cpp with reasoning on by default thought first and
+ * answered later. Measured on llama.cpp with Qwen3.6 in page mode: 1475
+ * reasoning deltas, 57 s of an empty page, then `finish_reason: length` and no
+ * answer at all. With `reasoning_format: none` it was worse — the template
+ * opens `<think>` inside the prompt, so the reasoning streamed onto the page
+ * as if it were the answer, and no filter can tell that apart in time.
+ *
+ * The kwarg is what vLLM and llama.cpp pass to the Jinja template, and a
+ * template that does not know `enable_thinking` ignores it. A server that
+ * refuses unknown fields (OpenAI itself: "Unrecognized request argument")
+ * answers with a 4xx before the first token; then it is dropped for this
+ * endpoint and the question goes out again without it. Absent = still on.
+ */
+const thinkingOffPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
+
+export function looksLikeKwargsError(err: unknown): boolean {
+  if (!(err instanceof ModelError) || (err.status !== 400 && err.status !== 422)) return false;
+  return /chat_template_kwargs|enable_thinking|unrecognized|unknown (field|param|argument)|extra (fields|inputs)|not permitted/i.test(err.message);
+}
+
 export function looksLikeSystemRoleError(err: unknown): boolean {
   if (!(err instanceof ModelError) || err.status !== 400) return false;
   return /system/i.test(err.message);
@@ -458,33 +482,51 @@ export async function* chatStream(
         signal,
       );
     } else {
-      const options = {
-        host: ep.host,
-        model: ep.model,
-        temperature: ep.temperature,
-        maxTokens: ep.maxTokens,
-        foldSystem: ep.foldSystemPrompt || (foldSystemPerEndpoint.get(ep) ?? false),
-        firstTokenMs: ep.firstTokenTimeoutMs,
-      };
-      try {
-        yield* openai.chatStream(options, messages, slot, signal);
-      } catch (err) {
-        if (!options.foldSystem && looksLikeSystemRoleError(err)) {
-          foldSystemPerEndpoint.set(ep, true);
-          console.warn(
-            `  ⚠️  ${ep.model} refuses a separate system role; from now on the system text goes along in the ` +
-              'first user turn. Set "chat.foldSystemPrompt": true to skip this attempt.',
-          );
-          yield* openai.chatStream({ ...options, foldSystem: true }, messages, slot, signal);
-        } else {
-          throw err;
+      // Each retry below happens on a 4xx, which falls before the first token:
+      // nothing has been streamed yet. Each one flips a flag for good, so this
+      // runs at most three times.
+      for (;;) {
+        const options = {
+          host: ep.host,
+          model: ep.model,
+          temperature: ep.temperature,
+          maxTokens: ep.maxTokens,
+          foldSystem: ep.foldSystemPrompt || (foldSystemPerEndpoint.get(ep) ?? false),
+          firstTokenMs: ep.firstTokenTimeoutMs,
+          thinkingOff: thinkingOffPerEndpoint.get(ep) ?? true,
+        };
+        try {
+          yield* openai.chatStream(options, messages, slot, signal);
+          break;
+        } catch (err) {
+          if ((slot.contentChars ?? 0) > 0) throw err;
+          if (options.thinkingOff && looksLikeKwargsError(err)) {
+            thinkingOffPerEndpoint.set(ep, false);
+            console.warn(
+              `  ⚠️  ${ep.host} refuses "chat_template_kwargs"; from now on reasoning is not switched off per ` +
+                'request. If the model reasons, switch it off on the server.',
+            );
+          } else if (!options.foldSystem && looksLikeSystemRoleError(err)) {
+            foldSystemPerEndpoint.set(ep, true);
+            console.warn(
+              `  ⚠️  ${ep.model} refuses a separate system role; from now on the system text goes along in the ` +
+                'first user turn. Set "chat.foldSystemPrompt": true to skip this attempt.',
+            );
+          } else {
+            throw err;
+          }
         }
       }
     }
   } finally {
     warnAboutContext(slot, ep.numCtx, protocol);
   }
-  if (!isCompleteFinish(slot.reason)) throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
+  if (!isCompleteFinish(slot.reason)) {
+    if (slot.reason === 'length' && !slot.contentChars && (slot.reasoningChars ?? 0) > 0) {
+      throw new ReasoningBudgetError(ep.maxTokens);
+    }
+    throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
+  }
 }
 
 /**

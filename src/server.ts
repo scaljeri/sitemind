@@ -33,7 +33,11 @@ try {
  * handle and not the default disposition's.
  */
 const shutdown = createShutdown((code) => process.exit(code));
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+// SIGHUP as well: it is what a closing terminal or a dying session sends, and
+// Node's default for it is to terminate on the spot. Measured on 2026-09-29:
+// SIGHUP to the process group with an upload in flight left `index.db-wal`
+// behind in 9 of 9 tries.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.on(signal, () => shutdown.onSignal());
 }
 

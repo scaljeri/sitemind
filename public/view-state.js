@@ -20,6 +20,24 @@ export function allSelected(selected, sourceCount) {
 }
 
 /**
+ * The source choice from the URL, held against the sources that exist.
+ *
+ * The server already drops an id it does not know (`readSourceFilter` in
+ * `src/request.ts`); the picker did not. A shared link with `?sources=gone,b`
+ * then searched only `b` while the button said "2 sources selected", and a lone
+ * unknown id showed its bare key as the label while the server searched
+ * everything. Same rule as the server: unknown ids go, and nothing left or
+ * everything left means no filter. `allIds` is `undefined` while the config has
+ * not loaded yet; then there is nothing to hold it against.
+ */
+export function knownSources(selected, allIds) {
+  if (!selected || !allIds) return selected ?? null;
+  const known = new Set(allIds);
+  const kept = new Set([...selected].filter((id) => known.has(id)));
+  return allSelected(kept, known.size) ? null : kept;
+}
+
+/**
  * The new source choice after a single checkbox has been toggled.
  *
  * Unchecking "All sources" would mean zero sources, and then there is nothing

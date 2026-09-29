@@ -101,7 +101,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
 # NOT `npm start`. Measured with `docker stop`: npm exits on SIGTERM before the
 # child process has finished shutting down, after which the container kills the
 # rest — the WAL stayed behind (index.db 4 KB, index.db-wal 119 KB, exit 1), and
-# `--init` changes nothing about that (exit 143, same WAL). With tsx as PID 1 the
-# SIGTERM handler in server.ts does run to completion: one index.db, no -wal/-shm,
-# exit 0.
-CMD ["node_modules/.bin/tsx", "src/server.ts"]
+# `--init` changes nothing about that (exit 143, same WAL).
+# And not the `tsx` binary either: that is a launcher process that relays the
+# signal to a second node process, and SIGKILLs it when it does not acknowledge
+# within about 60 ms. With an upload in flight the app's event loop is busy for
+# longer than that; measured on 2026-09-29 with SIGTERM/SIGINT to the launcher
+# only, the WAL stayed behind. `node --import tsx` is one process: the signal
+# reaches the handler in server.ts directly.
+CMD ["node", "--import", "tsx", "src/server.ts"]

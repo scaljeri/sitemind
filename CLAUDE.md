@@ -847,16 +847,27 @@ The handlers also come before `createApp`, and a signal during `createApp` must
 with its WAL not checkpointed. `createShutdown()` in `src/shutdown.ts` holds the
 startup promise, closes machine port then app once it resolves, and does not
 start listening after a signal. A second signal exits at once with 130 — that
-is someone who does not want to wait, and it may leave a WAL behind.
+is someone who does not want to wait, and it may leave a WAL behind — but only
+from one second after the first (`DUPLICATE_SIGNAL_MS`). One stop request
+routinely arrives twice: `kill -- -pgid` or `pkill -f` hits every process of a
+`bash -c "tsx src/server.ts"` job, `npm start` forwards a terminal's Ctrl+C, and
+the `tsx` launcher relays its own copy whenever the app does not acknowledge
+within 30 ms. Measured on 2026-09-29 with an upload in flight: 4 of 9 group
+SIGINTs took the copy for impatience, exited 130 and left `index.db-wal`.
+SIGHUP (a closing terminal or session) is handled like SIGTERM; unhandled it
+killed the process on the spot and left the WAL 9 times out of 9.
 
-For the same reason the `Dockerfile` starts `tsx` as PID 1 and **not**
-`npm start`. Measured with `docker stop` (SIGTERM): via npm the WAL stayed
-behind (`index.db` 4 KB, `index.db-wal` 119 KB, exit 1) because npm terminates
-on the signal *before* the child process has finished shutting down, after which
-the container kills the rest. `docker run --init` changes nothing about that
-(exit 143, same WAL). With `node_modules/.bin/tsx src/server.ts` the handler
-does run to completion: one `index.db`, no `-wal`/`-shm`, exit 0. Do not put
-`npm` back in between.
+The `Dockerfile` and `npm start` run **`node --import tsx src/server.ts`**, one
+process. Not `npm start` in the Dockerfile: measured with `docker stop`
+(SIGTERM), npm terminates on the signal *before* the child has finished
+shutting down, after which the container kills the rest (`index.db` 4 KB,
+`index.db-wal` 119 KB, exit 1; `--init` changes nothing). And not the `tsx`
+binary either: that is a launcher that relays the signal to a second node
+process and **SIGKILLs** it when the acknowledgement is still missing after
+about 60 ms — which an upload keeps the event loop busy for. No handler catches
+a SIGKILL; after the duplicate-signal fix that was the one WAL left in 28 tries
+(bare `tsx`, group SIGINT), against 0 of 20 for `node --import tsx`. Do not
+put `npm` or the `tsx` binary back in front of the app in a deployment.
 
 **The recency weighting has its midpoint at 1, and that is the whole trick.**
 `recencyFactor()` in `search.ts` runs `1 + boost * (2w - 1)` with
@@ -866,13 +877,23 @@ exactly `1`. With a factor that can only go up, every dated item would beat
 every undated page purely because it carries a date.
 
 It is a reweighting of what has already been found, not a third RRF list: a
-brand-new but irrelevant item cannot get into the top-K, it can only rise within
-it. That is why the order in `search()` is now "fetch chunks, reweight, sort,
+brand-new item that neither retriever found cannot get in. But the weighting
+runs over *all* candidates before truncation, so a found-but-weak item can climb
+into the top-K — and that is why the boost has to stay small. RRF scores near
+the top differ by about 1.6 % per rank (2/61 against 2/62); the old default of
+±15 % was worth some twenty ranks. That is why the order in `search()` is now "fetch chunks, reweight, sort,
 *then* truncate" and no longer "truncate during the loop" — the age is in the
 chunk row. `search.minScore` applies to the **fused** score, before the
 weighting; otherwise the same `minScore` means something different per chunk.
 
-`recencyBoost: 0.15` and `recencyHalfLifeDays: 180` are reasoned, not measured.
+`recencyBoost: 0.05` and `recencyHalfLifeDays: 365` are measured, on a small
+corpus (2026-09-29: 17 dated and undated chunks, 10 questions, bge-m3, the old
+and new version of two pages plus a fresh, unrelated announcement). The right
+page came first for 4/10 questions at the old 0.15/180, 6/10 without weighting
+and 9/10 at 0.05/365; the announcement reached the top-3 of 3/9 unrelated
+questions at 0.15/180 and of none at 0.05/365; the newer of two equally
+relevant versions came first 4/4 at every non-zero setting and only 1/4
+without weighting. `tests/search.test.mts` pins what the defaults may do.
 `recencyBoost: 0` turns the weighting off and has to give back exactly the old
 ordering; there is a test on that. They are two separate fields and not a nested
 object, because `mergeSection` is shallow and `checkTypes` looks at primitives —
@@ -1113,6 +1134,22 @@ and that hint is misleading. With protocol `openai` that hint is wrong anyway:
 there you do not start anything with `ollama serve`. And `chatStream` sends
 `think: false` only to Ollama models that have the `thinking` capability;
 sending it blindly gives HTTP 400.
+
+**Reasoning is switched off on the OpenAI side too.** `chat_template_kwargs:
+{ enable_thinking: false }` goes along by default — vLLM and llama.cpp pass it
+to the Jinja template, which ignores a variable it does not know. Measured on
+2026-09-29 against llama.cpp with Qwen3.6 and thinking on: page mode spent all
+1500 tokens on `reasoning_content`, the page stayed empty for 57 s and then
+said "ask a shorter question"; with `reasoning_format: none` the reasoning
+itself streamed onto the page, because the Qwen template opens `<think>` inside
+the *prompt* and the stream starts with bare reasoning. With the kwarg: text
+after 5.6 s, done in 17 s. A server that refuses unknown fields (OpenAI itself)
+answers 4xx before the first token; `provider.ts` then drops the kwarg for that
+endpoint and asks again, like the system-role fold. What is left is caught
+twice: `inlineThinkFilter` holds back a *leading* `<think>…</think>` block in
+`content`, and `finish_reason: length` with reasoning but no content is a
+`ReasoningBudgetError` that names `chat.maxTokens` instead of the translated
+"ask a shorter question". `reasoning_content` deltas are counted, never shown.
 
 A server that *answered* with something unusable — the wrong number of
 vectors, vectors of differing length, a dimension that no longer matches the
@@ -1562,6 +1599,12 @@ paths on temporary data.
   `--dump-dom` and `--virtual-time-budget=2000`: have the script put its outcome
   in a `<pre>` and read that back. Do this on *every* change in `page.css` or
   `style.css`.
+
+  **On Linux, add `--password-store=basic`.** Without it headless Chrome and
+  Chromium hang forever on every `http://` URL while `file://` works: the
+  cookie store waits for the Secret Service over D-Bus, and a locked
+  gnome-keyring never answers. Found on 2026-09-29 — no connect() to the app
+  at all under strace; Playwright works because it passes that flag.
 - **Ollama errors and aborted requests are not the same thing.** A visitor who
   clicks away produces an `AbortError`; that must not be wrapped as an
   `OllamaError`, otherwise the app marks Ollama as offline for everybody.
@@ -1654,13 +1697,27 @@ in one of the two — two places that claim the same thing drift apart.
   (`batchByteLimit`), and does not count the time a request waits behind its
   own siblings inside the server (`HostLine`). Keep `embedConcurrency` at 2 on
   a CPU; it is the knob a GPU user raises.
-- **What has *not* been seen:** the source picker in the UI with more than one
-  source (headless Chrome could not load pages over HTTP in that session, so no
-  screenshot), and page mode with a reasoning model — the llama.cpp server ran
-  with reasoning off.
-- **The recency weighting has not been measured.** `recencyBoost: 0.15` and
-  `recencyHalfLifeDays: 180` are reasoned. Seven pages are not enough to say
-  anything about it; that needs a real export with dates spread over years.
+- **Seen on 2026-09-29: the source picker with four sources** (one empty) in
+  headless Chromium against the running app, 25 checks: every source listed
+  including the empty one, the "All sources" row, a subset filters the request
+  and the citations, `?sources=` only when not everything is selected (ticking
+  the last one back drops it), a shared link restores the selection, and a
+  switch to German re-renders the row inside the menu. One bug: a shared link
+  with an unknown id kept it in the label while the server dropped it — fixed,
+  `knownSources()`.
+- **Seen on 2026-09-29: page mode with a reasoning model** (llama.cpp,
+  Qwen3.6, thinking switched on per request through a local proxy). Before the
+  fix: 57 s of an empty page, then "incomplete"; with `reasoning_format: none`
+  the reasoning on the page. After: text at 5.6 s, no markers. See "Reasoning
+  is switched off on the OpenAI side too". Not seen: a model whose reasoning
+  ignores `enable_thinking` (gpt-oss, harmony on vLLM) — that path is covered
+  by stubs only.
+- **The recency weighting was measured on 2026-09-29**, on a small synthetic
+  corpus; see the recency section. A real export with dates spread over years
+  is still the better test, and `npm run evaluate` the tool for it.
+- **The WAL left behind after `pkill -INT -f "tsx src/server.ts"` is
+  reproduced and explained** (2026-09-29, 102 tries): the duplicate signal from
+  the process group plus the tsx launcher's relay; see the shutdown section.
 - **`embedding/Dockerfile` builds** (2026-09-26, arm64): bge-m3 ends up in the
   image and the container answers `/api/embed` at once. The image takes 9.2 GB
   on disk, most of it the Ollama base.

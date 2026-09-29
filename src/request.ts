@@ -13,7 +13,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { ExtractionError } from './extract.js';
 import { QueueFullError } from './work-queue.js';
-import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError } from './model.js';
+import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError, ReasoningBudgetError } from './model.js';
 import { ContextBudgetError, isAnswerLanguage } from './answer.js';
 import type { Source } from './config.js';
 
@@ -216,6 +216,9 @@ export interface ClientError {
  */
 export function describeError(err: unknown): ClientError {
   if (err instanceof ExtractionError) return { message: err.message, intern: false };
+  // Before `IncompleteAnswerError`, which it extends: its next step names
+  // config keys, and the translated generic sentence would hide them.
+  if (err instanceof ReasoningBudgetError) return { message: err.message, intern: false };
   if (err instanceof QueueFullError || err instanceof IncompleteAnswerError || err instanceof ContextBudgetError) {
     return { message: err.message, code: err.code, intern: false };
   }
