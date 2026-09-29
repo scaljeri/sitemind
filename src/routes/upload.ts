@@ -318,7 +318,7 @@ export function registerUploadRoutes(
     const abort = clientAbort(req, reply);
     try {
       return await uploads.run(() => withItemLock(store, source, id, async () => ({ id, source,
-        status: store.removePage({ source, externalId: id }) ? 'deleted' : 'not_found' }), abort.signal), abort.signal);
+        status: await store.removePageAsync({ source, externalId: id }) ? 'deleted' : 'not_found' }), abort.signal), abort.signal);
     } catch (err) {
       if (abort.signal.aborted) { reply.hijack(); return; }
       return sendUploadError(reply, err);

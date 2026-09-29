@@ -90,7 +90,7 @@ behind. The `tests/unit-*.test.mts` files are the place for it:
   headless Chrome
 
 The other files are named after the module they exercise, not after the review
-that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`,
+that found the bug: `store`, `store-write`, `store-writer`, `store-vectors`, `extract-chunk`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
 `app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
@@ -929,13 +929,58 @@ that item waits until the group committed. `Store.close()` writes the pending
 group first. A crash loses at most the one group that had not committed; its
 callers never got a result, and the next push re-sends those items by hash.
 
+**The upload path writes on a thread of its own.** An app with an upload
+token opens its store with `writer: 'thread'`: `upsertPageGrouped`,
+`updatePageMetadataAsync` and `removePageAsync` go to `src/store-writer.ts`,
+which runs a full `Store` of its own in `writer-worker-main.ts` — the same
+`upsertPage`, group commit, `recordChange`/`bumpRevision`, embedDim pin and
+SAVEPOINT per item, so none of those rules exists twice. The main thread keeps
+its connection for reads (`pageState`, `findPage`, `reusableEmbeddings`,
+`stats`, `/check`): WAL lets readers run beside the writer, and a read behind
+a round trip to another thread would add latency to every item for nothing.
+Four rules hold it together:
+
+- **Once the writer runs, the main connection writes nothing.**
+  `transaction()` throws there. The writer's `noteForeignWrites` would count a
+  main-connection commit as a stranger's, and the search worker answers that
+  with a full cache reset. The startup writes (`applyIndexFingerprint`,
+  source pruning) run before `warmWriter()`, and the checkpoint worker they
+  started on the main connection is closed when the writer starts: it has to
+  hear the *writer's* commits. The writer's store starts its own, from the
+  writer thread — it stays a separate thread, because a checkpoint ends in an
+  fsync that took 2–10 s on the SD card and every commit would wait for it.
+- **An answer means committed.** The writer answers a page after its group
+  committed; the item lock in `ingest.ts` is held around that `await`, so a
+  DELETE of the same item still waits for the commit, and the main
+  connection's next read sees it. An `EmbedDimensionConflict` crosses the
+  boundary with its class (`serializeWriteError`). The writer's group commit
+  does not wait 15 ms for company (`maxDelayMs: 0` in
+  `writer-worker-main.ts`): on a thread that only commits, the pages that
+  arrive during one commit are the next group, and the wait only added
+  latency per item — with 24 items per request in flight, latency is
+  throughput.
+- **Vectors move, they are not copied** (`transferableVectors`): only buffers
+  a vector owns whole, each once — two identical passages on one page share
+  one reused `Float32Array`, and transferring a buffer twice is a
+  `DataCloneError`. `indexPage` must not read its vectors after the upsert.
+- **A dead writer fails its items and is replaced.** What was sent but not
+  answered is rejected ("may not have been stored. Push it again" — its group
+  may have committed; the hash sorts that out), and the next write starts a
+  new thread; after five deaths in a row without a success, writes fail with a
+  message instead. A thread that dies inside a transaction takes its lock and
+  its rows with it (tested). `Store.close()` closes the writer first and waits
+  for it with `Atomics.wait`: it flushes its group, closes its checkpoint
+  worker, then its connection, so the main connection is still the last one
+  and a clean close leaves one `index.db`.
+
 **The store is three files, one facade.** `src/store.ts` is the `Store` class
 and its write and read paths; `src/store-schema.ts` opens a database (pragmas,
 `SCHEMA`, column and identity migrations, the keyword-index migration and
 repair); `src/vector-cache.ts` is the vector cache, the page-id lists, the arena
 use and `topKFromBlocks`. Around it: `group-commit.ts` (the grouping, no SQLite),
 `checkpointer.ts` plus `checkpoint-worker.js` and `checkpoint-policy.js` (the
-WAL checkpoint thread). Everything the tests import stays re-exported from
+WAL checkpoint thread), `store-writer.ts` plus `writer-worker.js` and
+`writer-worker-main.ts` (the writer thread). Everything the tests import stays re-exported from
 `store.ts`. `migrateSchema` stamps `PRAGMA user_version` with `SCHEMA_VERSION`
 once every step has succeeded, and a stamped database skips the introspection
 and the duplicate scan: open time 10.5 → 3 ms at 20,000 pages / 100,000 chunks
@@ -1806,6 +1851,31 @@ time went before: the main thread was 87 % busy (a third of it inline
 extraction, a sixth the embed response parse, a fifth SQLite) while the
 extraction workers idled. Now it is SQLite and the HTTP work on the main
 thread, and three workers at about 55 %.
+
+**The writer thread, 2026-09-30** (same setup, HEAD = 6d3df10, paired runs in
+alternating order, load < 1.0 before each run, medians):
+
+| run | HEAD | writer thread | ratio |
+| --- | --- | --- | --- |
+| Jira, instant (3 pairs) | 7.46 s | 6.90 s | 0.92 |
+| Confluence, instant (3 pairs) | 6.98 s | 6.80 s | 0.97 |
+| Jira, GPU-like (2 pairs) | 9.21 s | 9.01 s | 0.98 |
+| Confluence, GPU-like (2 pairs) | 10.73 s | 8.70 s | 0.81 |
+
+Every pair built identical indexes (pages, chunks, vectors, FTS term
+instances, `vector_changes`, `meta`). The gain is smaller than the main
+thread's SQLite share suggested, because SQLite was not what limited the
+wall time: with the writes gone the main thread is ~70 % busy (undici's
+embed requests, streams, JSON), the writer ~60 %, the extraction workers
+well below that, and neither `uploadItemConcurrency` 24 → 96 nor
+`embedConcurrency` 2 → 4 moved the wall time. What it does buy is a main
+thread that no longer sits in the kernel: HEAD's main thread was in `D`
+state for 0.75 s or more in 4 of 15 Jira runs (`folio_wait_bit_common`,
+`wait_transaction_locked`, `inode_wait_for_writeback` — ext4 writeback and
+journal commits on the SD card, still there with 90 GB free; strace showed
+no fsync of ours during the burst). The writer thread gets the same stalls
+(4 of 28 runs), but there requests, status polls and questions do not wait
+for them. Uploads still do: items wait for their commit.
 
 ## Answer context of 2026-09-14
 

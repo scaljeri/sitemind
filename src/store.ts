@@ -9,6 +9,7 @@ import { migrateSchema, openDatabase, openKeywordIndex, type SchemaHost } from '
 import { VectorCache, topKFromBlocks } from './vector-cache.js';
 import { GroupCommit, GROUP_COMMIT_DEFAULTS, type GroupCommitOptions, type ItemOutcome } from './group-commit.js';
 import { Checkpointer, CHECKPOINTER_DEFAULTS, type CheckpointerOptions } from './checkpointer.js';
+import { StoreWriter } from './store-writer.js';
 
 export interface StoredChunk {
   id: number;
@@ -453,6 +454,13 @@ export class Store {
     groupCommit?: Partial<GroupCommitOptions>;
     /** See `vectorChangesFloor`; the tests shrink these. */
     vectorChanges?: { keep: number; every: number };
+    /**
+     * `thread`: the upload path's writes (`upsertPageGrouped`,
+     * `updatePageMetadataAsync`, `removePageAsync`) run on a writer thread
+     * with a connection of its own; see `store-writer.ts`. This connection
+     * then only reads once that thread has started.
+     */
+    writer?: 'inline' | 'thread';
   } = {}) {
     this.vectorChangesKeep = options.vectorChanges ?? { keep: VECTOR_CHANGES_KEEP, every: VECTOR_CHANGES_PRUNE_EVERY };
     // Validates the budget before any file is touched.
@@ -492,6 +500,46 @@ export class Store {
     // whole point of the branch above is that opening writes nothing.
     this.lastSeenDataVersion = this.dataVersion();
     if (this.checkpointMode === 'inline') this.startInlineCheckpoints();
+    if (options.writer === 'thread') {
+      this.writerOptions = {
+        checkpointMs: options.checkpointMs, checkpointWorker: options.checkpointWorker,
+        checkpoint: options.checkpoint, groupCommit: options.groupCommit, vectorChanges: options.vectorChanges,
+      };
+    }
+  }
+
+  /** Set when this store hands its upload writes to a writer thread. */
+  private readonly writerOptions: ConstructorParameters<typeof StoreWriter>[1] | null = null;
+  private writerThread: StoreWriter | null = null;
+
+  /**
+   * The writer thread, started on first use or by `warmWriter`. From that
+   * moment on this connection writes nothing: the writer's
+   * `noteForeignWrites` would count every commit here as a stranger's, and
+   * the search worker answers that with a full cache reset. The checkpoint
+   * worker moves along — it has to hear about the writer's commits, not about
+   * ours — so the one started for this connection's startup writes stops here.
+   */
+  private writer(): StoreWriter | null {
+    if (!this.writerOptions) return null;
+    if (!this.writerThread) {
+      if (this.checkpointTimer) clearInterval(this.checkpointTimer);
+      this.checkpointTimer = null;
+      this.checkpointer?.close();
+      this.checkpointer = null;
+      this.writerThread = new StoreWriter(this.dbFile, this.writerOptions);
+    }
+    return this.writerThread;
+  }
+
+  /** Starts the writer thread ahead of the first upload; call after the startup writes. */
+  warmWriter(): void {
+    this.writer()?.warm();
+  }
+
+  /** The writer thread, if this store has one; for tests. */
+  get writerHandle(): StoreWriter | null {
+    return this.writerThread;
   }
 
   /**
@@ -686,6 +734,7 @@ export class Store {
     // Inside a group the group's transaction is the transaction, and the
     // item's SAVEPOINT (see `runGroup`) makes this work all-or-nothing.
     if (this.inGroup) return work();
+    if (this.writerThread) throw new Error('This store writes through its writer thread; use the async write methods.');
     // IMMEDIATE grabs the write lock right away: otherwise SQLite only discovers
     // the conflict at the first write and upgrading is no longer possible.
     // The checkpoint worker must not take a writer stuck inside a transaction
@@ -747,6 +796,8 @@ export class Store {
    */
   close(): void {
     this.group.close();
+    // Before this connection: ours has to be the last one to close.
+    this.writerThread?.close();
     if (this.checkpointTimer) clearInterval(this.checkpointTimer);
     this.checkpointTimer = null;
     this.checkpointer?.close();
@@ -952,6 +1003,8 @@ export class Store {
    * upload path uses this; see `group-commit.ts`.
    */
   upsertPageGrouped(...args: Parameters<Store['upsertPage']>): Promise<void> {
+    const writer = this.writer();
+    if (writer) return writer.upsertPage(...args);
     return this.group.enqueue(() => this.upsertPage(...args));
   }
 
@@ -1042,6 +1095,12 @@ export class Store {
     this.recordChange(id);
   }
 
+  /** `removePage` for the DELETE route: on the writer thread when there is one. */
+  async removePageAsync(key: PageKey): Promise<boolean> {
+    const writer = this.writer();
+    return writer ? writer.removePage(key) : this.removePage(key);
+  }
+
   removePage(key: PageKey): boolean {
     return this.transaction(() => {
       const row = this.findPage(key);
@@ -1049,6 +1108,20 @@ export class Store {
       this.deletePage(row.id);
       return true;
     });
+  }
+
+  /**
+   * `updatePageMetadata` for the upload path: on the writer thread when there
+   * is one. The decision whether anything has to be written at all stays on
+   * this thread — a resumed run lands here for every unchanged item, and a
+   * round trip for each "nothing to do" would be the slow part.
+   */
+  async updatePageMetadataAsync(key: PageKey, url: string, updated: number | null, inputHash?: string): Promise<boolean> {
+    const writer = this.writer();
+    if (!writer) return this.updatePageMetadata(key, url, updated, inputHash);
+    const before = this.findPage(key);
+    if (!before || metadataWrite(before, url, updated, key.externalId, inputHash) === 'none') return false;
+    return writer.updatePageMetadata(key, url, updated, inputHash);
   }
 
   /** A move or a new date changes no embedding. */

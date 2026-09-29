@@ -59,6 +59,7 @@ export class Checkpointer {
       // No inherited `--import tsx`: the worker is plain JavaScript, and
       // loading tsx into it would only slow its start.
       execArgv: [],
+      name: 'wal-checkpoint',
       workerData: {
         dbPath, shared: this.counters.buffer, heartbeat: this.beat.buffer,
         intervalMs: options.intervalMs, pollMs: Math.max(5, Math.min(250, options.intervalMs)),
