@@ -253,10 +253,33 @@ keeps its stack with `unshift`/`shift` — ~0.3 s per query at 20,000 levels,
   unclosed `<p>`s as levels; the model does not, and it errs towards closing
   (on random tag soup it counted at most 2.3 times parse5's real stack, on
   every suite page never deeper). Output changed only for input past the
-  trigger, so `EXTRACTOR_VERSION` stayed. After: 20,000 levels of div, li,
-  table, b take 100–200 ms. What is left at depth 999 is linear with a factor
-  of about two per tag, and foster-parented text in one huge table is still
-  quadratic inside parse5's tree adapter (`indexOf` per insertion).
+  trigger, so `EXTRACTOR_VERSION` stayed. After, measured on the Pi 5 on
+  2026-09-30 at load ~1 (`extractPage` of a closed 20,000-level document, one
+  cold run per process): div 83–86 ms, b 55–58 ms, li 113–117 ms, table
+  144–151 ms (warm: 38, 22, 73–90, 86–92 ms). An earlier measurement on a
+  loaded Pi gave div 78, b 94, li 517 and table 1149 ms, so on a busy machine
+  the list and table cases cost seconds' worth of a worker, not milliseconds.
+  What is left at depth 999 is linear with a factor of about two per tag, and
+  foster-parented text in one huge table is still quadratic inside parse5's
+  tree adapter (`indexOf` per insertion).
+
+  The model must never count far *deeper* than parse5, or a normal page is
+  flattened and loses its headings, links and tables. Two constructs did:
+  `</option>` outside a select only popped a current option, while parse5
+  treats it as any other end tag and walks past an inline child
+  (`'<option>o<span>x</option>'.repeat(600)`: model 1200, parse5 4); and the
+  adoption agency gave up after scanning 64 entries for its block and only
+  marked the formatting element dead (`<b>` + 65 `<span>`s + `x</b>`, twenty
+  times: model 1301, parse5 68). "Is there a block" is now the top of the
+  special-element stack, and the walk to the block removes what it passes
+  (keeping at most the three formatting elements next to it, as parse5 does),
+  jumping dead runs with path-compressed skip pointers. The top of the stack
+  is always alive: `current()` used to walk down over dead entries per tag,
+  and `'<form></form>'.repeat(80000)` (1 MB) took 89 s in the model. On 9,184
+  generated documents (random soup, structured pages, the suite's random
+  documents, the tester's edge and shaped cases) the flattened output is
+  byte-identical to before and the model counts at most 3.0 times parse5's
+  depth (13.4 before, on the shaped cases).
 
 **Extraction — only `<head>` names the page.** `$('title')` read document-wide,
 so a `<title>` in an html body was glued onto the declared title and a body
@@ -644,8 +667,9 @@ in the queue is dropped. It used to abort everything, and then an item that
 took longer than the client's deadline could never be stored however often it
 was sent, and every embedding already done for the batch was thrown away. Only
 shutdown aborts a started item: a `preClose` hook in `routes/upload.ts` aborts
-them and waits for them, because the store's `onClose` would otherwise close
-under items that outlived their client. `forceCloseConnections` destroys the
+them and waits for them — at most `UPLOAD_DRAIN_MS`, see "A shutdown has one
+budget" — because the store's `onClose` would otherwise close under items that
+outlived their client. `forceCloseConnections` destroys the
 sockets after that, as before.
 
 **The upload answer streams when asked to.** Node's fetch gives up on response
@@ -881,24 +905,64 @@ start listening after a signal. A second signal exits at once with 130 — that
 is someone who does not want to wait, and it may leave a WAL behind — but only
 from one second after the first (`DUPLICATE_SIGNAL_MS`). One stop request
 routinely arrives twice: `kill -- -pgid` or `pkill -f` hits every process of a
-`bash -c "tsx src/server.ts"` job, `npm start` forwards a terminal's Ctrl+C, and
+`bash -c "tsx src/server.ts"` job, a terminal's Ctrl+C under `npm start` hits
+npm, the shell and the app as one group, and
 the `tsx` launcher relays its own copy whenever the app does not acknowledge
 within 30 ms. Measured on 2026-09-29 with an upload in flight: 4 of 9 group
 SIGINTs took the copy for impatience, exited 130 and left `index.db-wal`.
 SIGHUP (a closing terminal or session) is handled like SIGTERM; unhandled it
 killed the process on the spot and left the WAL 9 times out of 9.
 
-The `Dockerfile` and `npm start` run **`node --import tsx src/server.ts`**, one
-process. Not `npm start` in the Dockerfile: measured with `docker stop`
-(SIGTERM), npm terminates on the signal *before* the child has finished
-shutting down, after which the container kills the rest (`index.db` 4 KB,
-`index.db-wal` 119 KB, exit 1; `--init` changes nothing). And not the `tsx`
-binary either: that is a launcher that relays the signal to a second node
-process and **SIGKILLs** it when the acknowledgement is still missing after
-about 60 ms — which an upload keeps the event loop busy for. No handler catches
-a SIGKILL; after the duplicate-signal fix that was the one WAL left in 28 tries
-(bare `tsx`, group SIGINT), against 0 of 20 for `node --import tsx`. Do not
-put `npm` or the `tsx` binary back in front of the app in a deployment.
+The `Dockerfile` runs **`node --import tsx src/server.ts`**, one process, and
+that is what anything that signals a single PID should run (systemd with
+`KillMode=process`, a supervisor, `kill <pid>`). `npm start` has the same
+script but is **not** one process: it is `npm` → `sh -c` → `node`, and a
+signal to npm's PID never reaches the app. Measured on 2026-09-30,
+signalling npm's PID only: SIGTERM and SIGHUP end npm and leave the app
+running as an orphan that never saw the signal (SIGHUP also orphans the shell);
+SIGINT is ignored by npm and reaches nobody. Only a signal to the whole process
+group reaches the app — which is what a terminal's Ctrl+C and systemd's default
+`KillMode=control-group` do, so `npm start` in a terminal is fine. In the
+Dockerfile it is not: measured with `docker stop` (SIGTERM), npm terminates on
+the signal *before* the child has finished shutting down, after which the
+container kills the rest (`index.db` 4 KB, `index.db-wal` 119 KB, exit 1;
+`--init` changes nothing). And not the `tsx` binary either: that is a launcher
+that relays SIGINT and SIGTERM to a second node process and **SIGKILLs** it
+when the acknowledgement is still missing after about 60 ms — which an upload
+keeps the event loop busy for — and it does not relay SIGHUP at all: SIGHUP to
+the launcher's PID ends the launcher and orphans the app (measured
+2026-09-30). No handler catches a SIGKILL; after the duplicate-signal fix that
+was the one WAL left in 28 tries (bare `tsx`, group SIGINT), against 0 of 20
+for `node --import tsx`. Do not put `npm` or the `tsx` binary in front of the
+app where a single PID gets the signal.
+
+**A shutdown has one budget, and Fastify's close deadline sits above it.**
+Fastify (avvio) fails `close()` once `pluginTimeout` (10 s by default) has
+passed — "Plugin did not start in time", exit 1 — and runs the `onClose` hooks
+anyway, so the store closed under items still writing. The upload `preClose`
+waited without a bound for items inside the writer's commit (a lock held by
+another process costs the 5 s busy timeout, an SD-card stall more), and
+`StoreWriter.close()` alone was given 15 s. Now `src/shutdown.ts` holds the
+budget: `UPLOAD_DRAIN_MS` (10 s) for items in flight, after which the
+`preClose` logs how many are still writing and lets the store close under them
+(their items are not stored; the next push sends them again),
+`WRITER_CLOSE_MS` (15 s), `CHECKPOINT_CLOSE_MS` (10 s), and
+`CLOSE_BUDGET_MS` = their sum plus 5 s, which is `pluginTimeout` in
+`instanceOptions()`. The Kubernetes `terminationGracePeriodSeconds` is 45 and
+`docker stop` needs `-t 45` for the same reason; a test pins the sum.
+
+**A failed write says why.** SQLite rolls a whole transaction back by itself
+on SQLITE_FULL and I/O errors, savepoints included, so `ROLLBACK TO item`
+threw "no such savepoint" and the outer `ROLLBACK` "cannot rollback - no
+transaction is active" — that error replaced the real one for every item and
+in the log. `transaction()` and `runGroup()` check `db.isTransaction` first and
+rethrow the original error; after such a rollback every item of the group
+fails with it (earlier groups stay committed). `storageFailureReason()` in
+`src/storage-error.ts` turns a full disk, an I/O error, a lock held past the
+busy timeout and a stopped writer into item reasons the uploader prints,
+instead of "Something went wrong internally"; the SQLite result code crosses
+the writer-thread boundary for it (`serializeWriteError`). Tested with
+`PRAGMA max_page_count` and with a second connection holding the write lock.
 
 **The recency weighting has its midpoint at 1, and that is the whole trick.**
 `recencyFactor()` in `search.ts` runs `1 + boost * (2w - 1)` with
@@ -1225,7 +1289,16 @@ endpoint and asks again, like the system-role fold. What is left is caught
 twice: `inlineThinkFilter` holds back a *leading* `<think>…</think>` block in
 `content`, and `finish_reason: length` with reasoning but no content is a
 `ReasoningBudgetError` that names `chat.maxTokens` instead of the translated
-"ask a shorter question". `reasoning_content` deltas are counted, never shown.
+"ask a shorter question". `reasoning_content` deltas are counted, never shown,
+and so is the tail `inlineThinkFilter` holds back inside an unclosed `<think>`
+(it counted none of `<think>abc` + `def`, and a `length` ending got the generic
+message). A reasoning-only stream that ends with `finish_reason: stop` showed
+"No answer received." with no hint; `finishError()` in `model.ts` makes that a
+`ReasoningOnlyError` that names the server's reasoning setting. The kwarg
+retry (`looksLikeKwargsError`) only fires on a 400/422 that *names*
+`chat_template_kwargs` or `enable_thinking` next to a refusal: a bare
+"unrecognized" also matched "unrecognized model", asked twice for nothing and
+switched `thinkingOff` off for good with a warning that blamed the kwarg.
 
 A server that *answered* with something unusable — the wrong number of
 vectors, vectors of differing length, a dimension that no longer matches the
@@ -1337,8 +1410,13 @@ and never cleared, so every question failed for the rest of the process's
 lifetime while the status bar stayed green — that one reads the store on the
 main thread. The worker carries the vector matrices, so OOM is the most likely
 end here and that is precisely what is recoverable. `SearchWorker.health()`
-hangs under `search` in `/api/status`; in Kubernetes the livenessProbe should be
-looking at that.
+hangs under `search` in `/api/status`, and `StoreWriter.health()` under
+`writer` (crashes, `lastCrash`, `stopped`): after five writer crashes in a row
+every write was refused, the uploader printed "internal error" and the status
+said all was well. A probe reads only the status code and `/api/status` is
+always 200, so the Kubernetes livenessProbe looks at `/api/health` instead:
+503 once either has stopped for good (`livenessVerdict()`), never for the
+model server.
 
 **The content of a passage sits inside a fence.** `hit.text` went into the
 prompt raw with `\n\n` as the only separator, so whoever is allowed to write in

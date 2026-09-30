@@ -18,6 +18,7 @@ import {
   statsCacheUsable, indexFingerprintAction, STATS_TTL_MS, SCHEMA_VERSION, schemaIsCurrent, EmbedDimensionConflict,
 } from '../src/store.js';
 import { EXTRACTOR_VERSION, indexFingerprint, withItemLock } from '../src/ingest.js';
+import { describeError } from '../src/request.js';
 
 const chunk = (url: string, ordinal: number, text: string, heading = `Heading ${ordinal}`): Chunk => ({
   url, anchorUrl: `${url}#s${ordinal}`, pageTitle: 'Title', heading, ordinal, text,
@@ -538,6 +539,38 @@ test('Storage — write side, FTS and WAL', async (t) => {
         assert(revisionOf(store, one) !== undefined && revisionOf(store, two) !== undefined);
         assert.notEqual(revisionOf(store, one), revisionOf(store, two));
         assert.equal(store.getMeta('embedDim:stub'), '2');
+      } finally { store.close(); }
+    });
+
+    await t.test('Group commit: a full disk fails the whole group with "database or disk is full", not "no such savepoint"', async () => {
+      // SQLite rolls the whole transaction back on SQLITE_FULL, savepoints
+      // included. `ROLLBACK TO item` then threw "no such savepoint", and the
+      // outer `ROLLBACK` "cannot rollback - no transaction is active": every
+      // caller and the log got that instead of the real cause.
+      const store = new Store(dbPath('group-full'), { groupCommit: { maxItems: 32, maxDelayMs: 20 } });
+      try {
+        await grouped(store, 'before', ['committed earlier']);
+        const pages = (store['db'].prepare('PRAGMA page_count').get() as { page_count: number }).page_count;
+        // Room for the small page, not for the large one after it.
+        store['db'].exec(`PRAGMA max_page_count = ${pages + 8}`);
+        const results = await Promise.allSettled([
+          grouped(store, 'small', ['fits']),
+          grouped(store, 'large', ['x'.repeat(200_000)]),
+        ]);
+        assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected'], 'the rollback took the small page with it');
+        for (const r of results) {
+          const reason = (r as PromiseRejectedResult).reason as { message: string; errcode?: number };
+          assert.equal(reason.message, 'database or disk is full');
+          assert.equal(reason.errcode, 13);
+          assert.match(describeError(reason).message, /^the disk is full/);
+        }
+        assert.equal(store['db'].isTransaction, false);
+        assert.equal(store.pageState({ source: 'a', externalId: 'small' }), null);
+        assert.notEqual(store.pageState({ source: 'a', externalId: 'before' }), null, 'an earlier commit stays');
+        // With room again the same store writes on.
+        store['db'].exec('PRAGMA max_page_count = 1073741823');
+        await grouped(store, 'small', ['fits']);
+        assert.notEqual(store.pageState({ source: 'a', externalId: 'small' }), null);
       } finally { store.close(); }
     });
 

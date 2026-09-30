@@ -369,7 +369,8 @@ checkedTest('OpenAI stream with reasoning', async (check) => {
   const server = http.createServer((req, res) => {
     if (req.url === '/v1/models') {
       res.setHeader('content-type', 'application/json');
-      return void res.end(JSON.stringify({ data: ['qwen', 'strict', 'budget', 'inline'].map((id) => ({ id })) }));
+      return void res.end(JSON.stringify({ data: ['qwen', 'strict', 'budget', 'inline', 'inline-budget', 'thought-only',
+        'nomodel', 'vllm-strict'].map((id) => ({ id })) }));
     }
     let raw = '';
     req.on('data', (c) => (raw += c));
@@ -382,6 +383,27 @@ checkedTest('OpenAI stream with reasoning', async (check) => {
         res.statusCode = 400;
         res.setHeader('content-type', 'application/json');
         return void res.end(JSON.stringify({ error: { message: 'Unrecognized request argument supplied: chat_template_kwargs' } }));
+      }
+      if (body.model === 'nomodel') {
+        // A 400 that has nothing to do with the kwarg, with or without it.
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: 'unrecognized model: nomodel' } }));
+      }
+      if (body.model === 'vllm-strict' && body.chat_template_kwargs) {
+        // vLLM with `extra="forbid"`: pydantic's 422 names the field in `loc`.
+        res.statusCode = 422;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: "[{'type': 'extra_forbidden', 'loc': ('body', " +
+          "'chat_template_kwargs'), 'msg': 'Extra inputs are not permitted'}]" } }));
+      }
+      if (body.model === 'inline-budget') {
+        // No reasoning parser, and the budget ran out inside the think block.
+        return sse(res, [content('<think>abc'), content('def'), finish('length')]);
+      }
+      if (body.model === 'thought-only') {
+        // Reasoning, then a normal stop without a word of answer.
+        return sse(res, [reasoning('Let me think'), reasoning(' about this…'), finish('stop')]);
       }
       if (body.model === 'budget') {
         // A model that ignores the kwarg and thinks until max_tokens.
@@ -442,6 +464,31 @@ checkedTest('OpenAI stream with reasoning', async (check) => {
       /reasoning/.test(described.message) && /chat\.maxTokens/.test(described.message) && !/shorter/.test(described.message),
       described.message);
     check('that message carries no code, so it is not replaced by the generic translation', described.code === undefined, String(described.code));
+
+    const inlineBudget = await talk('inline-budget');
+    check('a budget spent inside an unclosed inline <think> is a reasoning-budget error too',
+      /on reasoning/.test(describeError(inlineBudget.error).message) && inlineBudget.text === '',
+      describeError(inlineBudget.error).message);
+
+    const thoughtOnly = await talk('thought-only');
+    const thoughtMessage = describeError(thoughtOnly.error);
+    check('reasoning and then a normal stop is explained, not left as "No answer received."',
+      /characters of reasoning and then stopped without an answer/.test(thoughtMessage.message) &&
+        thoughtMessage.code === undefined && thoughtOnly.text === '', JSON.stringify(thoughtMessage));
+
+    bodies.length = 0;
+    const nomodel = await talk('nomodel');
+    check('a 400 that does not name the kwarg is not retried without it',
+      bodies.length === 1 && nomodel.error !== null, JSON.stringify(bodies));
+    bodies.length = 0;
+    await talk('nomodel');
+    check('…and the endpoint keeps switching reasoning off',
+      (bodies[0]?.chat_template_kwargs as { enable_thinking?: boolean })?.enable_thinking === false, JSON.stringify(bodies));
+
+    bodies.length = 0;
+    const vllm = await talk('vllm-strict');
+    check("vLLM's extra_forbidden on the kwarg is recognized and asked again without it",
+      vllm.text === 'Hello world' && bodies.length === 2 && !('chat_template_kwargs' in bodies[1]!), JSON.stringify(bodies));
 
     const inline = await talk('inline');
     check('an inline <think> block is held back, the answer after it comes through',

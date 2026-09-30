@@ -28,6 +28,38 @@ export class ReasoningBudgetError extends IncompleteAnswerError {
   }
 }
 
+/**
+ * A model that reasoned, then ended normally (`finish_reason: stop`) without
+ * a single character of answer. The page used to say "No answer received."
+ * and nothing more. Usually the server's reasoning parser put the whole reply
+ * into `reasoning_content` (a template that never closes its think block), or
+ * the model really stopped after thinking; either way the knob is the server's
+ * reasoning setting, not the question.
+ */
+export class ReasoningOnlyError extends IncompleteAnswerError {
+  constructor(reasoningChars: number) {
+    super('stop');
+    this.message = `The model wrote ${reasoningChars} characters of reasoning and then stopped without an answer. ` +
+      'Turn reasoning off on the model server, or check that its reasoning parser and chat template close the reasoning block.';
+  }
+}
+
+/**
+ * What a finished stream amounts to: `null` for an answer, otherwise the
+ * error that says why there is none. Reasoning without content gets its own
+ * explanation for both endings: `length` (the budget went to thinking) and
+ * `stop` (the model or the parser never got to the answer).
+ */
+export function finishError(
+  slot: { reason: string | null; contentChars?: number; reasoningChars?: number },
+  maxTokens: number,
+): IncompleteAnswerError | null {
+  const reasoningOnly = !slot.contentChars && (slot.reasoningChars ?? 0) > 0;
+  if (isCompleteFinish(slot.reason)) return reasoningOnly ? new ReasoningOnlyError(slot.reasoningChars!) : null;
+  if (slot.reason === 'length' && reasoningOnly) return new ReasoningBudgetError(maxTokens);
+  return new IncompleteAnswerError(slot.reason ?? 'missing completion');
+}
+
 export class ModelError extends Error {
   /**
    * The HTTP status if the server gave one, otherwise `null` (connection error

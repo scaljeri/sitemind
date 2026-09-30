@@ -17,7 +17,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import type { Chunk } from '../src/chunk.js';
 import { Store, EmbedDimensionConflict } from '../src/store.js';
-import { deserializeWriteError, serializeWriteError, transferableVectors, writerCrashError } from '../src/store-writer.js';
+import { MAX_WRITER_RESTARTS, deserializeWriteError, serializeWriteError, transferableVectors, writerCrashError } from '../src/store-writer.js';
+import { StoreWriterError } from '../src/storage-error.js';
+import { describeError } from '../src/request.js';
 import { withItemLock } from '../src/ingest.js';
 
 const chunk = (url: string, ordinal: number, text: string): Chunk => ({
@@ -204,6 +206,35 @@ test('Store writer thread', async (t) => {
       const reopened = new Store(dbPath('crash'));
       try { assert.notEqual(reopened.pageState({ source: 'a', externalId: 'next' }), null); } finally { reopened.close(); }
     });
+    await t.test('A writer that stopped for good shows in its health and refuses writes with a reason, not "internal"', async () => {
+      // After five crashes in a row every write was refused, the uploader got
+      // "Something went wrong internally" and /api/status said all was well.
+      const store = new Store(dbPath('stopped'), { writer: 'thread' });
+      const warn = console.error;
+      console.error = () => {};
+      try {
+        assert.deepEqual(store.writerHealth(), { thread: true, ok: true, crashes: 0, lastCrash: null, stopped: null });
+        for (let n = 1; n <= MAX_WRITER_RESTARTS + 1; n++) {
+          store.warmWriter();
+          await store.writerHandle!.crashForTest();
+          assert(await until(() => store.writerHandle!.crashes === n), `crash ${n} handled`);
+        }
+        const health = store.writerHealth();
+        assert.equal(health.ok, false);
+        assert.equal(health.crashes, MAX_WRITER_RESTARTS + 1);
+        assert.match(health.lastCrash!, /^exit \d/);
+        assert.match(health.stopped!, /refused until the app restarts/);
+        const refused = await grouped(store, 'refused', ['alpha block']).then(() => null, (err: unknown) => err);
+        assert(refused instanceof StoreWriterError);
+        const reason = describeError(refused);
+        assert.equal(reason.code, undefined);
+        assert.match(reason.message, /store writer stopped 6× in a row.*refused until the app restarts/);
+      } finally { console.error = warn; store.close(); }
+      // A store that writes on its own connection has no thread to lose.
+      const inline = new Store(dbPath('inline-health'));
+      try { assert.deepEqual(inline.writerHealth(), { thread: false, ok: true, crashes: 0, lastCrash: null, stopped: null }); } finally { inline.close(); }
+    });
+
     await t.test('A thread that dies inside a write transaction takes its lock and its rows with it', async () => {
       // What the restart relies on: otherwise the next writer's BEGIN
       // IMMEDIATE would wait for a lock nobody will ever release.

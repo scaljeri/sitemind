@@ -4,6 +4,7 @@ import { readItems, type UploadError } from '../upload.js';
 import { resolveEmbedModel } from '../provider.js';
 import { errorReply, mayHeartbeat, uploadRoute, uploadSummary } from '../request.js';
 import { clientAbort } from '../sse.js';
+import { UPLOAD_DRAIN_MS, drainWithin } from '../shutdown.js';
 import { QueueFullError } from '../work-queue.js';
 import { normalizeItemId } from '../item-id.js';
 import type { AppContext } from './context.js';
@@ -113,7 +114,15 @@ export function registerUploadRoutes(
    */
   scope.addHook('preClose', async () => {
     shutdown.abort(new Error('the app is shutting down'));
-    await Promise.allSettled([...running]);
+    // Bounded: an item inside the writer's commit does not abort, and a lock
+    // held by another process or a stalled SD card kept it there past
+    // Fastify's close deadline — "Plugin did not start in time", exit 1.
+    // Past the bound the store closes under what is left, and says so.
+    const still = await drainWithin([...running], UPLOAD_DRAIN_MS);
+    if (still) {
+      console.warn(`  ⚠️  ${still} upload request(s) still writing after ${UPLOAD_DRAIN_MS / 1000} s of shutdown; ` +
+        'closing the store under them. Items that had not committed are not stored; the next push sends them again.');
+    }
   });
   const track = <T>(p: Promise<T>): Promise<T> => {
     running.add(p);

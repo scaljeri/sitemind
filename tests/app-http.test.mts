@@ -105,8 +105,21 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
           assert.equal(res.statusCode, 404, `${method} ${url}`);
         }
         // Reading keeps working; off is not the same as broken.
-        assert.equal((await without.app.inject({ method: 'GET', url: '/api/status' })).statusCode, 200);
+        const status = await without.app.inject({ method: 'GET', url: '/api/status' });
+        assert.equal(status.statusCode, 200);
+        // No token, no writer thread: nothing that can die.
+        assert.deepEqual(status.json().writer, { thread: false, ok: true, crashes: 0, lastCrash: null, stopped: null });
       } finally { await without.app.close(); }
+      // With a token the uploads write on a thread, and /api/status carries its
+      // health next to the search worker's: a writer that stopped for good was
+      // invisible there while every upload failed.
+      const writer = (await app.inject('/api/status')).json().writer;
+      assert.equal(writer.thread, true);
+      assert.equal(writer.ok, true);
+      assert.equal(writer.stopped, null);
+      const health = await app.inject('/api/health');
+      assert.equal(health.statusCode, 200);
+      assert.deepEqual(health.json(), { ok: true, reasons: [] });
     });
 
     await t.test('A wrong but non-empty token is rejected', async () => {

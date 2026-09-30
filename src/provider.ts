@@ -15,7 +15,7 @@ import * as openai from './openai.js';
 import { WorkQueue } from './work-queue.js';
 import { runJob } from './extract-pool.js';
 import { embeddingsFromBytes } from './embed-parse.js';
-import { IncompleteAnswerError, ReasoningBudgetError } from './model.js';
+import { finishError } from './model.js';
 
 export type { ChatMessage } from './model.js';
 export { ModelError } from './model.js';
@@ -447,7 +447,16 @@ const thinkingOffPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
 export function looksLikeKwargsError(err: unknown): boolean {
   if (!(err instanceof ModelError) || (err.status !== 400 && err.status !== 422)) return false;
-  return /chat_template_kwargs|enable_thinking|unrecognized|unknown (field|param|argument)|extra (fields|inputs)|not permitted/i.test(err.message);
+  // The field has to be named. A bare "unrecognized" or "not permitted" also
+  // matched "unrecognized model" or a refused `max_tokens`: the question was
+  // asked twice for nothing, and the endpoint lost `thinkingOff` for good
+  // with a warning that blamed the kwarg. OpenAI ("Unrecognized request
+  // argument supplied: chat_template_kwargs") and vLLM's pydantic
+  // (`extra_forbidden`, "Extra inputs are not permitted", with the field in
+  // `loc`) both name it.
+  if (!/chat_template_kwargs|enable_thinking/i.test(err.message)) return false;
+  return /unrecognized|unknown|unexpected|unsupported|not (supported|permitted|allowed)|extra[ _](inputs|fields|forbidden)|invalid/i
+    .test(err.message);
 }
 
 export function looksLikeSystemRoleError(err: unknown): boolean {
@@ -521,12 +530,8 @@ export async function* chatStream(
   } finally {
     warnAboutContext(slot, ep.numCtx, protocol);
   }
-  if (!isCompleteFinish(slot.reason)) {
-    if (slot.reason === 'length' && !slot.contentChars && (slot.reasoningChars ?? 0) > 0) {
-      throw new ReasoningBudgetError(ep.maxTokens);
-    }
-    throw new IncompleteAnswerError(slot.reason ?? 'missing completion');
-  }
+  const failed = finishError(slot, ep.maxTokens);
+  if (failed) throw failed;
 }
 
 /**
