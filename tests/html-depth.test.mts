@@ -72,6 +72,30 @@ test('HTML nesting depth — model and flattening', async (t) => {
     }
   });
 
+  await t.test('An option closed past an inline child, and a formatting element closed past 65 inline ones, do not pile up', () => {
+    // Outside a select `</option>` is any other end tag and walks past the
+    // `<span>` (model 1200, parse5 4); and `</b>` with no block above pops
+    // everything to the <b>, however far (model 1301, parse5 68). Both were
+    // flattened, and the page lost its heading, link and table after them.
+    const tail = '<h2 id="z">Heading</h2><p>Para <a href="/link">Link</a> text</p><table><tr><th>H</th><td>Cell</td></tr></table>';
+    for (const [name, body] of Object.entries({
+      'option with a span': '<option>o<span>x</option>'.repeat(600),
+      'optgroup with a span': '<optgroup>o<span>x</optgroup>'.repeat(600),
+      'b around 65 spans': `<b>${'<span>'.repeat(65)}x</b>`.repeat(20),
+      'a around 65 ems': `<a href="/x">${'<em>'.repeat(65)}x</a>`.repeat(16),
+      'b around 65 spans and a div': `<b>${'<span>'.repeat(65)}<div>x</b>`.repeat(20),
+    })) {
+      const html = `<main>${body}${tail}</main>`;
+      const model = modelDepth(html);
+      assert(model <= domDepth(html) + 2, `${name}: model ${model} deeper than parse5's ${domDepth(html)}`);
+      assert.equal(flattenDeepNesting(html), html, name);
+      const $ = cheerio.load(flattenDeepNesting(html));
+      assert.equal($('h2#z').text(), 'Heading', name);
+      assert.equal($('a[href="/link"]').text(), 'Link', name);
+      assert.equal($('td').text(), 'Cell', name);
+    }
+  });
+
   await t.test('Just below the trigger, a document is left alone', () => {
     const html = `<main>${numbered(TRIGGER_DEPTH - 3, (i) => `<div>w${i} `)}</main>`;
     assert.equal(modelDepth(html), TRIGGER_DEPTH - 2);
@@ -159,5 +183,12 @@ test('HTML nesting depth — model and flattening', async (t) => {
     within(3000, () => modelDepth(`${'<div>'.repeat(2000)}${'<!--'.repeat(n)}`));
     within(3000, () => modelDepth(`${'<div>'.repeat(2000)}${'<a title="x>'.repeat(n)}`));
     within(3000, () => modelDepth(`${'<script>'.repeat(n)}`));
+    // A dead element on top of the stack: `current()` walked down over every
+    // one of them, per tag — 89 s for 80,000 of these (a 1 MB body).
+    within(3000, () => modelDepth('<form></form>'.repeat(n / 2)));
+    // The adoption agency walks to its block; each stretch it passes is
+    // removed, so closing many formatting elements over it stays linear.
+    within(3000, () => modelDepth(`${'<b>'.repeat(n / 2)}${'<span>'.repeat(n / 4)}<div>${'</b>'.repeat(n / 2)}`));
+    within(3000, () => modelDepth(`<b>${'<span>'.repeat(3)}<div>x</b>`.repeat(n / 4)));
   });
 });

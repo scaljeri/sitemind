@@ -29,6 +29,8 @@ import type { Chunk } from './chunk.js';
 import type { CheckpointerOptions } from './checkpointer.js';
 import type { GroupCommitOptions } from './group-commit.js';
 import { EmbedDimensionConflict, type PageKey, type Store } from './store.js';
+import { StoreWriterError } from './storage-error.js';
+import { WRITER_CLOSE_MS } from './shutdown.js';
 
 export type UpsertPage = Parameters<Store['upsertPage']>[0];
 
@@ -44,20 +46,26 @@ export interface WriterStoreOptions {
 /** An error as it crosses the thread boundary; the class matters to the caller. */
 export type WriteError =
   | { kind: 'dimension'; message: string; model: string; dim: number; known: number }
-  | { kind: 'error'; message: string; name: string };
+  | { kind: 'error'; message: string; name: string; code?: string; errcode?: number };
 
 export function serializeWriteError(err: unknown): WriteError {
   if (err instanceof EmbedDimensionConflict) {
     return { kind: 'dimension', message: err.message, model: err.model, dim: err.dim, known: err.known };
   }
   const e = err instanceof Error ? err : new Error(String(err));
-  return { kind: 'error', message: e.message, name: e.name };
+  // SQLite's result code crosses too: without it a full disk arrived on the
+  // main thread as a bare Error, and `storageFailureReason` could not name it.
+  const { code, errcode } = e as { code?: unknown; errcode?: unknown };
+  return { kind: 'error', message: e.message, name: e.name,
+    ...(typeof code === 'string' ? { code } : {}), ...(typeof errcode === 'number' ? { errcode } : {}) };
 }
 
 export function deserializeWriteError(err: WriteError): Error {
   // `indexPage` turns exactly this class into the error with the next step.
   if (err.kind === 'dimension') return new EmbedDimensionConflict(err.model, err.dim, err.known);
-  return Object.assign(new Error(err.message), { name: err.name });
+  const { code, errcode } = err;
+  return Object.assign(new Error(err.message), { name: err.name,
+    ...(code !== undefined ? { code } : {}), ...(errcode !== undefined ? { errcode } : {}) });
 }
 
 /**
@@ -89,7 +97,18 @@ export const MAX_WRITER_RESTARTS = 5;
  * next push compares hashes and sends what is missing.
  */
 export function writerCrashError(reason: string): Error {
-  return new Error(`The store writer stopped (${reason}); this item may not have been stored. Push it again.`);
+  return new StoreWriterError(`The store writer stopped (${reason}); this item may not have been stored. Push it again.`, false);
+}
+
+/** What `/api/status` reports about the writer, next to the search worker. */
+export interface WriterHealth {
+  /** False once writes are refused until a restart. */
+  ok: boolean;
+  /** Crashes over the life of the process. */
+  crashes: number;
+  lastCrash: string | null;
+  /** Set once the writer has stopped for good: the reason every write is refused. */
+  stopped: string | null;
 }
 
 type Pending = { resolve: (value: unknown) => void; reject: (err: Error) => void };
@@ -101,7 +120,7 @@ export class StoreWriter {
   private closed = false;
   /** Crashes since the last write that succeeded. */
   private restarts = 0;
-  private stopped: Error | null = null;
+  private stopped: StoreWriterError | null = null;
   /** Slot 0: the worker has closed its store (set there, waited on here). */
   private flags: Int32Array | null = null;
   /** For tests and `/api/status`-style diagnostics. */
@@ -154,7 +173,8 @@ export class StoreWriter {
       for (const call of this.pending.values()) call.reject(err);
       this.pending.clear();
       if (++this.restarts > MAX_WRITER_RESTARTS) {
-        this.stopped = new Error(`The store writer stopped ${this.restarts - 1}× in a row (${reason}); writes are refused until a restart.`);
+        this.stopped = new StoreWriterError(`The store writer stopped ${this.restarts}× in a row (${reason}); ` +
+          'writes are refused until the app restarts. The server log has each crash.', true);
         console.error(`  ⚠️  ${this.stopped.message}`);
         return;
       }
@@ -165,6 +185,15 @@ export class StoreWriter {
     // An idle writer must not keep a process alive; one with writes in flight must.
     worker.unref();
     return worker;
+  }
+
+  /**
+   * For `/api/status`. A writer that stopped for good refused every write
+   * while the status said all was well: the uploader saw internal errors and
+   * nothing pointed at the thread.
+   */
+  health(): WriterHealth {
+    return { ok: this.stopped === null, crashes: this.crashes, lastCrash: this.lastCrash, stopped: this.stopped?.message ?? null };
   }
 
   private call<T>(op: string, args: unknown, transfer: ArrayBuffer[] = []): Promise<T> {
@@ -208,7 +237,7 @@ export class StoreWriter {
    * SQLite checkpoints and deletes the WAL. The answers to the flushed group
    * are delivered once the event loop runs again.
    */
-  close(timeoutMs = 15_000): void {
+  close(timeoutMs = WRITER_CLOSE_MS): void {
     if (this.closed) return;
     this.closed = true;
     const worker = this.worker;

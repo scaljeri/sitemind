@@ -35,10 +35,11 @@
  * levels than parse5 builds (a table cell without `<tr>` gets no implied
  * parents here), which still bounds the parse. It is not exact the other way
  * either — template modes and the corners of the adoption agency are
- * approximate — but measured against parse5's own stack on 4,800 documents of
- * random tag soup it never counted more than 2.3 times as deep, and on every
- * document the suite extracts it counted no deeper at all; no realistic
- * document gets near the trigger without nesting that deep for real.
+ * approximate — but measured against parse5's own stack on 9,184 generated
+ * documents (random tag soup, structured pages, crafted edge cases) it never
+ * counted more than 3.0 times as deep, and on every document the suite
+ * extracts it counted no deeper at all; no realistic document gets near the
+ * trigger without nesting that deep for real.
  */
 
 /** Past this many open elements the document is treated as pathological. */
@@ -135,14 +136,29 @@ function kindsOf(name: string, ns: Ns): number {
  * The stack of open elements, with every scope question answered in constant
  * time: per name, and per kind of boundary, a stack of the positions where one
  * is open. A position is only ever removed from the top (a pop) or marked dead
- * (`</form>` takes its element out of the middle); dead ones are skipped
- * lazily, so the whole run stays linear.
+ * (`</form>` and the adoption agency take elements out of the middle); dead
+ * ones are skipped lazily, so the whole run stays linear.
+ *
+ * The top entry is always alive: a dead one there is popped at once. Without
+ * that, `current()` walked down over every dead entry for every tag, and
+ * `'<form></form>'.repeat(80000)` — a 1 MB body — took 89 s in the model
+ * alone, 3.4 s at 20,000.
  */
 class Model {
   readonly entries: Entry[] = [];
   depth = 0;
   private readonly byName: Record<Ns, Map<string, number[]>> = { h: new Map(), s: new Map(), m: new Map() };
   private readonly bounds: number[][] = KIND_NAMES.map(() => []);
+  /**
+   * Skip pointers over dead runs in the middle, for `nextAlive`: from a dead
+   * position, a later position with only dead ones in between, valid while
+   * the entry just below the target has not been popped and pushed again
+   * since (`born` against `skipAt`, on one clock).
+   */
+  private readonly skip: number[] = [];
+  private readonly skipAt: number[] = [];
+  private readonly born: number[] = [];
+  private clock = 0;
   formOpen = false;
   /** parse5's "frameset-ok": until text or one of `FRAMESET_SPOILERS`, a `<frameset>` replaces the body. */
   framesetOk = true;
@@ -159,9 +175,9 @@ class Model {
 
   topOf(name: string, ns: Ns = 'h'): number { return this.top(this.byName[ns].get(name)); }
 
+  /** The top is always alive; see the class comment. */
   current(): Entry | undefined {
-    for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i]!.alive) return this.entries[i];
-    return undefined;
+    return this.entries[this.entries.length - 1];
   }
 
   isCurrent(name: string, ns: Ns = 'h'): boolean {
@@ -172,6 +188,8 @@ class Model {
   push(name: string, ns: Ns): void {
     const at = this.entries.length;
     this.entries.push({ name, ns, alive: true });
+    this.born[at] = ++this.clock;
+    this.skip[at] = -1;
     this.depth++;
     let list = this.byName[ns].get(name);
     if (!list) this.byName[ns].set(name, (list = []));
@@ -180,9 +198,9 @@ class Model {
     for (let k = 0; k < this.bounds.length; k++) if (bits & (1 << k)) this.bounds[k]!.push(at);
   }
 
-  /** Pops until the element at `index` is gone. */
+  /** Pops until the element at `index` is gone, and any dead ones it uncovers. */
   popTo(index: number): void {
-    while (this.entries.length > index) {
+    while (this.entries.length > index || (this.entries.length && !this.entries[this.entries.length - 1]!.alive)) {
       const at = this.entries.length - 1;
       const e = this.entries.pop()!;
       if (e.alive) this.depth--;
@@ -191,20 +209,41 @@ class Model {
       const list = this.byName[e.ns].get(e.name)!;
       if (list[list.length - 1] === at) list.pop();
     }
-    for (const list of this.bounds) while (list.length && list[list.length - 1]! >= index) list.pop();
+    const length = this.entries.length;
+    for (const list of this.bounds) while (list.length && list[list.length - 1]! >= length) list.pop();
   }
 
   pop(): void {
-    const c = this.current();
-    if (c) this.popTo(this.entries.lastIndexOf(c));
+    if (this.entries.length) this.popTo(this.entries.length - 1);
   }
 
-  /** Takes one element out of the middle (`</form>`). */
+  /** Takes one element out of the middle (`</form>`, the adoption agency). */
   remove(index: number): void {
     const e = this.entries[index];
     if (!e || !e.alive) return;
     e.alive = false;
     this.depth--;
+    this.skip[index] = index + 1;
+    this.skipAt[index] = this.clock;
+    if (index === this.entries.length - 1) this.popTo(index);
+  }
+
+  /**
+   * The first live position above `index`, or the stack's length. Dead runs
+   * are jumped over with path compression, so walking the same removed
+   * stretch again (every `</b>` of a nested `<b><b><b>…` does) costs nothing.
+   */
+  nextAlive(index: number): number {
+    const path: number[] = [];
+    let j = index + 1;
+    while (j < this.entries.length && !this.entries[j]!.alive) {
+      path.push(j);
+      const k = this.skip[j]!;
+      const valid = k > j + 1 && k - 1 < this.entries.length && this.born[k - 1]! <= this.skipAt[j]!;
+      j = valid ? k : j + 1;
+    }
+    for (const p of path) { this.skip[p] = j; this.skipAt[p] = this.clock; }
+    return j;
   }
 
   inScope(name: string, kind: 'scope' | 'list' | 'button' | 'table' = 'scope'): number {
@@ -370,39 +409,42 @@ function scan(html: string, keep: number, stopAt: number): Scan {
 
   /**
    * The adoption agency, as far as the stack goes. Without a block above the
-   * formatting element it pops to it. With one (the "furthest block"), the
-   * formatting element and every non-formatting element between the two leave
-   * the stack; a copy goes in just above the block, and the next round treats
-   * that copy the same way — which pops everything above the block unless
-   * another block sits there. parse5 runs at most eight rounds.
+   * formatting element it pops to it. With one (the "furthest block": the
+   * lowest special element above it), the formatting element and what lies
+   * between the two leave the stack — all but the formatting elements among
+   * the three just below the block, which parse5 recreates — a copy goes in
+   * just above the block, and the next round treats that copy the same way,
+   * which pops everything above the block unless another block sits there.
+   * parse5 runs at most eight rounds.
    *
    * Modelled because `<b><div></b>`, repeated, nests one `<div>` deeper each
    * time: counting it as a plain pop would let exactly that input past the
-   * trigger. The scan between the two is capped, so crafted input cannot make
-   * this quadratic; past the cap the model keeps what it has, a few levels
-   * too many at a depth that is extreme anyway.
+   * trigger. It used to scan at most 64 entries for the block and, past that,
+   * only mark the formatting element dead: `<b>` + 65 `<span>`s + `x</b>`,
+   * twenty times, counted 1301 levels where parse5 builds 68, and the page
+   * lost its headings, links and tables to the flattening. "Is there a block
+   * at all" is now the top of the special-element stack, and the walk to it
+   * removes (or, three at most, keeps) everything it passes, so no stretch is
+   * walked twice and the whole run stays linear.
    */
   const closeFormatting = (name: string): boolean => {
     const at = model.topOf(name);
     if (at < 0 || at < model.topMarker()) return false;
     let from = at;
     for (let round = 0; round < 8; round++) {
-      let block = -1;
-      let k = from + 1;
-      for (let steps = 0; k < model.entries.length && steps < 64; k++, steps++) {
-        const e = model.entries[k]!;
-        if (e.alive && isSpecial(e)) { block = k; break; }
-      }
-      if (block < 0) {
-        if (k < model.entries.length) { if (round === 0) model.remove(at); return true; }
+      if (model.topSpecial() <= from) {
         model.popTo(round === 0 ? at : from + 1);
         return true;
       }
-      if (round === 0) model.remove(at);
-      for (let m = from + 1; m < block; m++) {
+      const between: number[] = [];
+      let block = model.nextAlive(from);
+      while (!isSpecial(model.entries[block]!)) { between.push(block); block = model.nextAlive(block); }
+      between.forEach((m, index) => {
         const e = model.entries[m]!;
-        if (e.alive && !(e.ns === 'h' && FORMATTING.has(e.name))) model.remove(m);
-      }
+        const nearBlock = between.length - index <= 3;
+        if (!(nearBlock && e.ns === 'h' && FORMATTING.has(e.name))) model.remove(m);
+      });
+      if (round === 0) model.remove(at);
       from = block;
     }
     return true;
@@ -461,7 +503,11 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       return;
     }
     if (name === 'select') { const at = model.topOf('select'); if (at >= 0) model.popTo(at); return; }
-    if (name === 'option' || name === 'optgroup') {
+    // Only "in select" has rules of its own for these. In body they are any
+    // other end tag, which walks past a `<span>` to its option: popping only a
+    // current option counted `<option>o<span>x</option>` as two more levels
+    // per repeat (1200 at 600 repeats, where parse5 builds 4).
+    if ((name === 'option' || name === 'optgroup') && selectOpen()) {
       if (model.isCurrent('option')) model.pop();
       if (name === 'optgroup' && model.isCurrent('optgroup')) model.pop();
       return;

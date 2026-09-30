@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
+import { DatabaseSync } from 'node:sqlite';
 import { readItems, inputHash } from '../src/upload.js';
 import { normalizeItemId } from '../src/item-id.js';
 import { retryAfterSeconds, validationOutcome, wantsNdjson } from '../src/routes/upload.js';
@@ -99,6 +100,25 @@ test('Upload route — over HTTP', async (t) => {
       assert.equal(lines.at(-1).type, 'summary');
       assert.equal(lines.at(-1).new, 2); assert.equal(lines.at(-1).failed, 1);
       assert.equal(lines.at(-1).results, undefined, 'the items were already streamed');
+    });
+
+    await t.test('a write lock held past the busy timeout fails the item as "the database is locked", not internal', async () => {
+      // Through the writer thread: SQLite's result code has to cross the
+      // thread boundary, or the uploader prints "Something went wrong internally".
+      const other = new DatabaseSync(cfg.dbPath);
+      try {
+        other.exec('BEGIN IMMEDIATE');
+        const res = await fetch(`${base}/api/upload/a`, { method: 'POST', headers, body: JSON.stringify([item('locked')]) });
+        const body = await res.json() as { results: { id?: string; status: string; reason?: string }[] };
+        assert.equal(body.results[0]!.status, 'failed');
+        assert.match(body.results[0]!.reason ?? '', /^the database is locked: another process held its write lock/);
+      } finally {
+        if (other.isTransaction) other.exec('ROLLBACK');
+        other.close();
+      }
+      // The same writer carries on once the lock is gone.
+      const again = await fetch(`${base}/api/upload/a`, { method: 'POST', headers, body: JSON.stringify([item('locked')]) });
+      assert.equal(((await again.json()) as { results: { status: string }[] }).results[0]!.status, 'new');
     });
 
     await t.test('without that header the answer stays one JSON document, failures with their index', async () => {

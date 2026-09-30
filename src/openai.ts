@@ -133,7 +133,7 @@ export async function* chatStream(
     const payload = trimmed.slice(5).trim();
     if (payload === '[DONE]') {
       if (!slot.reason) throw new IncompleteAnswerError('missing finish_reason');
-      const rest = think.flush();
+      const rest = think.flush(slot);
       if (rest) {
         slot.contentChars = (slot.contentChars ?? 0) + rest.length;
         yield rest;
@@ -189,8 +189,11 @@ export async function* chatStream(
  */
 export function inlineThinkFilter(): {
   push(text: string, slot: Pick<StreamSlot, 'reasoningChars'>): string;
-  /** What is still held back at the end of the stream and is answer after all. */
-  flush(): string;
+  /**
+   * What is still held back at the end of the stream and is answer after all.
+   * Inside an unclosed `<think>` the held tail is reasoning, and is counted.
+   */
+  flush(slot: Pick<StreamSlot, 'reasoningChars'>): string;
 } {
   const OPEN = '<think>';
   const CLOSE = '</think>';
@@ -233,10 +236,14 @@ export function inlineThinkFilter(): {
       held = '';
       return out;
     },
-    flush() {
+    flush(slot) {
       // Only a stream that ended while it still looked like it might open with
-      // `<think>` has held back answer text; inside the tag it is reasoning.
+      // `<think>` has held back answer text; inside the tag it is reasoning —
+      // and counted: `<think>abc` plus `def` held all six characters back as
+      // a possible `</think>`, counted none, and a `length` ending became the
+      // generic "ask a shorter question" instead of `ReasoningBudgetError`.
       const out = state === 'start' ? held : '';
+      if (state === 'inside') slot.reasoningChars = (slot.reasoningChars ?? 0) + held.length;
       held = '';
       return out;
     },

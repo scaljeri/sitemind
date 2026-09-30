@@ -9,6 +9,44 @@
  * sources that left the config).
  */
 export interface Closable { close(): Promise<unknown> }
+
+/**
+ * The shutdown budget, in one place, because the parts used to disagree.
+ *
+ * Fastify (avvio) fails `close()` once `pluginTimeout` has passed — 10 s by
+ * default — with "Plugin did not start in time" and runs the `onClose` hooks
+ * regardless, so the store closed under items that were still writing and the
+ * process exited 1. Meanwhile the upload `preClose` waited without a bound
+ * for items in the writer's commit (a lock held by another process costs the
+ * 5 s busy timeout, an SD card stall more), and the writer alone was given
+ * 15 s to close. So: the upload drain has a bound of its own, and
+ * `pluginTimeout` is the sum of every bounded step plus a margin.
+ */
+/** How long shutdown waits for upload items in flight before the store closes under them. */
+export const UPLOAD_DRAIN_MS = 10_000;
+/** How long `StoreWriter.close()` waits for the writer thread to flush and close. */
+export const WRITER_CLOSE_MS = 15_000;
+/** How long closing waits for the checkpoint worker's connection. */
+export const CHECKPOINT_CLOSE_MS = 10_000;
+/** Fastify's `pluginTimeout`: every step above, plus the search worker and a margin. */
+export const CLOSE_BUDGET_MS = UPLOAD_DRAIN_MS + WRITER_CLOSE_MS + CHECKPOINT_CLOSE_MS + 5_000;
+
+/**
+ * Waits for `work` to settle, at most `ms`; returns how many had not settled.
+ * Never rejects: a failed item is settled, and its caller reports it.
+ */
+export async function drainWithin(work: Promise<unknown>[], ms: number): Promise<number> {
+  let settled = 0;
+  const all = Promise.all(work.map((p) => p.then(() => { settled++; }, () => { settled++; })));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); });
+  try {
+    await Promise.race([all, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+  return work.length - settled;
+}
 export interface Started { app: Closable; machine: Closable | null }
 
 export interface Shutdown {

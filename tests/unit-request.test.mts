@@ -14,12 +14,15 @@ import {
   ftsWarning, authorized, ageLabel, readSourceFilter, readPort, readLanguage, readQuestion,
   emptyIndexHint, machineBanner, mayAdmit, sseComment, sseFrame, countsAsOutage, tokenMatches,
   outageVerdict, outageAfterCheck, RECENT_PROGRESS_MS, tokenCoalescer,
-  errorReply, machineGuard, instanceOptions, SECURITY_HEADERS,
+  errorReply, machineGuard, instanceOptions, SECURITY_HEADERS, livenessVerdict,
 } from '../src/request.js';
 import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
 import { IncompleteAnswerError, ModelError, ModelOutputError } from '../src/model.js';
 import { ContextBudgetError } from '../src/answer.js';
+import { StoreWriterError, storageFailureReason } from '../src/storage-error.js';
+import { CHECKPOINT_CLOSE_MS, CLOSE_BUDGET_MS, UPLOAD_DRAIN_MS, WRITER_CLOSE_MS } from '../src/shutdown.js';
+import { deserializeWriteError, serializeWriteError, writerCrashError } from '../src/store-writer.js';
 
 test('Unit — src/request.ts', async (t) => {
 
@@ -214,6 +217,42 @@ test('Unit — src/request.ts', async (t) => {
     const incomplete = describeError(new IncompleteAnswerError('cut off'));
     assert.equal(incomplete.intern, false);
     assert.equal(incomplete.code, 'error.incomplete');
+  });
+
+  await t.test('describeError: a full disk, a lock past the busy timeout and a dead writer are named, not "internal"', () => {
+    // Measured: a disk that filled up halfway a push gave 187 items with
+    // "Something went wrong internally" and nothing that said "disk".
+    const sqlite = (errcode: number, message: string) =>
+      Object.assign(new Error(message), { code: 'ERR_SQLITE_ERROR', errcode, errstr: message });
+    const full = describeError(sqlite(13, 'database or disk is full'));
+    assert.match(full.message, /^the disk is full/);
+    assert.equal(full.intern, true, 'the operator still gets the real error in the log');
+    assert.notEqual(full.code, 'error.internal');
+    assert.match(describeError(sqlite(5, 'database is locked')).message, /^the database is locked.*busy timeout/);
+    // An extended code (SQLITE_IOERR_WRITE) still counts as its primary one.
+    assert.match(describeError(sqlite(10 | (3 << 8), 'disk I/O error')).message, /disk I\/O error/);
+    // Across the thread boundary the result code must survive.
+    assert.match(describeError(deserializeWriteError(serializeWriteError(sqlite(13, 'database or disk is full')))).message,
+      /^the disk is full/);
+    // Another SQLite error still leaks nothing.
+    assert.equal(describeError(sqlite(19, 'UNIQUE constraint failed: pages.external_id')).code, 'error.internal');
+    // The writer's own errors: explicit, and already logged by the writer.
+    const stopped = describeError(new StoreWriterError('The store writer stopped 5× in a row (exit 1); writes are refused until the app restarts.', true));
+    assert.match(stopped.message, /writes are refused until the app restarts/);
+    assert.equal(stopped.intern, false);
+    assert.match(describeError(writerCrashError('exit 1')).message, /store writer stopped \(exit 1\).*Push it again/);
+    assert.equal(storageFailureReason(new Error('database or disk is full')), null, 'only a real SQLite error, by its code');
+  });
+
+  await t.test('livenessVerdict: a stopped writer or search worker fails the probe, a model outage never does', () => {
+    // /api/status is always 200 and a probe reads only the code, so a writer
+    // that refused every write until a restart never got that restart.
+    const fine = { ok: true, stopped: null };
+    assert.deepEqual(livenessVerdict({ ok: true }, fine), { live: true, reasons: [] });
+    const dead = livenessVerdict({ ok: true }, { ok: false, stopped: 'The store writer stopped 6× in a row (exit 1)' });
+    assert.equal(dead.live, false);
+    assert.match(dead.reasons[0]!, /store writer stopped/);
+    assert.equal(livenessVerdict({ ok: false }, fine).live, false);
   });
 
   await t.test('describeError: an AppError carries its values along', () => {
@@ -473,6 +512,17 @@ test('Unit — src/request.ts', async (t) => {
     assert.equal(instanceOptions('debug').logger.level, 'debug');
     assert.match(SECURITY_HEADERS['content-security-policy']!, /frame-ancestors 'none'/);
     assert.equal(SECURITY_HEADERS['x-content-type-options'], 'nosniff');
+  });
+
+  await t.test('instanceOptions: close() outlasts the upload drain plus the writer and checkpoint close, no "Plugin did not start in time"', () => {
+    // Fastify's default pluginTimeout of 10 s is also the deadline of close():
+    // a shutdown with an item stuck in the writer's commit failed with
+    // "Plugin did not start in time", ran the store's onClose under that item
+    // and exited 1 — while the writer alone was given 15 s to close.
+    const { pluginTimeout } = instanceOptions(undefined);
+    assert(pluginTimeout > UPLOAD_DRAIN_MS + WRITER_CLOSE_MS + CHECKPOINT_CLOSE_MS,
+      `pluginTimeout ${pluginTimeout} ms is not above the close budget`);
+    assert.equal(pluginTimeout, CLOSE_BUDGET_MS);
   });
 
   await t.test('machineBanner: says which routes live on that port', () => {

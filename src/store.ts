@@ -9,7 +9,7 @@ import { migrateSchema, openDatabase, openKeywordIndex, type SchemaHost } from '
 import { VectorCache, topKFromBlocks } from './vector-cache.js';
 import { GroupCommit, GROUP_COMMIT_DEFAULTS, type GroupCommitOptions, type ItemOutcome } from './group-commit.js';
 import { Checkpointer, CHECKPOINTER_DEFAULTS, type CheckpointerOptions } from './checkpointer.js';
-import { StoreWriter } from './store-writer.js';
+import { StoreWriter, type WriterHealth } from './store-writer.js';
 
 export interface StoredChunk {
   id: number;
@@ -537,6 +537,16 @@ export class Store {
     this.writer()?.warm();
   }
 
+  /**
+   * The writer's health for `/api/status`. `thread: false` means this
+   * connection writes itself and there is no thread that can die; a thread
+   * that has not started yet has not crashed either.
+   */
+  writerHealth(): WriterHealth & { thread: boolean } {
+    const idle: WriterHealth = { ok: true, crashes: 0, lastCrash: null, stopped: null };
+    return { thread: this.writerOptions !== null, ...(this.writerThread?.health() ?? idle) };
+  }
+
   /** The writer thread, if this store has one; for tests. */
   get writerHandle(): StoreWriter | null {
     return this.writerThread;
@@ -751,7 +761,13 @@ export class Store {
         this.afterCommit();
         return result;
       } catch (err) {
-        this.db.exec('ROLLBACK');
+        // SQLite rolls the whole transaction back by itself on some errors
+        // (SQLITE_FULL, an I/O error). A `ROLLBACK` then throws "no
+        // transaction is active", and that error replaced the real one for
+        // every caller and in the log: a full disk read as an internal error.
+        if (this.db.isTransaction) {
+          try { this.db.exec('ROLLBACK'); } catch { /* the original error is the one that matters */ }
+        }
         throw err;
       }
     } finally {
@@ -777,6 +793,12 @@ export class Store {
             this.db.exec('RELEASE item');
             return { ok: true, value };
           } catch (error) {
+            // No transaction left: SQLite rolled the whole group back (a full
+            // disk, an I/O error), the items before this one included, and
+            // with them every savepoint. `ROLLBACK TO item` would throw "no
+            // such savepoint" and hide the cause. Thrown from here, the group
+            // fails as a whole, and every item of it with *this* error.
+            if (!this.db.isTransaction) throw error;
             this.db.exec('ROLLBACK TO item');
             this.db.exec('RELEASE item');
             return { ok: false, error };

@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { Store } from '../store.js';
 import { DEFAULT_MODE } from '../answer.js';
 import { modelInfo } from '../provider.js';
-import { authorized } from '../request.js';
+import { authorized, livenessVerdict } from '../request.js';
 import type { AppContext } from './context.js';
 
 /** Config, statistics, status and the manual reconnect: the site's own reads. */
@@ -59,7 +59,21 @@ export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
       // runs separately and can OOM. Without this field the status bar stayed
       // green on an app that no longer answered a single question.
       search: searchWorker.health(),
+      // The same for the writer thread: after five crashes in a row it refuses
+      // every write, and without this field the status said all was well while
+      // every upload failed.
+      writer: store.writerHealth(),
     }));
+
+    /**
+     * For a liveness probe, which reads only the status code: 503 once the
+     * search worker or the writer has stopped for good, since only a restart
+     * brings them back. Never for the model server; see `livenessVerdict`.
+     */
+    app.get('/api/health', async (_req, reply) => {
+      const { live, reasons } = livenessVerdict(searchWorker.health(), store.writerHealth());
+      return reply.code(live ? 200 : 503).send({ ok: live, reasons });
+    });
 
     /**
      * Reconnect manually, for example after `ollama serve` has been started after
