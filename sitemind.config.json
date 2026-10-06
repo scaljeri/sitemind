@@ -25,6 +25,7 @@
     "minChars": 120
   },
   "search": {
+    "vectorCacheMiB": 4096,
     "candidates": 60,
     "topK": 8,
     "minScore": 0,

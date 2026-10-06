@@ -317,7 +317,7 @@ IDs.
 Environment variables: `SITEMIND_CHAT_HOST`, `SITEMIND_CHAT_MODEL`,
 `SITEMIND_EMBED_HOST`, `SITEMIND_EMBED_MODEL`, `SITEMIND_HOST`, `SITEMIND_PORT`,
 `SITEMIND_DB_PATH` (beats `dbPath` in the config),
-`SITEMIND_ACCESS_TOKEN`, `SITEMIND_MCP_TOKEN`, `SITEMIND_MCP_PORT` and
+`SITEMIND_ACCESS_TOKEN`, `SITEMIND_MCP_TOKEN`, `SITEMIND_MCP_PORT`, `SITEMIND_VECTOR_CACHE_MIB` and
 `SITEMIND_CONFIG`. The specific host variables beat the fallback on
 `OLLAMA_HOST`. See also [.env.example](.env.example).
 
@@ -366,13 +366,17 @@ budget, not free-form model output.
 
 SQLite retrieval and vector search run in a separate worker. Vectors are cached per
 page; an upload reloads only the changed page. The source filter is applied before
-loading. `search.vectorCacheMiB` bounds the cache to 512 MiB by default; 0 turns
-caching off. The least recently used pages give way when the cache is full. Pages
-with more than 8 MiB of vectors are read in bounded blocks. Cancellation is checked
-during loading as well. The cache reacts to changes made by another app process
-through durable change markers. Distance bounds skip blocks that certainly cannot
-improve the top-K; the search result stays exact. When there is little to
-distinguish blocks, a full scan is still needed.
+loading. `search.vectorCacheMiB` bounds the cache; the shipped config sets 4096,
+and `SITEMIND_VECTOR_CACHE_MIB` overrides it per host. 0 turns caching off. The
+bound is a ceiling and not a reservation: the cache fills lazily, one page at a
+time, so a bound above what your index needs costs nothing. Full is full —
+nothing is evicted to make room, because a search scans the pages in a fixed
+order and LRU would throw away exactly the page that is due again shortly. Room
+comes free through revision invalidation. Pages with more than 8 MiB of vectors
+are read in bounded blocks. Cancellation is checked during loading as well. The
+cache reacts to changes made by another app process through durable change
+markers. Every cached page is scanned in full: a Cauchy-Schwarz bound in front of
+the cosine pruned 0% of blocks on real data and cost 18-21%, so it is gone.
 
 The raw vector matrices use `chunks × dimensions × 4` bytes; the cache bound also
 counts chunk-ID arrays. Temporary read buffers, metadata and SQLite fall outside
