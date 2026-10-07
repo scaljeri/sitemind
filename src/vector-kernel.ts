@@ -194,7 +194,17 @@ export class VectorArena {
       const wanted = Math.max(Math.ceil(need / PAGE), Math.ceil(current / 2));
       const pages = Math.min(wanted, Math.ceil(this.limit / PAGE) - current);
       if (pages < Math.ceil(need / PAGE)) return null;
-      this.memory.grow(pages);
+      // `grow` throws a RangeError when the engine cannot commit the pages —
+      // likelier since `vectorCacheMiB` ships at 4096 and the arena can reach
+      // the wasm32 ceiling. That is "no room", the same answer as the budget:
+      // the page is scored from a plain array instead, and the question still
+      // gets an answer. Uncaught, it failed the search.
+      try {
+        this.memory.grow(pages);
+      } catch (err) {
+        if (err instanceof RangeError) return null;
+        throw err;
+      }
     }
     const slot = new ArenaSlot(this.top, size);
     this.top += size;
