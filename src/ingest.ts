@@ -108,7 +108,7 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   // A move can change both the derived title and relative links in the text.
   // Extract again in that case; indexPage reuses unchanged vectors.
   if (!force && isUnchanged(known, item.url, model, hash)) {
-    const changed = store.updatePageMetadata(key, item.url, item.lastUpdated, fingerprint);
+    const changed = await store.updatePageMetadataAsync(key, item.url, item.lastUpdated, fingerprint);
     // `false` means either "nothing to change" or "the row is gone". That
     // second case is reachable within one request: two items with the same URL
     // can both find the same legacy row without an id, after which the first

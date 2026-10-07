@@ -12,6 +12,54 @@ export class IncompleteAnswerError extends Error {
   constructor(reason: string) { super(`The answer is incomplete (${reason}). Please try again or ask a shorter question.`); }
 }
 
+/**
+ * A reasoning model spent the whole `chat.maxTokens` budget thinking and wrote
+ * no answer at all. Measured with Qwen3.6 on llama.cpp in page mode: 1475
+ * reasoning deltas, 57 s of an empty page, `finish_reason: length`, zero
+ * characters of content. The generic "ask a shorter question" is wrong advice
+ * there — the question was not the problem — so this names the knobs instead.
+ * No `code`, like a `ModelError`: the next step is for whoever runs the app.
+ */
+export class ReasoningBudgetError extends IncompleteAnswerError {
+  constructor(maxTokens: number) {
+    super('length');
+    this.message = `The model spent all ${maxTokens} tokens of "chat.maxTokens" on reasoning and wrote no answer. ` +
+      'Turn reasoning off on the model server, or raise "chat.maxTokens".';
+  }
+}
+
+/**
+ * A model that reasoned, then ended normally (`finish_reason: stop`) without
+ * a single character of answer. The page used to say "No answer received."
+ * and nothing more. Usually the server's reasoning parser put the whole reply
+ * into `reasoning_content` (a template that never closes its think block), or
+ * the model really stopped after thinking; either way the knob is the server's
+ * reasoning setting, not the question.
+ */
+export class ReasoningOnlyError extends IncompleteAnswerError {
+  constructor(reasoningChars: number) {
+    super('stop');
+    this.message = `The model wrote ${reasoningChars} characters of reasoning and then stopped without an answer. ` +
+      'Turn reasoning off on the model server, or check that its reasoning parser and chat template close the reasoning block.';
+  }
+}
+
+/**
+ * What a finished stream amounts to: `null` for an answer, otherwise the
+ * error that says why there is none. Reasoning without content gets its own
+ * explanation for both endings: `length` (the budget went to thinking) and
+ * `stop` (the model or the parser never got to the answer).
+ */
+export function finishError(
+  slot: { reason: string | null; contentChars?: number; reasoningChars?: number },
+  maxTokens: number,
+): IncompleteAnswerError | null {
+  const reasoningOnly = !slot.contentChars && (slot.reasoningChars ?? 0) > 0;
+  if (isCompleteFinish(slot.reason)) return reasoningOnly ? new ReasoningOnlyError(slot.reasoningChars!) : null;
+  if (slot.reason === 'length' && reasoningOnly) return new ReasoningBudgetError(maxTokens);
+  return new IncompleteAnswerError(slot.reason ?? 'missing completion');
+}
+
 export class ModelError extends Error {
   /**
    * The HTTP status if the server gave one, otherwise `null` (connection error
@@ -467,6 +515,15 @@ export interface StreamSlot {
   promptTokens: number | null;
   /** `stop`, `length`, … — anything but a natural ending is suspect. */
   reason: string | null;
+  /**
+   * Characters of reasoning the server sent apart from the answer
+   * (`reasoning_content`). Never shown; only there to tell "the budget went to
+   * thinking" apart from "the answer was long". Optional so that a slot built
+   * elsewhere does not have to know about it.
+   */
+  reasoningChars?: number;
+  /** Characters of answer that were actually yielded. */
+  contentChars?: number;
 }
 
 /**

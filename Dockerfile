@@ -89,19 +89,26 @@ EXPOSE 4173
 EXPOSE 8000
 
 # Checks whether the HTTP server answers, and deliberately not whether the model
-# server is up: `/api/status` always returns HTTP 200 and puts `ollama.ok` in the
-# *body*. That is the desired behavior here — a vLLM that is briefly away must not
-# cause a restart loop.
+# server is up: `/api/health` ignores the model connection — a vLLM that is
+# briefly away must not cause a restart loop. It is 503 only once the search
+# worker or the store writer has stopped for good, which needs a new process.
 # The port comes from the environment, not hardcoded: with `-e SITEMIND_PORT=8080`
 # the app ran fine while the container stayed permanently "unhealthy", and a
 # compose service with `depends_on: service_healthy` then never started.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
-  CMD node -e "const p=process.env.SITEMIND_PORT||4173;fetch('http://127.0.0.1:'+p+'/api/status').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
+  CMD node -e "const p=process.env.SITEMIND_PORT||4173;fetch('http://127.0.0.1:'+p+'/api/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
 
+# `docker stop` waits 10 s before its SIGKILL; a shutdown with an upload in
+# flight may take up to 40 s (`CLOSE_BUDGET_MS` in src/shutdown.ts). Give it
+# `docker stop -t 45`, or `stop_grace_period: 45s` in compose.
 # NOT `npm start`. Measured with `docker stop`: npm exits on SIGTERM before the
 # child process has finished shutting down, after which the container kills the
 # rest — the WAL stayed behind (index.db 4 KB, index.db-wal 119 KB, exit 1), and
-# `--init` changes nothing about that (exit 143, same WAL). With tsx as PID 1 the
-# SIGTERM handler in server.ts does run to completion: one index.db, no -wal/-shm,
-# exit 0.
-CMD ["node_modules/.bin/tsx", "src/server.ts"]
+# `--init` changes nothing about that (exit 143, same WAL).
+# And not the `tsx` binary either: that is a launcher process that relays the
+# signal to a second node process, and SIGKILLs it when it does not acknowledge
+# within about 60 ms. With an upload in flight the app's event loop is busy for
+# longer than that; measured on 2026-09-29 with SIGTERM/SIGINT to the launcher
+# only, the WAL stayed behind. `node --import tsx` is one process: the signal
+# reaches the handler in server.ts directly.
+CMD ["node", "--import", "tsx", "src/server.ts"]

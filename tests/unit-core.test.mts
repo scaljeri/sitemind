@@ -12,6 +12,7 @@ import { retryDelayMs, maySplit, takeBatch, documentSlots, QUESTION_WINDOW_MS, b
 import { decideReuse, isUnchanged } from '../src/ingest.js';
 import {
   IDLE_TIMEOUT_MS, ModelError, ModelOutputError, HostLine, withDeadline, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
+  IncompleteAnswerError, ReasoningBudgetError, ReasoningOnlyError, finishError,
 } from '../src/model.js';
 import {
   findModel, looksLikeSystemRoleError, modelAvailable, shouldPreload, initialStatus, modelInfo,
@@ -24,11 +25,12 @@ import { restartDecision } from '../src/search-worker-client.js';
 import {
   checkTypes, readSources, mergeSection, normalizeHost, readText, checkCrossFields, type ChatEndpoint, validateEndpoint, readEnv,
 } from '../src/config.js';
-import { createShutdown } from '../src/shutdown.js';
+import { createShutdown, drainWithin, DUPLICATE_SIGNAL_MS } from '../src/shutdown.js';
 import { applyHeadingAnchors, malformedField, parseIsoDate, readItem } from '../src/upload.js';
 import { splitOversized, embeddableText, mergeTinyChunks } from '../src/chunk.js';
 import { fenceCode, applyHeading } from '../src/extract.js';
-import { abortOnClose, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
+import { inlineThinkFilter } from '../src/openai.js';
+import { abortOnClose, describeError, mayHeartbeat, sseAfterWrite, uploadSummary } from '../src/request.js';
 import { dimensionConflict, isEmpty } from '../src/indexer.js';
 import { foldSystemIntoUser } from '../src/openai.js';
 import { GroupCommit, groupFull, holdGroup, type ItemOutcome } from '../src/group-commit.js';
@@ -38,6 +40,67 @@ import { vectorChangesFloor } from '../src/store.js';
 test('Unit — core logic', async (t) => {
 
   /* ================= answer.ts ================= */
+
+  await t.test('inlineThinkFilter: a leading <think> block is reasoning, however the stream splits it', () => {
+    const run = (pieces: string[]) => {
+      const f = inlineThinkFilter();
+      const slot: { reasoningChars?: number } = {};
+      const out = pieces.map((p) => f.push(p, slot)).join('') + f.flush(slot);
+      return { out, reasoning: slot.reasoningChars ?? 0 };
+    };
+    const whole = '<think>abc def</think>\n\nThe answer.';
+    for (let size = 1; size <= whole.length; size++) {
+      const pieces = whole.match(new RegExp(`[\\s\\S]{1,${size}}`, 'g'))!;
+      const { out, reasoning } = run(pieces);
+      assert.equal(out, 'The answer.', `pieces of ${size}`);
+      assert.equal(reasoning, 'abc def'.length, `pieces of ${size}`);
+    }
+    // Leading whitespace before the tag is still the tag.
+    assert.equal(run(['\n <think>x</think>ok']).out, 'ok');
+  });
+
+  await t.test('inlineThinkFilter: anything else passes untouched from the first character', () => {
+    const f = inlineThinkFilter();
+    assert.equal(f.push('Plain', {}), 'Plain');
+    assert.equal(f.push(' <think>quoted</think>', {}), ' <think>quoted</think>');
+    // HTML in page mode starts with a tag too; only `<think>` is held back.
+    const g = inlineThinkFilter();
+    assert.equal(g.push('<t', {}) + g.push('able>', {}), '<table>');
+    // A stream that ends on something that only looked like the tag keeps it.
+    const h = inlineThinkFilter();
+    assert.equal(h.push('<th', {}) + h.flush({}), '<th');
+    // An unclosed think block is all reasoning.
+    const i = inlineThinkFilter();
+    assert.equal(i.push('<think>never closed', {}) + i.flush({}), '');
+  });
+
+  await t.test('inlineThinkFilter: the tail held back inside an unclosed <think> counts as reasoning at the end', () => {
+    // `<think>abc` + `def` held all six characters as a possible `</think>`
+    // and counted none, so a `length` ending with nothing but reasoning got
+    // the generic "ask a shorter question" instead of ReasoningBudgetError.
+    const f = inlineThinkFilter();
+    const slot: { reasoningChars?: number } = {};
+    assert.equal(f.push('<think>abc', slot) + f.push('def', slot) + f.flush(slot), '');
+    assert.equal(slot.reasoningChars, 6);
+    assert(finishError({ reason: 'length', contentChars: 0, reasoningChars: slot.reasoningChars }, 1500) instanceof ReasoningBudgetError);
+  });
+
+  await t.test('finishError: reasoning without an answer is explained for "length" and for "stop"', () => {
+    assert.equal(finishError({ reason: 'stop', contentChars: 12 }, 1500), null);
+    assert.equal(finishError({ reason: 'stop', contentChars: 12, reasoningChars: 400 }, 1500), null, 'reasoning plus an answer is fine');
+    // Nothing at all, neither answer nor reasoning: the UI's "No answer received." stays.
+    assert.equal(finishError({ reason: 'stop' }, 1500), null);
+    // A reasoning-only stream that stopped normally showed "No answer received." with no hint.
+    const stopped = finishError({ reason: 'stop', contentChars: 0, reasoningChars: 812 }, 1500);
+    assert(stopped instanceof ReasoningOnlyError);
+    assert.match(stopped.message, /812 characters of reasoning.*without an answer.*Turn reasoning off/);
+    assert.equal(describeError(stopped).code, undefined, 'the next step is for whoever runs the app, not translated away');
+    assert.equal(describeError(stopped).intern, false);
+    assert(finishError({ reason: 'length', reasoningChars: 5 }, 1500) instanceof ReasoningBudgetError);
+    const cut = finishError({ reason: 'length', contentChars: 3, reasoningChars: 5 }, 1500);
+    assert(cut instanceof IncompleteAnswerError && !(cut instanceof ReasoningBudgetError));
+    assert.match(finishError({ reason: null }, 1500)!.message, /missing completion/);
+  });
 
   await t.test('tokenCost: never underestimates the measured bytes-per-token anchors', () => {
     // ~3 bytes per token holds for prose. Measured upper bounds for other
@@ -785,6 +848,20 @@ test('Unit — core logic', async (t) => {
   /** A closable that records when it was closed. */
   const closable = (log: string[], name: string) => ({ close: async () => { log.push(name); } });
 
+  await t.test('drainWithin: waits for in-flight work at most the bound, and says how much is left', async () => {
+    // The upload preClose waited without a bound, past Fastify's close deadline.
+    const never = new Promise(() => {});
+    const failed = Promise.reject(new Error('item failed'));
+    const started = Date.now();
+    assert.equal(await drainWithin([Promise.resolve(), failed, never], 50), 1);
+    assert(Date.now() - started < 1000);
+    // Everything settled: back at once, not after the bound.
+    const quick = Date.now();
+    assert.equal(await drainWithin([Promise.resolve(), Promise.reject(new Error('x'))], 60_000), 0);
+    assert(Date.now() - quick < 1000);
+    assert.equal(await drainWithin([], 60_000), 0);
+  });
+
   await t.test('createShutdown: a signal during startup waits for it and then closes the store', async () => {
     // A signal while `createApp` ran found nothing to close and exited on the
     // spot, with the store open and the WAL not checkpointed.
@@ -807,11 +884,32 @@ test('Unit — core logic', async (t) => {
 
   await t.test('createShutdown: a second signal forces exit 130', async () => {
     const exits: number[] = [];
-    const shutdown = createShutdown((code) => exits.push(code), () => {});
+    let clock = 0;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
     shutdown.starting(new Promise(() => {}));
     shutdown.onSignal();
+    clock += DUPLICATE_SIGNAL_MS;
     shutdown.onSignal();
     assert.deepEqual(exits, [130]);
+  });
+
+  await t.test('createShutdown: the same signal relayed by tsx or npm is not a second request', async () => {
+    // `kill -INT -- -pgid` on a `bash -c "tsx src/server.ts"` job with an upload
+    // in flight: the app got its own SIGINT plus the launcher's relayed copy, took
+    // that for impatience, exited 130 and left the WAL behind in 4 of 9 tries.
+    const exits: number[] = [];
+    let clock = 5_000;
+    const shutdown = createShutdown((code) => exits.push(code), () => {}, () => clock);
+    shutdown.starting(new Promise(() => {}));
+    shutdown.onSignal();
+    clock += 60;
+    shutdown.onSignal();
+    clock += 30;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [], 'copies within the window are ignored; the clean close goes on');
+    clock += DUPLICATE_SIGNAL_MS;
+    shutdown.onSignal();
+    assert.deepEqual(exits, [130], 'a real second request after the window still forces the exit');
   });
 
   await t.test('createShutdown: a failed startup or a failed close still exits', async () => {

@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { Text, type AnyNode, type Element } from 'domhandler';
+import { flattenDeepNesting } from './html-depth.js';
 
 export interface Block {
   /** Full heading path up to this block, e.g. ['Installation', 'Requirements']. */
@@ -192,15 +193,174 @@ export function textOf(nodes: AnyNode | readonly AnyNode[], skip?: (el: Element)
  * depth decided by the upload, that walk was quadratic — 20,000 nested `<div>`s
  * are 20,000 walks of up to 20,000 steps.
  */
-function elementsWithinPre($: cheerio.CheerioAPI): Set<AnyNode> {
+function elementsWithinPre(rootEl: AnyNode | undefined, live: readonly Element[]): Set<AnyNode> {
   const within = new Set<AnyNode>();
+  // A `<pre>` above the root puts all of it inside; only the elements of the
+  // root are ever asked about.
+  for (let n: AnyNode | null = rootEl ?? null; n; n = n.parent) {
+    if (isElement(n) && n.name === 'pre') return new Set(live);
+  }
   // Document order puts an outer `<pre>` first, so a nested one is already in
   // the set and is not walked a second time.
-  for (const pre of $('pre').toArray()) {
-    if (within.has(pre)) continue;
+  for (const pre of live) {
+    if (pre.name !== 'pre' || within.has(pre)) continue;
     for (const node of descendants(pre)) within.add(node);
   }
   return within;
+}
+
+/**
+ * An element as css-select sees one: `<script>` and `<style>` carry a type of
+ * their own in domhandler.
+ */
+const isElement = (node: AnyNode): node is Element =>
+  node.type === 'tag' || node.type === 'script' || node.type === 'style';
+
+/**
+ * The elements at and below `node` in document order, without recursion and
+ * without the selector engine.
+ *
+ * Every `$(sel)` and `.find(sel)` ends in domutils' `find`, which keeps its
+ * stack with `unshift`/`shift`: each step copies the whole stack, so one query
+ * over 20,000 nested elements took ~0.3 s, and `extractPage` ran more than ten
+ * of them — 3000 nested tables took 4.9 s. Matching stays css-select's own:
+ * `$(elementsIn(…)).filter(sel)` tests one element at a time, which for the
+ * selectors here (no descendant combinator) is the same answer in linear time.
+ */
+function elementsIn(node: AnyNode, includeSelf = true): Element[] {
+  const out: Element[] = [];
+  const stack: AnyNode[] = includeSelf ? [node] : 'children' in node ? [...node.children].reverse() : [];
+  while (stack.length) {
+    const next = stack.pop()!;
+    if (isElement(next)) out.push(next);
+    // Into every node with children, as domutils does: a `<template>`'s
+    // content is a document fragment below it, and a query sees inside it.
+    if (!('children' in next)) continue;
+    for (let i = next.children.length - 1; i >= 0; i--) stack.push(next.children[i]!);
+  }
+  return out;
+}
+
+/**
+ * Each element becomes a text node holding one line break — what
+ * `.replaceWith('\n')` did, without its `indexOf` in the parent's children per
+ * element: 20,000 `<br>`s in one paragraph were 20,000 scans of that list.
+ * Each parent's list is rebuilt once.
+ */
+function replaceWithLineBreaks(elements: readonly Element[]): void {
+  const byParent = new Map<AnyNode, Set<AnyNode>>();
+  for (const el of elements) {
+    if (!el.parent) continue;
+    let set = byParent.get(el.parent);
+    if (!set) byParent.set(el.parent, (set = new Set()));
+    set.add(el);
+  }
+  for (const [parent, set] of byParent) {
+    if (!('children' in parent)) continue;
+    const children = parent.children.map((child) => {
+      if (!set.has(child)) return child;
+      child.parent = child.prev = child.next = null;
+      const text = new Text('\n');
+      text.parent = parent;
+      return text;
+    });
+    children.forEach((child, i) => {
+      child.prev = children[i - 1] ?? null;
+      child.next = children[i + 1] ?? null;
+    });
+    parent.children = children;
+  }
+}
+
+/**
+ * What `$(el).find(sel)` searches: the subtrees of `el`'s element children.
+ * Not `elementsIn(el, false)`: a `<template>`'s only child is its content
+ * fragment, which is no element, so `find` on a template root saw nothing —
+ * while a query from the document does see inside it.
+ */
+function findable(el: Element): Element[] {
+  const out: Element[] = [];
+  for (const child of el.children) if (isElement(child)) for (const e of elementsIn(child)) out.push(e);
+  return out;
+}
+
+/** Still part of the document, rather than inside a subtree that was removed. */
+function isConnected(node: AnyNode, documentRoot: AnyNode): boolean {
+  let n: AnyNode = node;
+  while (n.parent) n = n.parent;
+  return n === documentRoot;
+}
+
+/**
+ * The elements of the root that sit below a content container which is itself
+ * below the root; see `CONTENT_CONTAINERS`. One pass from the top, instead of
+ * a walk to the root per element — quadratic in the nesting depth.
+ */
+function insideContentSet(rootEl: Element): Set<Element> {
+  const inside = new Set<Element>();
+  const stack: [AnyNode, boolean][] = rootEl.children.map((c): [AnyNode, boolean] => [c, false]).reverse();
+  while (stack.length) {
+    const [node, flag] = stack.pop()!;
+    if (!('children' in node)) continue;
+    if (flag && isElement(node)) inside.add(node);
+    // What the children inherit: this element counts once it is a container.
+    // Other nodes with children (a template's fragment) pass the flag on, as
+    // the parent walk went through them.
+    const below = flag || (node.type === 'tag' && isContentContainer(node));
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push([node.children[i]!, below]);
+  }
+  return inside;
+}
+
+const isContentContainer = (n: Element): boolean =>
+  CONTENT_CONTAINERS.has(n.tagName.toLowerCase()) || n.attribs?.role === 'main';
+
+/**
+ * The elements that have a `pre`, `code` or heading above them — the test that
+ * `link.parents('pre,code,h1,…').length` did per link, walking to the root.
+ */
+function belowCodeOrHeading(rootEl: Element): Set<Element> {
+  const NAMES = new Set(['pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+  // `parents()` stops at a document node, and a `<template>`'s content is one.
+  let above = false;
+  for (let n: AnyNode | null = rootEl.parent; n && n.type !== 'root'; n = n.parent) {
+    if (isElement(n) && NAMES.has(n.name)) above = true;
+  }
+  const set = new Set<Element>();
+  const stack: [AnyNode, boolean][] = [[rootEl, above]];
+  while (stack.length) {
+    const [node, flag] = stack.pop()!;
+    if (!('children' in node)) continue;
+    if (flag && isElement(node)) set.add(node);
+    const below = node.type === 'root' ? false : flag || (isElement(node) && NAMES.has(node.name));
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push([node.children[i]!, below]);
+  }
+  return set;
+}
+
+/**
+ * The elements with a code block, a table or a heading somewhere below them:
+ * `hasStructure` per container was a walk of its whole subtree, so containers
+ * nested inside each other made it quadratic. Each structure element marks its
+ * ancestors up to the first one that is already marked. That walk, like the
+ * old one down, only goes through elements: not out of a template's content.
+ *
+ * `roots` and not one root: parse5 can build a second `<body>` (a table cell
+ * inside `<svg><title>` does), the fallback root is then both, and the walk
+ * goes through both.
+ */
+function structuredSet(roots: readonly Element[]): Set<AnyNode> {
+  const marked = new Set<AnyNode>();
+  const stack: AnyNode[] = roots.flatMap((r) => r.children);
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type !== 'tag') continue;
+    if (STRUCTURE.has(node.tagName)) {
+      for (let n = node.parent; n && n.type === 'tag' && !marked.has(n); n = n.parent) marked.add(n);
+    }
+    for (const child of node.children) stack.push(child);
+  }
+  return marked;
 }
 
 /**
@@ -363,18 +523,25 @@ export interface ExtractOptions {
 }
 
 export function extractPage(url: string, html: string, options: ExtractOptions = {}): ExtractedPage {
-  const $ = cheerio.load(html);
-  const language = $('html').attr('lang')?.split('-')[0] ?? null;
+  const $ = cheerio.load(flattenDeepNesting(html));
+  const documentRoot = $.root()[0]!;
+  // Every document-wide query filters this one list; see `elementsIn`.
+  const all = elementsIn(documentRoot, false);
+  const select = (sel: string, from: readonly Element[] = all): cheerio.Cheerio<Element> => $(from).filter(sel);
+  // `head > …` as a parent test: a child combinator sends css-select's filter
+  // back to a search of the whole document.
+  const inHead = all.filter((el) => el.parent !== null && isElement(el.parent) && el.parent.name === 'head');
+  const language = select('html').attr('lang')?.split('-')[0] ?? null;
   // Only what sits in `<head>`. On the upload path that is exactly the
   // declared title, because `itemAsDocument` puts nothing else there; a
   // `<title>` or `<meta property="og:title">` inside the body is content of
   // the upload, and document-wide it beat the declaration — or, for
   // `<title>`, got glued onto it ("DeclaredInner Title").
-  const metaTitle = squash($('head > meta[property="og:title"]').attr('content') ?? '');
-  const headTitle = squash(textOf($('head > title').first().toArray()));
+  const metaTitle = squash(select('meta[property="og:title"]', inHead).attr('content') ?? '');
+  const headTitle = squash(textOf(select('title', inHead).first().toArray()));
   const description = squash(
-    $('head > meta[name="description"]').attr('content') ??
-      $('head > meta[property="og:description"]').attr('content') ??
+    select('meta[name="description"]', inHead).attr('content') ??
+      select('meta[property="og:description"]', inHead).attr('content') ??
       '',
   );
 
@@ -386,13 +553,14 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // also one article: it hijacked the root, and then all that was left of a
   // whole manual was "See also: newsletter". Half of the body text is the
   // lower bound.
-  const bodyLength = squash(textOf($('body').toArray())).length;
+  const body = select('body');
+  const bodyLength = squash(textOf(body.toArray())).length;
   const root =
     // Only `main` is narrowed: nested `<article>`s (a post with comment
     // articles inside it) still mean "no single article", as before.
-    MAIN_CANDIDATES.map((sel) => (sel === 'main' ? innermost($(sel)) : $(sel))).find(
+    MAIN_CANDIDATES.map((sel) => (sel === 'main' ? innermost(select(sel)) : select(sel))).find(
       (el) => el.length === 1 && (bodyLength === 0 || squash(textOf(el.toArray())).length >= bodyLength / 2),
-    ) ?? $('body');
+    ) ?? body;
 
   /**
    * `find()` with a context sorts the result with `compareDocumentPosition`,
@@ -404,33 +572,32 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
    * cost sits in the sorting and not in the matching. This function did that
    * six times per page.
    *
-   * `$(sel)` searches document-wide and does not sort; the filter keeps only
-   * what falls inside the root.
-   *
-   * Membership is one set, filled in one pass, and not a walk to the root per
-   * match: the nesting depth comes from the upload, and 20,000 nested `<div>`s
-   * made that walk quadratic. No element is created after this point — the
-   * rewriting below only adds text nodes — so the set stays valid.
+   * So the root's elements are listed by a walk and matched one at a time.
+   * What is searched is the root as it stands *now*: an element removed by an
+   * earlier step is no longer part of the document, and a root that was itself
+   * removed has nothing left to find — the same answer `$(sel)` filtered on
+   * membership of the root gave. The list is walked again per step because
+   * each removal changes it; a walk is linear, a query per step was not.
    */
   const rootEl = root[0];
-  const inRoot = rootEl ? descendants(rootEl) : null;
-  const scopedFind = (sel: string): cheerio.Cheerio<Element> =>
-    (inRoot ? $(sel).filter((_, el) => inRoot.has(el)) : root.find(sel)) as cheerio.Cheerio<Element>;
+  const live = (): Element[] => (rootEl && isConnected(rootEl, documentRoot) ? elementsIn(rootEl) : []);
+  const scopedFind = (sel: string): cheerio.Cheerio<Element> => select(sel, live());
 
   scopedFind(NOISE).remove();
   scopedFind(CHROME_ALWAYS).remove();
   // The root *is* the content root; only a content container below it means
   // "inside the content". See the explanation at CONTENT_CONTAINERS for why the
   // old `parents('article,main')` test was dead on the upload path.
-  const insideContent = (el: Element): boolean => {
-    for (let n: AnyNode | null = el.parent; n && n !== rootEl; n = n.parent) {
-      if (n.type !== 'tag') continue;
-      if (CONTENT_CONTAINERS.has(n.tagName.toLowerCase()) || n.attribs?.role === 'main') return true;
+  if (options.stripTopLevelChrome !== false && rootEl) {
+    const inside = insideContentSet(rootEl);
+    // Only the root's own test runs over the ancestors above it, once.
+    let rootInside = false;
+    for (let n: AnyNode | null = rootEl.parent; n; n = n.parent) {
+      if (n.type === 'tag' && isContentContainer(n)) rootInside = true;
     }
-    return false;
-  };
-  if (options.stripTopLevelChrome !== false) {
-    scopedFind(CHROME_OUTSIDE_CONTENT).filter((_, el) => !insideContent(el)).remove();
+    scopedFind(CHROME_OUTSIDE_CONTENT)
+      .filter((_, el) => !(el === rootEl ? rootInside : inside.has(el)))
+      .remove();
   }
 
   // Mark block boundaries as line breaks before walking. Cheerio's `.text()`
@@ -438,14 +605,15 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // plugins</div></li>` became "PluginsManage the plugins", and the keyword
   // that BM25 has to match on no longer existed. `squash` cleans the extra
   // line breaks up again, and `tableToMarkdown` turns them into spaces in cells.
-  scopedFind('br').replaceWith('\n');
+  replaceWithLineBreaks(scopedFind('br').toArray());
   //
   // Text nodes and a parent walk rather than `prepend('\n')` and
   // `parents('pre')`: a string argument runs the HTML fragment parser, twice per
   // block element, and `parents()` builds and sorts a Cheerio set. Together that
   // was a third of the extraction time on a 4000-row table.
-  const preformatted = elementsWithinPre($);
-  scopedFind(BLOCK_ELEMENTS).each((_, el) => {
+  const blockCandidates = live();
+  const preformatted = elementsWithinPre(rootEl, blockCandidates);
+  select(BLOCK_ELEMENTS, blockCandidates).each((_, el) => {
     if (!preformatted.has(el)) $(el).prepend(new Text('\n')).append(new Text('\n'));
   });
 
@@ -455,12 +623,20 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // single ticket the page title "Description" — in the citation list, in the
   // FTS title column and in the embedding prefix. Without a declared title the
   // `<h1>` still wins, because then `<title>` is empty.
-  const title = metaTitle || headTitle || squash(textOf(root.find('h1').first().toArray())) || url;
+  // `root.find` searched every root element (see `structuredSet`); the first in
+  // document order that has an `<h1>` holds the first one.
+  const roots = root.toArray();
+  const firstH1 = roots.map((r) => select('h1', findable(r)).first()).find((h) => h.length) ?? root.find('h1').first();
+  const title = metaTitle || headTitle || squash(textOf(firstH1.toArray())) || url;
 
   // Keep the destination before `.text()` strips the HTML, so that the model
   // can carry the link over. The download script already makes relative hrefs
   // absolute; `new URL(..., url)` is a safety net here for providers that do
   // not. Absolute URLs are left untouched in substance.
+  //
+  // Taken before the loop: a link that an earlier rewrite detached (a link
+  // inside a link) no longer reaches the page, whatever the answer for it.
+  const codeOrHeading = rootEl ? belowCodeOrHeading(rootEl) : new Set<Element>();
   scopedFind('a[href]').each((_, el) => {
     const link = $(el);
     // Headings too, and not only code. The heading text is taken with
@@ -469,7 +645,7 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
     // "[Requirements](https://x.test/elsewhere)": the URL tokens landed in the
     // FTS heading column at weight 2.0 and in the embedding prefix, and the
     // citation showed them to the reader.
-    if (link.parents(`pre,code,${HEADINGS}`).length) return;
+    if (codeOrHeading.has(el)) return;
     // The block markers have already been set above, so `link.text()` can
     // contain line breaks. A markdown link must not run across lines; then the
     // bracket notation appears literally in the answer. Happens with
@@ -510,6 +686,8 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   const boundaries = new Set((BLOCK_ELEMENTS + ',main,body,aside,header,ul,ol,dl,figure').split(','));
   const atomic = new Set((CONTAINERS + ',p,li').split(','));
   const stack: (AnyNode | null)[] = [...root.contents().toArray()].reverse();
+  // Taken after the rewriting: a link's label replaces its children.
+  const structured = structuredSet(roots);
   let inline = '';
   const flushInline = () => { push(inline); inline = ''; };
   while (stack.length) {
@@ -526,7 +704,7 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
       const level = Number(tag[1]);
       const text = squash(textOf(el));
       if (!text) continue;
-      const ownId = $el.attr('id') ?? $el.find(HEADING_ANCHOR_SHAPED).first().attr('id');
+      const ownId = $el.attr('id') ?? select(HEADING_ANCHOR_SHAPED, findable(el)).first().attr('id');
       const next = applyHeading({ headingPath, anchor, anchorLevel }, level, text, ownId);
       anchor = next.anchor;
       anchorLevel = next.anchorLevel;
@@ -544,7 +722,7 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
     // Confluence panels regularly render as `blockquote`, so then the chunk
     // missed its heading context and its deeplink, and the heading exception
     // to the noise floor did not apply.
-    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && hasStructure(el)) {
+    if (tag !== 'table' && tag !== 'pre' && atomic.has(tag) && structured.has(el)) {
       stack.push(null);
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]!);
       continue;
@@ -560,8 +738,7 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
     // Nested lists come by as their own <li>; here only the element's own text.
     else if (tag === 'li') {
       push(`- ${squash(textOf(el, (inner) => inner.tagName === 'ul' || inner.tagName === 'ol'))}`);
-      const nested = $el.find('ul,ol').filter((_, list) => $(list).parents('li').first()[0] === el).toArray();
-      stack.push(...nested.reverse());
+      stack.push(...ownLists(el).reverse());
     } else if (atomic.has(tag)) push(textOf(el));
     else {
       if (boundaries.has(tag)) stack.push(null);
@@ -576,19 +753,20 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
 const STRUCTURE = new Set(['pre', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
 /**
- * Does this container hold code, a table or a heading somewhere below it? The
- * same question as `$el.find('pre,table,h1,…').length`, without the selector
- * engine and the document-order sort of a result that is only counted.
+ * The lists that belong to this list item: every `ul`/`ol` below it whose
+ * nearest `li` is this one, in document order. What
+ * `$el.find('ul,ol').filter(… parents('li').first() …)` gave, without a walk to
+ * the root per list: a walk that does not go into a nested `li` finds exactly
+ * those.
  */
-function hasStructure(el: Element): boolean {
-  const stack: AnyNode[] = [...el.children];
+function ownLists(li: Element): Element[] {
+  const lists: Element[] = [];
+  const stack: AnyNode[] = [...li.children].reverse();
   while (stack.length) {
     const node = stack.pop()!;
-    if (node.type !== 'tag') continue;
-    if (STRUCTURE.has(node.tagName)) return true;
-    // A loop and not a spread: a spread of a very wide element runs into the
-    // argument limit of `push`.
-    for (const child of node.children) stack.push(child);
+    if (!isElement(node) || node.name === 'li') continue;
+    if (node.name === 'ul' || node.name === 'ol') lists.push(node);
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
   }
-  return false;
+  return lists;
 }

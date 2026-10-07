@@ -13,9 +13,11 @@
 import { timingSafeEqual } from 'node:crypto';
 import { ExtractionError } from './extract.js';
 import { QueueFullError } from './work-queue.js';
-import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError } from './model.js';
+import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError, ReasoningBudgetError, ReasoningOnlyError } from './model.js';
 import { ContextBudgetError, isAnswerLanguage } from './answer.js';
 import type { Source } from './config.js';
+import { StoreWriterError, storageFailureReason } from './storage-error.js';
+import { CLOSE_BUDGET_MS } from './shutdown.js';
 
 /** A question of megabytes has no business going unfiltered into the embedding and the prompt. */
 export const MAX_QUESTION_CHARS = 1000;
@@ -216,6 +218,9 @@ export interface ClientError {
  */
 export function describeError(err: unknown): ClientError {
   if (err instanceof ExtractionError) return { message: err.message, intern: false };
+  // Before `IncompleteAnswerError`, which it extends: its next step names
+  // config keys, and the translated generic sentence would hide them.
+  if (err instanceof ReasoningBudgetError || err instanceof ReasoningOnlyError) return { message: err.message, intern: false };
   if (err instanceof QueueFullError || err instanceof IncompleteAnswerError || err instanceof ContextBudgetError) {
     return { message: err.message, code: err.code, intern: false };
   }
@@ -225,6 +230,12 @@ export function describeError(err: unknown): ClientError {
   if (err instanceof AppError) {
     return { message: err.message, code: err.code, values: err.values, intern: false };
   }
+  // A full disk, a lock held past the busy timeout, a dead writer: no bug,
+  // and each has a next step for whoever pushes. No `code`, like a
+  // `ModelError`: the text is for whoever runs the app. The SQLite ones still
+  // go to the log (`intern`), with the real error; the writer logs its own.
+  const storage = storageFailureReason(err);
+  if (storage) return { message: storage, intern: !(err instanceof StoreWriterError) };
   return {
     message: 'Something went wrong internally. The details are in the app\'s server log.',
     code: 'error.internal',
@@ -528,6 +539,24 @@ export interface ErrorReply {
 }
 
 /**
+ * Is this process still worth keeping, for a liveness probe?
+ *
+ * `/api/status` always answers 200, deliberately: a model server that is
+ * briefly away must not push the pod into a restart loop, and the app
+ * reconnects by itself. But a search worker or a store writer that stopped
+ * for good only comes back with a new process, and a probe can only read a
+ * status code. So this says no for exactly those two, and for nothing the app
+ * recovers from on its own.
+ */
+export function livenessVerdict(search: { ok: boolean }, writer: { ok: boolean; stopped: string | null }):
+  { live: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (!search.ok) reasons.push('the search worker stopped and does not restart');
+  if (!writer.ok) reasons.push(writer.stopped ?? 'the store writer stopped and does not restart');
+  return { live: reasons.length === 0, reasons };
+}
+
+/**
  * An error as an HTTP reply: status, headers and the body the client may see.
  *
  * This was written out four times in `app.ts` and the copies had drifted: the
@@ -606,5 +635,13 @@ export function instanceOptions(logLevel: string | undefined) {
      * are `keepAliveTimeout`'s; this one only ever cut off legitimate work.
      */
     connectionTimeout: 0,
+    /**
+     * Also the deadline of `close()`: past it, avvio fails the close with
+     * "Plugin did not start in time" and runs the `onClose` hooks anyway, so
+     * the store closed under items still writing and the process exited 1.
+     * The default of 10 s was shorter than the writer's own close budget
+     * alone; see `CLOSE_BUDGET_MS`.
+     */
+    pluginTimeout: CLOSE_BUDGET_MS,
   } as const;
 }

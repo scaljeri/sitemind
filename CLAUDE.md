@@ -90,7 +90,7 @@ behind. The `tests/unit-*.test.mts` files are the place for it:
   headless Chrome
 
 The other files are named after the module they exercise, not after the review
-that found the bug: `store`, `store-write`, `store-vectors`, `extract-chunk`,
+that found the bug: `store`, `store-write`, `store-writer`, `store-vectors`, `extract-chunk`, `html-depth`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
 `app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
@@ -223,9 +223,63 @@ past the off-thread threshold. `textOf()` is the same string from an explicit
 stack; the clone in the `li` branch is a `skip` callback now. `runExtractJob`
 turns any stack overflow that is left into an `ExtractionError`, so inline and
 worker always agree. Membership in the root and "inside a `<pre>`" are sets
-filled in one pass, not a walk to the root per element. What remains quadratic
-in depth is not ours: parse5's scope checks and css-select take ~12 s and
-~0.3 s per selector on 20,000 nested `<div>`s on the Pi.
+filled in one pass, not a walk to the root per element.
+
+**Extraction — depth is bounded before parsing, and no selector searches the
+tree.** Two costs were quadratic in the nesting depth and neither was ours.
+parse5 walks its stack of open elements for every block start tag ("a `<p>` in
+button scope?"): 20,000 nested `<div>`s took ~12 s to parse, 4,000 nested
+`<ul><li>` 7 s. And every `$(sel)`/`.find()` ends in domutils' `find`, which
+keeps its stack with `unshift`/`shift` — ~0.3 s per query at 20,000 levels,
+4.9 s for 3,000 nested tables. So:
+
+- `extractPage` lists elements with its own walks (`elementsIn`, `findable`)
+  and matches them with `$(list).filter(sel)` — css-select's own matcher, one
+  element at a time, so the semantics stay exactly those of the query. Watch
+  three things a query did implicitly: a `<template>`'s content is a document
+  fragment that `$(sel)` enters but `root.find()` on the template does not;
+  `parents()` stops at such a fragment; parse5 can build a second `<body>`,
+  and then the fallback root is both. Byte-identical on every page the suite
+  extracts plus 42,000 random documents (the pinned hash in
+  `unit-ingest.test.mts` is the old queries' output).
+- `flattenDeepNesting()` in `src/html-depth.ts` runs a model of parse5's stack
+  (scope, list-item and button scope, table and select modes, templates,
+  foreign content, the adoption agency, raw text, framesets) and returns the
+  input untouched unless it nests past `TRIGGER_DEPTH` (1000). Past that it
+  cuts the start tags that would open at `KEEP_DEPTH` (128) or deeper, with
+  their end tags; a block leaves a line break, text stays in order (headings,
+  links, tables and hiding elements that deep become plain text). A hard
+  depth limit was rejected because a naive estimate counts thousands of
+  unclosed `<p>`s as levels; the model does not, and it errs towards closing
+  (on random tag soup it counted at most 2.3 times parse5's real stack, on
+  every suite page never deeper). Output changed only for input past the
+  trigger, so `EXTRACTOR_VERSION` stayed. After, measured on the Pi 5 on
+  2026-09-30 at load ~1 (`extractPage` of a closed 20,000-level document, one
+  cold run per process): div 83–86 ms, b 55–58 ms, li 113–117 ms, table
+  144–151 ms (warm: 38, 22, 73–90, 86–92 ms). An earlier measurement on a
+  loaded Pi gave div 78, b 94, li 517 and table 1149 ms, so on a busy machine
+  the list and table cases cost seconds' worth of a worker, not milliseconds.
+  What is left at depth 999 is linear with a factor of about two per tag, and
+  foster-parented text in one huge table is still quadratic inside parse5's
+  tree adapter (`indexOf` per insertion).
+
+  The model must never count far *deeper* than parse5, or a normal page is
+  flattened and loses its headings, links and tables. Two constructs did:
+  `</option>` outside a select only popped a current option, while parse5
+  treats it as any other end tag and walks past an inline child
+  (`'<option>o<span>x</option>'.repeat(600)`: model 1200, parse5 4); and the
+  adoption agency gave up after scanning 64 entries for its block and only
+  marked the formatting element dead (`<b>` + 65 `<span>`s + `x</b>`, twenty
+  times: model 1301, parse5 68). "Is there a block" is now the top of the
+  special-element stack, and the walk to the block removes what it passes
+  (keeping at most the three formatting elements next to it, as parse5 does),
+  jumping dead runs with path-compressed skip pointers. The top of the stack
+  is always alive: `current()` used to walk down over dead entries per tag,
+  and `'<form></form>'.repeat(80000)` (1 MB) took 89 s in the model. On 9,184
+  generated documents (random soup, structured pages, the suite's random
+  documents, the tester's edge and shaped cases) the flattened output is
+  byte-identical to before and the model counts at most 3.0 times parse5's
+  depth (13.4 before, on the shaped cases).
 
 **Extraction — only `<head>` names the page.** `$('title')` read document-wide,
 so a `<title>` in an html body was glued onto the declared title and a body
@@ -613,8 +667,9 @@ in the queue is dropped. It used to abort everything, and then an item that
 took longer than the client's deadline could never be stored however often it
 was sent, and every embedding already done for the batch was thrown away. Only
 shutdown aborts a started item: a `preClose` hook in `routes/upload.ts` aborts
-them and waits for them, because the store's `onClose` would otherwise close
-under items that outlived their client. `forceCloseConnections` destroys the
+them and waits for them — at most `UPLOAD_DRAIN_MS`, see "A shutdown has one
+budget" — because the store's `onClose` would otherwise close under items that
+outlived their client. `forceCloseConnections` destroys the
 sockets after that, as before.
 
 **The upload answer streams when asked to.** Node's fetch gives up on response
@@ -854,16 +909,67 @@ The handlers also come before `createApp`, and a signal during `createApp` must
 with its WAL not checkpointed. `createShutdown()` in `src/shutdown.ts` holds the
 startup promise, closes machine port then app once it resolves, and does not
 start listening after a signal. A second signal exits at once with 130 — that
-is someone who does not want to wait, and it may leave a WAL behind.
+is someone who does not want to wait, and it may leave a WAL behind — but only
+from one second after the first (`DUPLICATE_SIGNAL_MS`). One stop request
+routinely arrives twice: `kill -- -pgid` or `pkill -f` hits every process of a
+`bash -c "tsx src/server.ts"` job, a terminal's Ctrl+C under `npm start` hits
+npm, the shell and the app as one group, and
+the `tsx` launcher relays its own copy whenever the app does not acknowledge
+within 30 ms. Measured on 2026-09-29 with an upload in flight: 4 of 9 group
+SIGINTs took the copy for impatience, exited 130 and left `index.db-wal`.
+SIGHUP (a closing terminal or session) is handled like SIGTERM; unhandled it
+killed the process on the spot and left the WAL 9 times out of 9.
 
-For the same reason the `Dockerfile` starts `tsx` as PID 1 and **not**
-`npm start`. Measured with `docker stop` (SIGTERM): via npm the WAL stayed
-behind (`index.db` 4 KB, `index.db-wal` 119 KB, exit 1) because npm terminates
-on the signal *before* the child process has finished shutting down, after which
-the container kills the rest. `docker run --init` changes nothing about that
-(exit 143, same WAL). With `node_modules/.bin/tsx src/server.ts` the handler
-does run to completion: one `index.db`, no `-wal`/`-shm`, exit 0. Do not put
-`npm` back in between.
+The `Dockerfile` runs **`node --import tsx src/server.ts`**, one process, and
+that is what anything that signals a single PID should run (systemd with
+`KillMode=process`, a supervisor, `kill <pid>`). `npm start` has the same
+script but is **not** one process: it is `npm` → `sh -c` → `node`, and a
+signal to npm's PID never reaches the app. Measured on 2026-09-30,
+signalling npm's PID only: SIGTERM and SIGHUP end npm and leave the app
+running as an orphan that never saw the signal (SIGHUP also orphans the shell);
+SIGINT is ignored by npm and reaches nobody. Only a signal to the whole process
+group reaches the app — which is what a terminal's Ctrl+C and systemd's default
+`KillMode=control-group` do, so `npm start` in a terminal is fine. In the
+Dockerfile it is not: measured with `docker stop` (SIGTERM), npm terminates on
+the signal *before* the child has finished shutting down, after which the
+container kills the rest (`index.db` 4 KB, `index.db-wal` 119 KB, exit 1;
+`--init` changes nothing). And not the `tsx` binary either: that is a launcher
+that relays SIGINT and SIGTERM to a second node process and **SIGKILLs** it
+when the acknowledgement is still missing after about 60 ms — which an upload
+keeps the event loop busy for — and it does not relay SIGHUP at all: SIGHUP to
+the launcher's PID ends the launcher and orphans the app (measured
+2026-09-30). No handler catches a SIGKILL; after the duplicate-signal fix that
+was the one WAL left in 28 tries (bare `tsx`, group SIGINT), against 0 of 20
+for `node --import tsx`. Do not put `npm` or the `tsx` binary in front of the
+app where a single PID gets the signal.
+
+**A shutdown has one budget, and Fastify's close deadline sits above it.**
+Fastify (avvio) fails `close()` once `pluginTimeout` (10 s by default) has
+passed — "Plugin did not start in time", exit 1 — and runs the `onClose` hooks
+anyway, so the store closed under items still writing. The upload `preClose`
+waited without a bound for items inside the writer's commit (a lock held by
+another process costs the 5 s busy timeout, an SD-card stall more), and
+`StoreWriter.close()` alone was given 15 s. Now `src/shutdown.ts` holds the
+budget: `UPLOAD_DRAIN_MS` (10 s) for items in flight, after which the
+`preClose` logs how many are still writing and lets the store close under them
+(their items are not stored; the next push sends them again),
+`WRITER_CLOSE_MS` (15 s), `CHECKPOINT_CLOSE_MS` (10 s), and
+`CLOSE_BUDGET_MS` = their sum plus 5 s, which is `pluginTimeout` in
+`instanceOptions()`. The Kubernetes `terminationGracePeriodSeconds` is 45 and
+`docker stop` needs `-t 45` for the same reason; a test pins the sum.
+
+**A failed write says why.** SQLite rolls a whole transaction back by itself
+on SQLITE_FULL and I/O errors, savepoints included, so `ROLLBACK TO item`
+threw "no such savepoint" and the outer `ROLLBACK` "cannot rollback - no
+transaction is active" — that error replaced the real one for every item and
+in the log. `transaction()` and `runGroup()` check `db.isTransaction` first and
+rethrow the original error; after such a rollback every item of the group
+fails with it (earlier groups stay committed). `storageFailureReason()` in
+`src/storage-error.ts` turns a full disk, an I/O error, a lock held past the
+busy timeout and a stopped writer into item reasons the uploader prints,
+instead of "Something went wrong internally"; the SQLite result code crosses
+the writer-thread boundary for it (`serializeWriteError`). Tested with
+`PRAGMA max_page_count` and with a second connection holding the write lock.
 
 **The recency weighting has its midpoint at 1, and that is the whole trick.**
 `recencyFactor()` in `search.ts` runs `1 + boost * (2w - 1)` with
@@ -873,13 +979,23 @@ exactly `1`. With a factor that can only go up, every dated item would beat
 every undated page purely because it carries a date.
 
 It is a reweighting of what has already been found, not a third RRF list: a
-brand-new but irrelevant item cannot get into the top-K, it can only rise within
-it. That is why the order in `search()` is now "fetch chunks, reweight, sort,
+brand-new item that neither retriever found cannot get in. But the weighting
+runs over *all* candidates before truncation, so a found-but-weak item can climb
+into the top-K — and that is why the boost has to stay small. RRF scores near
+the top differ by about 1.6 % per rank (2/61 against 2/62); the old default of
+±15 % was worth some twenty ranks. That is why the order in `search()` is now "fetch chunks, reweight, sort,
 *then* truncate" and no longer "truncate during the loop" — the age is in the
 chunk row. `search.minScore` applies to the **fused** score, before the
 weighting; otherwise the same `minScore` means something different per chunk.
 
-`recencyBoost: 0.15` and `recencyHalfLifeDays: 180` are reasoned, not measured.
+`recencyBoost: 0.05` and `recencyHalfLifeDays: 365` are measured, on a small
+corpus (2026-09-29: 17 dated and undated chunks, 10 questions, bge-m3, the old
+and new version of two pages plus a fresh, unrelated announcement). The right
+page came first for 4/10 questions at the old 0.15/180, 6/10 without weighting
+and 9/10 at 0.05/365; the announcement reached the top-3 of 3/9 unrelated
+questions at 0.15/180 and of none at 0.05/365; the newer of two equally
+relevant versions came first 4/4 at every non-zero setting and only 1/4
+without weighting. `tests/search.test.mts` pins what the defaults may do.
 `recencyBoost: 0` turns the weighting off and has to give back exactly the old
 ordering; there is a test on that. They are two separate fields and not a nested
 object, because `mergeSection` is shallow and `checkTypes` looks at primitives —
@@ -936,13 +1052,58 @@ that item waits until the group committed. `Store.close()` writes the pending
 group first. A crash loses at most the one group that had not committed; its
 callers never got a result, and the next push re-sends those items by hash.
 
+**The upload path writes on a thread of its own.** An app with an upload
+token opens its store with `writer: 'thread'`: `upsertPageGrouped`,
+`updatePageMetadataAsync` and `removePageAsync` go to `src/store-writer.ts`,
+which runs a full `Store` of its own in `writer-worker-main.ts` — the same
+`upsertPage`, group commit, `recordChange`/`bumpRevision`, embedDim pin and
+SAVEPOINT per item, so none of those rules exists twice. The main thread keeps
+its connection for reads (`pageState`, `findPage`, `reusableEmbeddings`,
+`stats`, `/check`): WAL lets readers run beside the writer, and a read behind
+a round trip to another thread would add latency to every item for nothing.
+Four rules hold it together:
+
+- **Once the writer runs, the main connection writes nothing.**
+  `transaction()` throws there. The writer's `noteForeignWrites` would count a
+  main-connection commit as a stranger's, and the search worker answers that
+  with a full cache reset. The startup writes (`applyIndexFingerprint`,
+  source pruning) run before `warmWriter()`, and the checkpoint worker they
+  started on the main connection is closed when the writer starts: it has to
+  hear the *writer's* commits. The writer's store starts its own, from the
+  writer thread — it stays a separate thread, because a checkpoint ends in an
+  fsync that took 2–10 s on the SD card and every commit would wait for it.
+- **An answer means committed.** The writer answers a page after its group
+  committed; the item lock in `ingest.ts` is held around that `await`, so a
+  DELETE of the same item still waits for the commit, and the main
+  connection's next read sees it. An `EmbedDimensionConflict` crosses the
+  boundary with its class (`serializeWriteError`). The writer's group commit
+  does not wait 15 ms for company (`maxDelayMs: 0` in
+  `writer-worker-main.ts`): on a thread that only commits, the pages that
+  arrive during one commit are the next group, and the wait only added
+  latency per item — with 24 items per request in flight, latency is
+  throughput.
+- **Vectors move, they are not copied** (`transferableVectors`): only buffers
+  a vector owns whole, each once — two identical passages on one page share
+  one reused `Float32Array`, and transferring a buffer twice is a
+  `DataCloneError`. `indexPage` must not read its vectors after the upsert.
+- **A dead writer fails its items and is replaced.** What was sent but not
+  answered is rejected ("may not have been stored. Push it again" — its group
+  may have committed; the hash sorts that out), and the next write starts a
+  new thread; after five deaths in a row without a success, writes fail with a
+  message instead. A thread that dies inside a transaction takes its lock and
+  its rows with it (tested). `Store.close()` closes the writer first and waits
+  for it with `Atomics.wait`: it flushes its group, closes its checkpoint
+  worker, then its connection, so the main connection is still the last one
+  and a clean close leaves one `index.db`.
+
 **The store is three files, one facade.** `src/store.ts` is the `Store` class
 and its write and read paths; `src/store-schema.ts` opens a database (pragmas,
 `SCHEMA`, column and identity migrations, the keyword-index migration and
 repair); `src/vector-cache.ts` is the vector cache, the page-id lists, the arena
 use and `topKFromBlocks`. Around it: `group-commit.ts` (the grouping, no SQLite),
 `checkpointer.ts` plus `checkpoint-worker.js` and `checkpoint-policy.js` (the
-WAL checkpoint thread). Everything the tests import stays re-exported from
+WAL checkpoint thread), `store-writer.ts` plus `writer-worker.js` and
+`writer-worker-main.ts` (the writer thread). Everything the tests import stays re-exported from
 `store.ts`. `migrateSchema` stamps `PRAGMA user_version` with `SCHEMA_VERSION`
 once every step has succeeded, and a stamped database skips the introspection
 and the duplicate scan: open time 10.5 → 3 ms at 20,000 pages / 100,000 chunks
@@ -1121,6 +1282,31 @@ there you do not start anything with `ollama serve`. And `chatStream` sends
 `think: false` only to Ollama models that have the `thinking` capability;
 sending it blindly gives HTTP 400.
 
+**Reasoning is switched off on the OpenAI side too.** `chat_template_kwargs:
+{ enable_thinking: false }` goes along by default — vLLM and llama.cpp pass it
+to the Jinja template, which ignores a variable it does not know. Measured on
+2026-09-29 against llama.cpp with Qwen3.6 and thinking on: page mode spent all
+1500 tokens on `reasoning_content`, the page stayed empty for 57 s and then
+said "ask a shorter question"; with `reasoning_format: none` the reasoning
+itself streamed onto the page, because the Qwen template opens `<think>` inside
+the *prompt* and the stream starts with bare reasoning. With the kwarg: text
+after 5.6 s, done in 17 s. A server that refuses unknown fields (OpenAI itself)
+answers 4xx before the first token; `provider.ts` then drops the kwarg for that
+endpoint and asks again, like the system-role fold. What is left is caught
+twice: `inlineThinkFilter` holds back a *leading* `<think>…</think>` block in
+`content`, and `finish_reason: length` with reasoning but no content is a
+`ReasoningBudgetError` that names `chat.maxTokens` instead of the translated
+"ask a shorter question". `reasoning_content` deltas are counted, never shown,
+and so is the tail `inlineThinkFilter` holds back inside an unclosed `<think>`
+(it counted none of `<think>abc` + `def`, and a `length` ending got the generic
+message). A reasoning-only stream that ends with `finish_reason: stop` showed
+"No answer received." with no hint; `finishError()` in `model.ts` makes that a
+`ReasoningOnlyError` that names the server's reasoning setting. The kwarg
+retry (`looksLikeKwargsError`) only fires on a 400/422 that *names*
+`chat_template_kwargs` or `enable_thinking` next to a refusal: a bare
+"unrecognized" also matched "unrecognized model", asked twice for nothing and
+switched `thinkingOff` off for good with a warning that blamed the kwarg.
+
 A server that *answered* with something unusable — the wrong number of
 vectors, vectors of differing length, a dimension that no longer matches the
 index — throws `ModelOutputError`, a subclass with status `null`. Before, those
@@ -1252,8 +1438,13 @@ and never cleared, so every question failed for the rest of the process's
 lifetime while the status bar stayed green — that one reads the store on the
 main thread. The worker carries the vector matrices, so OOM is the most likely
 end here and that is precisely what is recoverable. `SearchWorker.health()`
-hangs under `search` in `/api/status`; in Kubernetes the livenessProbe should be
-looking at that.
+hangs under `search` in `/api/status`, and `StoreWriter.health()` under
+`writer` (crashes, `lastCrash`, `stopped`): after five writer crashes in a row
+every write was refused, the uploader printed "internal error" and the status
+said all was well. A probe reads only the status code and `/api/status` is
+always 200, so the Kubernetes livenessProbe looks at `/api/health` instead:
+503 once either has stopped for good (`livenessVerdict()`), never for the
+model server.
 
 **The content of a passage sits inside a fence.** `hit.text` went into the
 prompt raw with `\n\n` as the only separator, so whoever is allowed to write in
@@ -1590,6 +1781,12 @@ paths on temporary data.
   `--dump-dom` and `--virtual-time-budget=2000`: have the script put its outcome
   in a `<pre>` and read that back. Do this on *every* change in `page.css` or
   `style.css`.
+
+  **On Linux, add `--password-store=basic`.** Without it headless Chrome and
+  Chromium hang forever on every `http://` URL while `file://` works: the
+  cookie store waits for the Secret Service over D-Bus, and a locked
+  gnome-keyring never answers. Found on 2026-09-29 — no connect() to the app
+  at all under strace; Playwright works because it passes that flag.
 - **Ollama errors and aborted requests are not the same thing.** A visitor who
   clicks away produces an `AbortError`; that must not be wrapped as an
   `OllamaError`, otherwise the app marks Ollama as offline for everybody.
@@ -1682,13 +1879,27 @@ in one of the two — two places that claim the same thing drift apart.
   (`batchByteLimit`), and does not count the time a request waits behind its
   own siblings inside the server (`HostLine`). Keep `embedConcurrency` at 2 on
   a CPU; it is the knob a GPU user raises.
-- **What has *not* been seen:** the source picker in the UI with more than one
-  source (headless Chrome could not load pages over HTTP in that session, so no
-  screenshot), and page mode with a reasoning model — the llama.cpp server ran
-  with reasoning off.
-- **The recency weighting has not been measured.** `recencyBoost: 0.15` and
-  `recencyHalfLifeDays: 180` are reasoned. Seven pages are not enough to say
-  anything about it; that needs a real export with dates spread over years.
+- **Seen on 2026-09-29: the source picker with four sources** (one empty) in
+  headless Chromium against the running app, 25 checks: every source listed
+  including the empty one, the "All sources" row, a subset filters the request
+  and the citations, `?sources=` only when not everything is selected (ticking
+  the last one back drops it), a shared link restores the selection, and a
+  switch to German re-renders the row inside the menu. One bug: a shared link
+  with an unknown id kept it in the label while the server dropped it — fixed,
+  `knownSources()`.
+- **Seen on 2026-09-29: page mode with a reasoning model** (llama.cpp,
+  Qwen3.6, thinking switched on per request through a local proxy). Before the
+  fix: 57 s of an empty page, then "incomplete"; with `reasoning_format: none`
+  the reasoning on the page. After: text at 5.6 s, no markers. See "Reasoning
+  is switched off on the OpenAI side too". Not seen: a model whose reasoning
+  ignores `enable_thinking` (gpt-oss, harmony on vLLM) — that path is covered
+  by stubs only.
+- **The recency weighting was measured on 2026-09-29**, on a small synthetic
+  corpus; see the recency section. A real export with dates spread over years
+  is still the better test, and `npm run evaluate` the tool for it.
+- **The WAL left behind after `pkill -INT -f "tsx src/server.ts"` is
+  reproduced and explained** (2026-09-29, 102 tries): the duplicate signal from
+  the process group plus the tsx launcher's relay; see the shutdown section.
 - **`embedding/Dockerfile` builds** (2026-09-26, arm64): bge-m3 ends up in the
   image and the container answers `/api/embed` at once. The image takes 9.2 GB
   on disk, most of it the Ollama base.
@@ -1834,6 +2045,31 @@ time went before: the main thread was 87 % busy (a third of it inline
 extraction, a sixth the embed response parse, a fifth SQLite) while the
 extraction workers idled. Now it is SQLite and the HTTP work on the main
 thread, and three workers at about 55 %.
+
+**The writer thread, 2026-09-30** (same setup, HEAD = 6d3df10, paired runs in
+alternating order, load < 1.0 before each run, medians):
+
+| run | HEAD | writer thread | ratio |
+| --- | --- | --- | --- |
+| Jira, instant (3 pairs) | 7.46 s | 6.90 s | 0.92 |
+| Confluence, instant (3 pairs) | 6.98 s | 6.80 s | 0.97 |
+| Jira, GPU-like (2 pairs) | 9.21 s | 9.01 s | 0.98 |
+| Confluence, GPU-like (2 pairs) | 10.73 s | 8.70 s | 0.81 |
+
+Every pair built identical indexes (pages, chunks, vectors, FTS term
+instances, `vector_changes`, `meta`). The gain is smaller than the main
+thread's SQLite share suggested, because SQLite was not what limited the
+wall time: with the writes gone the main thread is ~70 % busy (undici's
+embed requests, streams, JSON), the writer ~60 %, the extraction workers
+well below that, and neither `uploadItemConcurrency` 24 → 96 nor
+`embedConcurrency` 2 → 4 moved the wall time. What it does buy is a main
+thread that no longer sits in the kernel: HEAD's main thread was in `D`
+state for 0.75 s or more in 4 of 15 Jira runs (`folio_wait_bit_common`,
+`wait_transaction_locked`, `inode_wait_for_writeback` — ext4 writeback and
+journal commits on the SD card, still there with 90 GB free; strace showed
+no fsync of ours during the burst). The writer thread gets the same stalls
+(4 of 28 runs), but there requests, status polls and questions do not wait
+for them. Uploads still do: items wait for their commit.
 
 ## Answer context of 2026-09-14
 

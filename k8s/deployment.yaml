@@ -23,10 +23,14 @@
 #    enough. The three files (index.db, -wal, -shm) live there together; never
 #    copy only the first one while the pod is running.
 #
-# 4. `terminationGracePeriodSeconds: 30`. On SIGTERM the app closes the store and
-#    checkpoints the WAL (measured: exit 0 within a second). Do not set this to
-#    zero: the WAL then stays behind and is only processed at the next startup —
-#    that works, but a half-copied backup does not.
+# 4. `terminationGracePeriodSeconds: 45`. On SIGTERM the app closes the store and
+#    checkpoints the WAL (measured: exit 0 within a second when idle). With an
+#    upload in flight the shutdown is bounded at 40 s (`CLOSE_BUDGET_MS` in
+#    src/shutdown.ts: 10 s for items still writing, 15 s for the writer thread,
+#    10 s for the checkpoint worker, 5 s margin); the grace period sits above it,
+#    or the kubelet's SIGKILL lands first. Do not set this to zero: the WAL then
+#    stays behind and is only processed at the next startup — that works, but a
+#    half-copied backup does not.
 #
 # Note: the app only has access control on *writing* (the token). Reading is open
 # to whoever reaches the port, and an answer cites everything that is indexed. So
@@ -78,7 +82,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 45
       containers:
         - name: sitemind
           image: sitemind:latest   # replace with your registry path and a fixed tag
@@ -117,10 +121,15 @@ spec:
             httpGet: { path: /api/status, port: http }
             initialDelaySeconds: 5
             periodSeconds: 10
+          # /api/health, not /api/status: a probe reads only the status code, and
+          # /api/status is always 200. /api/health answers 503 once the search
+          # worker or the store writer has stopped for good (both give up after
+          # five crashes in a row, and only a new process brings them back); it
+          # never looks at the model server.
           livenessProbe:
-            httpGet: { path: /api/status, port: http }
+            httpGet: { path: /api/health, port: http }
             # Generous, but not because the app answers slowly: `listen()` comes
-            # before connecting to the model server, so /api/status responds
+            # before connecting to the model server, so /api/health responds
             # immediately. The margin is there for a slow first start of the
             # search worker on a large index.
             initialDelaySeconds: 60

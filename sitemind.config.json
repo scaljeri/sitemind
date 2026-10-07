@@ -29,8 +29,8 @@
     "candidates": 60,
     "topK": 8,
     "minScore": 0,
-    "recencyBoost": 0.15,
-    "recencyHalfLifeDays": 180
+    "recencyBoost": 0.05,
+    "recencyHalfLifeDays": 365
   },
   "server": {
     "port": 4173,

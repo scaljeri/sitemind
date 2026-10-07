@@ -61,6 +61,12 @@ export interface OpenAiChatOptions {
   foldSystem: boolean;
   /** Budget up to the first token; see `FIRST_TOKEN_TIMEOUT_MS`. */
   firstTokenMs?: number;
+  /**
+   * Send `chat_template_kwargs: { enable_thinking: false }`. The OpenAI-shaped
+   * counterpart of Ollama's `think: false`; see `thinkingOffPerEndpoint` in
+   * provider.ts for why it is on by default and how it switches itself off.
+   */
+  thinkingOff?: boolean;
 }
 
 interface StreamChunk {
@@ -107,6 +113,7 @@ export async function* chatStream(
       // Without this no `usage` comes along in a stream, and then the
       // truncation warning that exists with Ollama is silently gone here.
       stream_options: { include_usage: true },
+      ...(opt.thinkingOff ? { chat_template_kwargs: { enable_thinking: false } } : {}),
     },
     'openai',
     signal,
@@ -115,6 +122,7 @@ export async function* chatStream(
   );
   if (!res.body) throw new ModelError('The model server returned no streaming body.');
 
+  const think = inlineThinkFilter();
   // vLLM sends the headers and a role-only delta right away and only then
   // evaluates the prompt: the idle clock may only start at real output.
   for await (const line of readLines(res.body, signal, pace)) {
@@ -125,6 +133,11 @@ export async function* chatStream(
     const payload = trimmed.slice(5).trim();
     if (payload === '[DONE]') {
       if (!slot.reason) throw new IncompleteAnswerError('missing finish_reason');
+      const rest = think.flush(slot);
+      if (rest) {
+        slot.contentChars = (slot.contentChars ?? 0) + rest.length;
+        yield rest;
+      }
       return;
     }
 
@@ -146,8 +159,93 @@ export async function* chatStream(
     const choice = parsed.choices?.[0];
     if (choice?.finish_reason) slot.reason = choice.finish_reason;
     if (choice?.delta?.content || choice?.delta?.reasoning_content || choice?.finish_reason) pace.firstTokenBy = 0;
-    const token = choice?.delta?.content;
-    if (token) yield token;
+    // Reasoning is never shown, but counted: it is what tells "the budget went
+    // to thinking" apart from "the answer was long" (`ReasoningBudgetError`).
+    const reasoning = choice?.delta?.reasoning_content;
+    if (reasoning) slot.reasoningChars = (slot.reasoningChars ?? 0) + reasoning.length;
+    const raw = choice?.delta?.content;
+    const token = raw ? think.push(raw, slot) : '';
+    if (token) {
+      slot.contentChars = (slot.contentChars ?? 0) + token.length;
+      yield token;
+    }
   }
   throw new IncompleteAnswerError('stream ended before [DONE]');
+}
+
+/**
+ * A server without a reasoning parser (llama.cpp `--reasoning-format none`,
+ * vLLM without `--reasoning-parser`) puts the reasoning in `content`. When it
+ * opens with a `<think>` tag, this holds everything back up to the closing
+ * `</think>` and counts it as reasoning instead; what comes after is the
+ * answer. Content that does not start with `<think>` passes untouched from the
+ * first character on — the check only ever looks at the opening of the stream.
+ *
+ * What this cannot catch is a template that puts the opening `<think>` in the
+ * *prompt* (Qwen3 does): then the stream starts with bare reasoning text and
+ * only the closing tag is visible, when it is too late. Measured on llama.cpp
+ * with `reasoning_format: none`: the reasoning went onto the page verbatim.
+ * That case is prevented upstream, by `thinkingOff`.
+ */
+export function inlineThinkFilter(): {
+  push(text: string, slot: Pick<StreamSlot, 'reasoningChars'>): string;
+  /**
+   * What is still held back at the end of the stream and is answer after all.
+   * Inside an unclosed `<think>` the held tail is reasoning, and is counted.
+   */
+  flush(slot: Pick<StreamSlot, 'reasoningChars'>): string;
+} {
+  const OPEN = '<think>';
+  const CLOSE = '</think>';
+  // `trim`: just past `</think>`, where the blank lines before the answer go.
+  let state: 'start' | 'inside' | 'trim' | 'pass' = 'start';
+  let held = '';
+  return {
+    push(text, slot) {
+      if (state === 'pass') return text;
+      if (state === 'trim') {
+        const out = text.replace(/^\s+/, '');
+        if (out) state = 'pass';
+        return out;
+      }
+      held += text;
+      if (state === 'start') {
+        const lead = held.trimStart();
+        // Not enough yet to tell whether this is the tag.
+        if (lead.length < OPEN.length && OPEN.startsWith(lead)) return '';
+        if (!lead.startsWith(OPEN)) {
+          state = 'pass';
+          const out = held;
+          held = '';
+          return out;
+        }
+        state = 'inside';
+        held = lead.slice(OPEN.length);
+      }
+      const end = held.indexOf(CLOSE);
+      if (end === -1) {
+        // Keep a tail that could be the start of `</think>`; count the rest.
+        const keep = Math.min(held.length, CLOSE.length - 1);
+        slot.reasoningChars = (slot.reasoningChars ?? 0) + held.length - keep;
+        held = held.slice(held.length - keep);
+        return '';
+      }
+      slot.reasoningChars = (slot.reasoningChars ?? 0) + end;
+      const out = held.slice(end + CLOSE.length).replace(/^\s+/, '');
+      state = out ? 'pass' : 'trim';
+      held = '';
+      return out;
+    },
+    flush(slot) {
+      // Only a stream that ended while it still looked like it might open with
+      // `<think>` has held back answer text; inside the tag it is reasoning —
+      // and counted: `<think>abc` plus `def` held all six characters back as
+      // a possible `</think>`, counted none, and a `length` ending became the
+      // generic "ask a shorter question" instead of `ReasoningBudgetError`.
+      const out = state === 'start' ? held : '';
+      if (state === 'inside') slot.reasoningChars = (slot.reasoningChars ?? 0) + held.length;
+      held = '';
+      return out;
+    },
+  };
 }

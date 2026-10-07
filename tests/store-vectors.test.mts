@@ -88,6 +88,25 @@ test('Vector search — wasm kernel, arena, cache', async (t) => {
       }
     });
 
+    await t.test('VectorArena: a grow the engine refuses is "no room", not a failed search', () => {
+      // vectorCacheMiB ships at 4096, so the arena can reach the wasm32
+      // ceiling; a RangeError from grow() used to escape alloc() and fail the
+      // question instead of falling back to a plain array.
+      const arena = createArena(64 * 1024 * 1024)!;
+      const real = arena.memory;
+      Object.defineProperty(arena, 'memory', { value: {
+        get buffer() { return real.buffer; },
+        grow() { throw new RangeError('WebAssembly.Memory.grow(): Maximum memory size exceeded'); },
+      } });
+      assert.equal(arena.alloc(32 * 1024 * 1024), null);
+      // Anything other than "out of memory" is a bug and must still surface.
+      Object.defineProperty(arena, 'memory', { value: {
+        get buffer() { return real.buffer; },
+        grow() { throw new TypeError('not a memory problem'); },
+      } });
+      assert.throws(() => arena.alloc(32 * 1024 * 1024), TypeError);
+    });
+
     await t.test('VectorArena: a block survives memory.grow and compaction', () => {
       // A grow detaches every view on the old buffer and a compaction moves
       // the data; a block that kept a view instead of its slot would score

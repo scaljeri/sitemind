@@ -4,6 +4,7 @@
  */
 import { Worker } from 'node:worker_threads';
 import { checkpointMode } from './checkpoint-policy.js';
+import { CHECKPOINT_CLOSE_MS } from './shutdown.js';
 
 export interface CheckpointerOptions {
   /** A passive checkpoint at most this often after writes. */
@@ -59,6 +60,7 @@ export class Checkpointer {
       // No inherited `--import tsx`: the worker is plain JavaScript, and
       // loading tsx into it would only slow its start.
       execArgv: [],
+      name: 'wal-checkpoint',
       workerData: {
         dbPath, shared: this.counters.buffer, heartbeat: this.beat.buffer,
         intervalMs: options.intervalMs, pollMs: Math.max(5, Math.min(250, options.intervalMs)),
@@ -132,7 +134,7 @@ export class Checkpointer {
    * exits in between leaves `index.db-wal` behind. The wait is bounded: a
    * worker in the middle of a long checkpoint finishes it first.
    */
-  close(timeoutMs = 10_000): void {
+  close(timeoutMs = CHECKPOINT_CLOSE_MS): void {
     if (this.closed) return;
     this.closed = true;
     if (this.failed) { void this.worker.terminate(); return; }

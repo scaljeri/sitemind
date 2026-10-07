@@ -25,7 +25,8 @@ import { BATCH_WAIT_MS, flushDelayMs, embedDocuments, embedQuestion } from '../s
 import { loadConfig } from '../src/config.js';
 import { indexPage } from '../src/indexer.js';
 import { Store } from '../src/store.js';
-import { listen, close } from './helpers.mjs';
+import { listen, close, randomHtmlDocuments } from './helpers.mjs';
+import { createHash } from 'node:crypto';
 import { embeddingsFromBytes } from '../src/embed-parse.js';
 import { ModelError, ModelOutputError } from '../src/model.js';
 
@@ -142,6 +143,51 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
         const page = extractPage('https://x.test/deep', html);
         assert.deepEqual(page.blocks.map((b) => b.text), ['deep content survives here'], tag);
       }
+    });
+
+    await t.test('extractPage: 20,000 levels of nesting take time linear in the input', () => {
+      // parse5 walks its stack of open elements for every block start tag and
+      // css-select's queries keep theirs with `unshift`: 20,000 nested <div>s
+      // took ~12 s to parse plus ~0.3 s per selector, 20,000 list levels far
+      // longer. Measured after the fix: 100–200 ms each on the Pi.
+      const n = 20_000;
+      const units: Record<string, string> = {
+        div: '<div>', b: '<b>', span: '<span>', table: '<table><tr><td>', li: '<ul><li>',
+        blockquote: '<blockquote>', section: '<section>', dd: '<dl><dd>', mixed: '<div><b><section><span>',
+      };
+      for (const [name, unit] of Object.entries(units)) {
+        const html = `<main>${Array.from({ length: n }, (_, i) => `${unit}w${i} `).join('')}</main>`;
+        let page: ReturnType<typeof extractPage> | undefined;
+        within(2000, () => { page = extractPage('https://x.test/deep', html); });
+        // Every word, once, in order: the structure past the kept depth goes,
+        // the text does not.
+        const words = page!.blocks.map((b) => b.text).join('\n').match(/w\d+/g)!;
+        assert.equal(words.length, n, name);
+        assert(words.every((w, i) => w === `w${i}`), name);
+      }
+    });
+
+    await t.test('extractPage: 20,000 <br> in one paragraph stay linear', () => {
+      // `.replaceWith('\n')` looked up each <br> with `indexOf` in its parent's
+      // children: quadratic in the siblings.
+      const html = `<main><p>${Array.from({ length: 20_000 }, (_, i) => `w${i}<br>`).join('')}</p></main>`;
+      let page: ReturnType<typeof extractPage> | undefined;
+      within(2000, () => { page = extractPage('https://x.test/br', html); });
+      assert.equal(page!.blocks[0]!.text.split('\n').length, 20_000);
+    });
+
+    await t.test('extractPage: output on random tag soup is pinned', () => {
+      // The selector queries became walks and per-element filters; that was
+      // meant to change nothing, and this hash is what the old queries gave
+      // on these documents (template roots, two bodies, detached links and
+      // all). If it changes on purpose, bump EXTRACTOR_VERSION and the hash.
+      const hash = createHash('sha256');
+      for (const d of randomHtmlDocuments(800)) {
+        let out: string;
+        try { out = JSON.stringify(extractPage(d.url, d.html, { stripTopLevelChrome: d.stripTopLevelChrome })); } catch (e) { out = `error ${(e as Error).message}`; }
+        hash.update(out).update('\0');
+      }
+      assert.equal(hash.digest('hex'), 'cc0e84f834b0d3e432a3735afa8b699f13a5f0cad5d2f90b0d49b361dac9b9e6');
     });
 
     await t.test('textOf: the same string as cheerio .text()', () => {

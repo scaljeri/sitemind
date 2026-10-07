@@ -58,7 +58,10 @@ export async function createApp(
   // the work of the search worker. If it were here, it would look as if the app
   // reserves `vectorCacheMiB` twice — and that is exactly the miscalculation
   // you do not want to make when setting a memory limit.
-  const store = new Store(cfg.dbPath);
+  // With an upload token the upload path's writes run on a writer thread of
+  // their own; see `store-writer.ts`. The startup writes below still go
+  // through this connection, before that thread starts.
+  const store = new Store(cfg.dbPath, accessToken ? { writer: 'thread' } : {});
   // An app that accepts uploads boots its extraction workers now, not in the
   // first second of the first upload; see `ExtractPool.warm`.
   if (accessToken) warmExtractPool();
@@ -76,6 +79,9 @@ export async function createApp(
       `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
     );
   }
+  // After the startup writes, so the writer's baseline for foreign writes
+  // already includes them.
+  store.warmWriter();
 
   /**
    * Without a token the upload routes do not exist. Off, not open: every other

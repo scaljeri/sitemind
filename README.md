@@ -34,6 +34,13 @@ npm start
 # http://127.0.0.1:4173
 ```
 
+`npm start` is three processes (`npm` → `sh -c` → `node`), and a signal sent to
+npm's PID alone never reaches the app: SIGTERM or SIGHUP leaves it running as an
+orphan with its WAL open. A terminal's Ctrl+C signals the whole group and is fine.
+Under a supervisor that signals one PID (systemd with `KillMode=process`, a plain
+`kill <pid>`), run `node --import tsx src/server.ts` instead, as the Dockerfile
+does — not the bare `tsx` binary either, which does not pass SIGHUP on at all.
+
 Without a token the upload and delete routes do not exist. The search routes stay
 available. The server remains reachable while the model server is not ready yet,
 and it retries the connection. No crawl starts automatically.
@@ -240,8 +247,8 @@ IDs.
     "topK": 8,
     "minScore": 0,
     "minVectorScore": 0.35,
-    "recencyBoost": 0.15,
-    "recencyHalfLifeDays": 180
+    "recencyBoost": 0.05,
+    "recencyHalfLifeDays": 365
   },
   "server": {
     "port": 4173,
@@ -274,7 +281,9 @@ IDs.
 - `minScore`: lower bound after RRF, before recency weighting; this is not a cosine
   score. With equal weights the maximum is roughly 0.033 for two search methods.
 - `recencyBoost`: influence of age, from 0 to 1; 0 disables it. Items without a
-  date weigh in neutrally.
+  date weigh in neutrally. Keep it small: it multiplies RRF scores that differ
+  by only a few percent per rank, so 0.15 already let a brand-new but unrelated
+  page climb about twenty places.
 - `maxUploadBytes`: upper bound for the whole HTTP upload request, 8 MiB by
   default.
 - `firstTokenTimeoutMs`: how long an answer may take to its first token (model
@@ -344,8 +353,9 @@ interested visitor leaves.
 For every passage the answering model gets the page title, section, source, URL and
 real modification date from `lastUpdated`. The upload date does not count as a
 change in content. Missing dates stay explicitly unknown. Recency already weighs
-into the search ranking through `recencyBoost` (0.15 by default) and
-`recencyHalfLifeDays` (180); these values are not a calibration for every dataset.
+into the search ranking through `recencyBoost` (0.05 by default) and
+`recencyHalfLifeDays` (365); these values were measured on a small corpus and are
+not a calibration for every dataset.
 
 Both answer modes get the same instructions for content and tone: answer the
 question directly, prefer more recent information when content is comparable, but
@@ -423,7 +433,8 @@ covered by the sources.
 | Endpoint | Function |
 | --- | --- |
 | `GET /api/config` | Public configuration and sources |
-| `GET /api/status` | Index size and model connection |
+| `GET /api/status` | Index size, model connection, search worker and store writer health; always 200 |
+| `GET /api/health` | Liveness: 503 once the search worker or the store writer has stopped for good |
 | `GET /api/stats` | Statistics per source |
 | `GET /api/search?q=…` | Retrieval with sources and rankings |
 | `GET /api/ask?q=…` | SSE: `mode`, `sources`, `token`, followed by `done` or `error` |
@@ -474,8 +485,12 @@ The container listens on `0.0.0.0` by default. Use a persistent volume for `/dat
 (the image sets `SITEMIND_DB_PATH=/data/index.db`); the index is not in the image.
 In Kubernetes that is one `volumeMount` on `/data` with `fsGroup: 10001`;
 `k8s/deployment.yaml` is a complete example (Secret, PVC, Deployment with
-`Recreate`, ClusterIP Service) with the reasoning included. The healthcheck checks
-the HTTP server, so a model outage does not cause a container restart loop.
+`Recreate`, ClusterIP Service) with the reasoning included. The healthcheck and
+the livenessProbe use `GET /api/health`, which ignores the model server (a model
+outage does not cause a restart loop) and answers 503 only once the search worker
+or the store writer has stopped for good. A shutdown with an upload in flight may
+take up to 40 s; give `docker stop` `-t 45` (the manifest sets
+`terminationGracePeriodSeconds: 45`).
 
 SQLite uses WAL. For a simple consistent backup: stop the app and then copy the
 whole data directory. Separate copies of a live database and its WAL files taken at

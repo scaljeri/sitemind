@@ -348,6 +348,156 @@ checkedTest('OpenAI stream (vLLM)', async (check) => {
   }
 });
 
+/**
+ * A reasoning model behind an OpenAI-compatible server. Measured on llama.cpp
+ * with Qwen3.6 and thinking on: page mode spent all 1500 tokens on
+ * `reasoning_content`, the page stayed empty for 57 s and then said "ask a
+ * shorter question"; with `reasoning_format: none` the reasoning itself went
+ * onto the page. The stub plays four servers on one port, chosen by model name.
+ */
+checkedTest('OpenAI stream with reasoning', async (check) => {
+  const bodies: Record<string, unknown>[] = [];
+  const sse = (res: http.ServerResponse, pieces: object[]) => {
+    res.setHeader('content-type', 'text/event-stream');
+    for (const piece of pieces) res.write(`data: ${JSON.stringify(piece)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  };
+  const reasoning = (text: string) => ({ choices: [{ delta: { reasoning_content: text } }] });
+  const content = (text: string) => ({ choices: [{ delta: { content: text } }] });
+  const finish = (reason: string) => ({ choices: [{ delta: {}, finish_reason: reason }] });
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.setHeader('content-type', 'application/json');
+      return void res.end(JSON.stringify({ data: ['qwen', 'strict', 'budget', 'inline', 'inline-budget', 'thought-only',
+        'nomodel', 'vllm-strict'].map((id) => ({ id })) }));
+    }
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}') as { model: string; chat_template_kwargs?: { enable_thinking?: boolean } };
+      bodies.push(body);
+      const thinkingOff = body.chat_template_kwargs?.enable_thinking === false;
+      if (body.model === 'strict' && body.chat_template_kwargs) {
+        // OpenAI itself: an unknown field is a 400 before the first token.
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: 'Unrecognized request argument supplied: chat_template_kwargs' } }));
+      }
+      if (body.model === 'nomodel') {
+        // A 400 that has nothing to do with the kwarg, with or without it.
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: 'unrecognized model: nomodel' } }));
+      }
+      if (body.model === 'vllm-strict' && body.chat_template_kwargs) {
+        // vLLM with `extra="forbid"`: pydantic's 422 names the field in `loc`.
+        res.statusCode = 422;
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ error: { message: "[{'type': 'extra_forbidden', 'loc': ('body', " +
+          "'chat_template_kwargs'), 'msg': 'Extra inputs are not permitted'}]" } }));
+      }
+      if (body.model === 'inline-budget') {
+        // No reasoning parser, and the budget ran out inside the think block.
+        return sse(res, [content('<think>abc'), content('def'), finish('length')]);
+      }
+      if (body.model === 'thought-only') {
+        // Reasoning, then a normal stop without a word of answer.
+        return sse(res, [reasoning('Let me think'), reasoning(' about this…'), finish('stop')]);
+      }
+      if (body.model === 'budget') {
+        // A model that ignores the kwarg and thinks until max_tokens.
+        return sse(res, [reasoning('Let me think'), reasoning(' about this…'), finish('length')]);
+      }
+      if (body.model === 'inline') {
+        // No reasoning parser on the server: the reasoning arrives in `content`.
+        return sse(res, [content('<thi'), content('nk>weighing the'), content(' excerpts</thi'), content('nk>\n\nThe answer.'), finish('stop')]);
+      }
+      // `qwen` and `strict`: reasoning unless it was switched off.
+      return sse(res, [
+        ...(thinkingOff ? [] : [reasoning('pondering')]),
+        content('Hello'), content(' world'), finish('stop'),
+      ]);
+    });
+  });
+  const port = await listen(server);
+  try {
+    const { chatStream } = await import('../src/provider.js');
+    const { describeError } = await import('../src/request.js');
+    const cfg = await baseConfig();
+    // One config per model and kept: what is learned is remembered per
+    // endpoint object, the way a running app holds on to its `cfg.chat`.
+    const configs = new Map<string, typeof cfg>();
+    const talk = async (model: string) => {
+      if (!configs.has(model)) {
+        configs.set(model, { ...cfg, chat: { ...cfg.chat, host: `http://127.0.0.1:${port}`, protocol: 'openai' as const, model, warmup: false, maxTokens: 1500 } });
+      }
+      const c = configs.get(model)!;
+      let text = '';
+      let error: unknown = null;
+      try {
+        for await (const token of chatStream(c, [{ role: 'user', content: 'hi' }])) text += token;
+      } catch (err) {
+        error = err;
+      }
+      return { text, error };
+    };
+
+    bodies.length = 0;
+    const qwen = await talk('qwen');
+    check('reasoning is switched off per request by default',
+      (bodies[0]?.chat_template_kwargs as { enable_thinking?: boolean })?.enable_thinking === false, JSON.stringify(bodies[0]));
+    check('the answer comes through', qwen.text === 'Hello world' && qwen.error === null, JSON.stringify(qwen));
+
+    bodies.length = 0;
+    const strict = await talk('strict');
+    check('a server that refuses the kwarg is asked again without it', strict.text === 'Hello world', JSON.stringify(strict));
+    check('…and exactly once', bodies.length === 2 && !('chat_template_kwargs' in bodies[1]!), JSON.stringify(bodies));
+    check('reasoning_content deltas never reach the answer', !strict.text.includes('pondering'), strict.text);
+    bodies.length = 0;
+    await talk('strict');
+    check('the refusal is remembered for that endpoint', bodies.length === 1 && !('chat_template_kwargs' in bodies[0]!), JSON.stringify(bodies));
+
+    const budget = await talk('budget');
+    const described = describeError(budget.error);
+    check('a budget spent on reasoning is named as such, not as "ask a shorter question"',
+      /reasoning/.test(described.message) && /chat\.maxTokens/.test(described.message) && !/shorter/.test(described.message),
+      described.message);
+    check('that message carries no code, so it is not replaced by the generic translation', described.code === undefined, String(described.code));
+
+    const inlineBudget = await talk('inline-budget');
+    check('a budget spent inside an unclosed inline <think> is a reasoning-budget error too',
+      /on reasoning/.test(describeError(inlineBudget.error).message) && inlineBudget.text === '',
+      describeError(inlineBudget.error).message);
+
+    const thoughtOnly = await talk('thought-only');
+    const thoughtMessage = describeError(thoughtOnly.error);
+    check('reasoning and then a normal stop is explained, not left as "No answer received."',
+      /characters of reasoning and then stopped without an answer/.test(thoughtMessage.message) &&
+        thoughtMessage.code === undefined && thoughtOnly.text === '', JSON.stringify(thoughtMessage));
+
+    bodies.length = 0;
+    const nomodel = await talk('nomodel');
+    check('a 400 that does not name the kwarg is not retried without it',
+      bodies.length === 1 && nomodel.error !== null, JSON.stringify(bodies));
+    bodies.length = 0;
+    await talk('nomodel');
+    check('…and the endpoint keeps switching reasoning off',
+      (bodies[0]?.chat_template_kwargs as { enable_thinking?: boolean })?.enable_thinking === false, JSON.stringify(bodies));
+
+    bodies.length = 0;
+    const vllm = await talk('vllm-strict');
+    check("vLLM's extra_forbidden on the kwarg is recognized and asked again without it",
+      vllm.text === 'Hello world' && bodies.length === 2 && !('chat_template_kwargs' in bodies[1]!), JSON.stringify(bodies));
+
+    const inline = await talk('inline');
+    check('an inline <think> block is held back, the answer after it comes through',
+      inline.text === 'The answer.' && inline.error === null, JSON.stringify(inline));
+  } finally {
+    await close(server);
+  }
+});
+
 checkedTest('Network errors', async (check) => {
   // Node reports DNS, TLS and connection errors all as "fetch failed" and hides
   // the cause in `cause`. Bare, that message is unusable: it does not say

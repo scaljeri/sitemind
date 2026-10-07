@@ -13,7 +13,7 @@ import {
   parseMode, parseQuestion, parseSources, questionUrl, sameSources, shouldReask,
 } from '../public/route-state.js';
 import {
-  allSelected, checkedState, citeNumber, errorText, finishState, nextSources,
+  allSelected, checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
   MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref,
   shouldPollStatus, sourcePickLabel, stripCodeFence,
 } from '../public/view-state.js';
@@ -133,6 +133,20 @@ test('Unit — frontend', async (t) => {
   });
 
   const allIds = ['a', 'b', 'c'];
+
+  await t.test('knownSources: a shared link with an unknown id is held to what exists, like the server does', () => {
+    // `?sources=gone,b` searched only `b` on the server while the picker said
+    // "2 sources selected"; `?sources=gone` alone showed the bare key as the label
+    // while the server searched everything.
+    assert.deepEqual(knownSources(new Set(['gone', 'b']), allIds), new Set(['b']));
+    assert.equal(knownSources(new Set(['gone']), allIds), null);
+    assert.equal(knownSources(new Set(['gone', 'a', 'b', 'c']), allIds), null);
+    assert.equal(knownSources(null, allIds), null);
+  });
+
+  await t.test('knownSources: before the config has loaded there is nothing to hold it against', () => {
+    assert.deepEqual(knownSources(new Set(['gone', 'b']), undefined), new Set(['gone', 'b']));
+  });
 
   await t.test('nextSources: checking adds, unchecking removes', () => {
     assert.deepEqual(nextSources(allIds, new Set(['a']), 'b', true), new Set(['a', 'b']));
