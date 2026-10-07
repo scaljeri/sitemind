@@ -136,7 +136,13 @@ export interface AppConfig {
   };
   search: {
     candidates: number;
-    /** Upper bound for cached vector matrices; 0 disables caching. */
+    /**
+     * Upper bound for cached vector matrices; 0 disables caching. A ceiling,
+     * not a reservation: the cache fills lazily per page and stops here, so
+     * a value above what the index needs costs nothing. `SITEMIND_VECTOR_CACHE_MIB`
+     * overrides it per host, which is where it belongs — the same index runs
+     * on a laptop and on a server with room to keep all of it resident.
+     */
     vectorCacheMiB: number;
     topK: number;
     minScore: number;
@@ -633,6 +639,35 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
 
   const chunk = mergeSection(DEFAULTS.chunk, raw.chunk, 'chunk', abs);
   const search = mergeSection(DEFAULTS.search, raw.search, 'search', abs);
+
+  /**
+   * The vector cache budget is the one search setting that genuinely differs
+   * per machine, so it gets an env override like `SITEMIND_DB_PATH`: one image,
+   * one config file, a different budget per host.
+   *
+   * It is a ceiling and not a reservation: the cache fills lazily, one page at
+   * a time, and stops here, so a value above what the index needs costs
+   * nothing. `DEFAULTS` holds 512 MiB for a config that does not mention it;
+   * the shipped `sitemind.config.json` sets 4096, because 512 keeps a large
+   * index at a fraction resident and that costs a full cold scan per question.
+   * On a machine with room, raising this is a bigger win than any change to the
+   * stored format, and it costs no recall at all. On a board with unified
+   * memory it competes with the models on the same GPU, which is exactly why
+   * the number belongs to the host and not to the repository. `0` switches
+   * vector caching off entirely.
+   */
+  const cacheEnv = readEnv('VECTOR_CACHE_MIB');
+  if (cacheEnv !== undefined && !cacheEnv.trim()) {
+    throw new Error('SITEMIND_VECTOR_CACHE_MIB is set but empty; give a number of MiB (for example 4096).');
+  }
+  if (cacheEnv) {
+    const mib = Number(cacheEnv);
+    if (!Number.isInteger(mib) || mib < 0) {
+      throw new Error(`SITEMIND_VECTOR_CACHE_MIB must be a whole number of MiB of 0 or higher (got: ${JSON.stringify(cacheEnv)}).`);
+    }
+    search.vectorCacheMiB = mib;
+  }
+
   checkCrossFields(chunk, search, abs);
 
   return {

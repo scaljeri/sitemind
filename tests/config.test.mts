@@ -344,3 +344,61 @@ checkedTest('Precedence between host variables', async (check) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * The vector cache budget is the one search setting that belongs to the host
+ * and not to the repository: the same index runs on a laptop and on a server
+ * with room to keep all of it resident, and on a board with unified memory it
+ * competes with the models on the same GPU. So it gets an env override, with
+ * the same rules as `SITEMIND_DB_PATH`: empty is an error and not a silent
+ * fallback, and `0` is a real choice that switches vector caching off.
+ */
+checkedTest('SITEMIND_VECTOR_CACHE_MIB overrides the config, and refuses nonsense', async (check) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-cache-'));
+  const cfgPath = join(dir, 'config.json');
+  const saved = process.env.SITEMIND_VECTOR_CACHE_MIB;
+  const set = (value: string | undefined) => {
+    if (value === undefined) delete process.env.SITEMIND_VECTOR_CACHE_MIB;
+    else process.env.SITEMIND_VECTOR_CACHE_MIB = value;
+  };
+
+  writeFileSync(cfgPath, JSON.stringify({ sources: [{ id: 'x', title: 'X' }], search: { vectorCacheMiB: 512 } }));
+
+  try {
+    set(undefined);
+    check(
+      'without the variable the config value applies',
+      (await loadConfig(cfgPath)).search.vectorCacheMiB === 512,
+      String((await loadConfig(cfgPath)).search.vectorCacheMiB),
+    );
+
+    set('4096');
+    check(
+      'SITEMIND_VECTOR_CACHE_MIB wins over search.vectorCacheMiB',
+      (await loadConfig(cfgPath)).search.vectorCacheMiB === 4096,
+      String((await loadConfig(cfgPath)).search.vectorCacheMiB),
+    );
+
+    // Zero is not a missing value: it switches vector caching off, which leaves
+    // keyword search. So it may not be read as "nothing set".
+    set('0');
+    check(
+      'zero is a real choice and turns caching off',
+      (await loadConfig(cfgPath)).search.vectorCacheMiB === 0,
+      String((await loadConfig(cfgPath)).search.vectorCacheMiB),
+    );
+
+    for (const bad of ['', '   ', '-1', '4096.5', 'lots']) {
+      set(bad);
+      const message = await loadConfig(cfgPath).then(() => null, (err: Error) => err.message);
+      check(
+        `${JSON.stringify(bad)} is refused by name`,
+        typeof message === 'string' && message.includes('SITEMIND_VECTOR_CACHE_MIB'),
+        String(message),
+      );
+    }
+  } finally {
+    set(saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

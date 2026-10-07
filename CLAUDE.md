@@ -803,6 +803,13 @@ embedding against the wrong server — with vectors that mean nothing as a resul
 and without a single message. If you add a variable here, give it the same
 precedence.
 
+Two variables do not point at a host but override a field of the config file:
+`SITEMIND_DB_PATH` and `SITEMIND_VECTOR_CACHE_MIB`. Both treat an empty value as
+an error and not as "not set" — `SITEMIND_DB_PATH=` would otherwise silently put
+the index back on the default path. And both check the value in the config file
+as well, even when the variable overrides it: the mistake is still in the file
+and it comes back the day the variable goes.
+
 **`data/` is WAL and therefore three files.** `index.db`, `index.db-wal` and
 `index.db-shm`. In the image they live in `/data` (via
 `SITEMIND_DB_PATH=/data/index.db`, *outside* `/app`), so that Kubernetes does
@@ -1376,6 +1383,27 @@ Measured with a cache that could hold half the pages: a 5% hit rate instead of
 steps later. Keep-what-is-there keeps the head of the scan permanently resident.
 Space is freed via the revision invalidation; *that* is the only thing that
 should evict on grounds of content.
+
+**How big that cache may be is the host's choice, not the repository's.**
+`search.vectorCacheMiB` bounds it and `SITEMIND_VECTOR_CACHE_MIB` overrides that
+per host — the same index runs on a laptop and on a server with room to keep all
+of it resident, and on a board with unified memory the budget competes with the
+models on the same GPU. `DEFAULTS` holds 512 MiB for a config that does not
+mention the setting; the shipped `sitemind.config.json` sets 4096, because 512
+keeps a large index at a fraction resident and that costs a full cold scan per
+question. The bound is a ceiling and not a reservation: `mayCache` fills lazily,
+one page at a time, and stops there, so a value above what your index needs
+costs nothing. `0` switches the caching off and not the vector search:
+`mayCache` then refuses every page and each question reads its blocks from
+disk again.
+
+That makes the number a deployment concern as well, and `k8s/deployment.yaml`
+has to follow it: at 800,000 chunks of 1024 dimensions a fully resident float32
+index is 3.05 GiB, so a `limits.memory` below the ceiling plus Node's baseline
+gets the pod OOMKilled exactly as the cache fills — which looks like a crash
+under load and not like a setting. `requests.memory` stays at the floor for a
+small index, which makes the pod Burstable: raise it along once the cache is
+really resident, or the kubelet evicts the pod under node pressure.
 
 **`bumpRevision()` alongside `recordChange()`, and that difference is not a
 detail.** The search worker resets the *whole* cache if `PRAGMA data_version`

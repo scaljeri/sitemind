@@ -138,12 +138,27 @@ spec:
           resources:
             requests:
               cpu: 500m
-              # The search worker keeps the vectors in memory up to
-              # search.vectorCacheMiB (512 by default) — add that to Node's
-              # baseline and the SQLite cache.
+              # The search worker keeps vectors in memory up to
+              # search.vectorCacheMiB: 4096 in the shipped sitemind.config.json,
+              # overridable per host with SITEMIND_VECTOR_CACHE_MIB. That number
+              # is a ceiling, not a reservation: the cache fills lazily, one page
+              # at a time, and stops there. So `requests` follows the index you
+              # actually have and `limits` has to cover the ceiling.
+              #
+              # The request below is the floor for a small index: Node's baseline
+              # plus the SQLite cache, roughly 400 MiB, plus room to grow. Raise
+              # it once the cache is really resident, otherwise the scheduler
+              # places the pod on a node that cannot hold it and the kubelet
+              # evicts it under pressure.
+              #
+              # The limit must stay above the ceiling plus that 400 MiB, or the
+              # pod is OOMKilled the moment the cache fills. For scale: 200,000
+              # pages is about 800,000 chunks, and at 1024 dimensions in float32
+              # that is 3.05 GiB of vectors — which is what the 4096 default is
+              # sized for. Lower both together if your index is smaller.
               memory: 1Gi
             limits:
-              memory: 2Gi
+              memory: 5Gi
       volumes:
         - name: data
           persistentVolumeClaim:
