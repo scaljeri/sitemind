@@ -14,7 +14,8 @@ that powers the website plays no part here, and there is no `ask` tool. See
 
 | Variable | Required | What it does |
 | --- | --- | --- |
-| `SITEMIND_MCP_TOKEN` | yes | Without it the `/mcp` endpoint does not exist. Not set is off, not open. |
+| `SITEMIND_MCP_TOKEN` | yes, unless auth provider `keycloak` | Without it (and without an OAuth provider) the `/mcp` endpoint does not exist. Not set is off, not open. With `auth.provider: "keycloak"`, `/mcp` also takes a user's OAuth access token and serves RFC 9728 metadata; see [AUTH.md](AUTH.md#mcp). |
+| `SITEMIND_MCP_TOKEN_ROLES` | no | Roles of the static token, comma-separated. Without it the static token sees only the sources without `roles`. |
 | `SITEMIND_MCP_PORT` | no | Serve the machine-facing routes on their own port. Unset means they sit on the main port alongside the website. |
 
 Use a different value from `SITEMIND_ACCESS_TOKEN`. That one is the write key

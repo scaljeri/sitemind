@@ -17,8 +17,8 @@ question → embed → BM25 + cosine → RRF → recency → topK → LLM → pa
 ```
 
 The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
-more than `{ "id", "title" }`: where the content comes from is known only to the
-script that pushes it.
+more than `{ "id", "title", "roles"? }`: where the content comes from is known
+only to the script that pushes it; `roles` says who may see it (docs/AUTH.md).
 
 See `README.md` for the configuration and `OLLAMA.md` for the models.
 
@@ -93,9 +93,11 @@ The other files are named after the module they exercise, not after the review
 that found the bug: `store`, `store-write`, `store-writer`, `store-vectors`, `extract-chunk`, `html-depth`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
-`app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
-`upload-script-progress`. A new test goes in the file of its module; a new
-module with tests gets a file of its own.
+`app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app`,
+`upload-script-progress`, `auth` (the pure decisions of `auth.ts`, `session.ts`,
+`oidc.ts` and `authenticator.ts`) and `auth-http` (every endpoint against a local
+identity provider that signs its own tokens — no Keycloak). A new test goes in
+the file of its module; a new module with tests gets a file of its own.
 
 **`src/request.ts` is the request logic without Fastify.** What a `?q=`, a
 `?sources=`, an `Authorization` header and an error mean lives there, pure and
@@ -307,7 +309,8 @@ no `sources` parameter at all, so that a shared link does not freeze today's
 list of sources and a new source is counted in automatically.
 
 **A source is a declaration, not an instruction.** `sources[]` contains nothing
-more than `{ "id", "title" }`. It does not say where the content comes from,
+more than `{ "id", "title" }` plus, optionally, `roles` (who may see it — see
+"Who sees a source" below). It does not say where the content comes from,
 because the app does not fetch anything — that is done by the script that pushes
 to `POST /api/upload/<id>`. Do not put `url`, `path`, `scope`, `maxPages`,
 `include` or `exclude` back in there: `loadConfig` rejects them by name,
@@ -478,9 +481,68 @@ an empty default there — then "forgot to set it" cannot be told apart from
 "deliberately off".
 
 **`SITEMIND_MCP_TOKEN` works the same way, and is deliberately a *different*
-token.** Without it `/mcp` does not exist. MCP only reads; whoever only reads
-should not hold a key that also lets you write into the index. So: two
-variables, and no fallback from one to the other.
+token.** Without it — and without an OAuth provider — `/mcp` does not exist.
+MCP only reads; whoever only reads should not hold a key that also lets you
+write into the index. So: two variables, and no fallback from one to the other.
+With `auth.provider: "keycloak"`, `/mcp` exists without it too, because a
+user's access token is then the credential; it is still never open.
+
+**Who sees a source is decided in the query, and an invisible source is a
+nonexistent one.** `sources[].roles` limits a source to whoever holds one of
+those roles; without `roles` it is visible to everyone, anonymous included.
+`visibleSources()` in `src/auth.ts` turns a principal into the visible set
+(`null` when that is everything, so the cheap query without joins stays the
+common case; an empty set when it is nothing — never `null` then, or nothing
+would mean everything). `effectiveFilter()` intersects it with `?sources=`,
+and that result is the `Set` that goes *into* `store.keywordSearch` and
+`vectorSearch`, like every other source filter. "Everything selected" by a
+restricted visitor is the visible set, never `null`. An id the visitor may not
+see is read as unknown — dropped from `?sources=`, "Unknown source id(s)" in
+MCP, "No page with id" from `sitemind_get_page` — with byte-identical messages,
+because any difference confirms that the source or page exists. Totals in
+`/api/stats`, `/api/status` and the MCP empty-result text add up to the
+visible sources only (`scopeIndexStats`). The question-embedding cache is keyed
+on the question alone, before any filter, and that is fine: it holds a vector,
+not a result. Anything cached *after* filtering must carry the visible set in
+its key. `tests/auth-http.test.mts` checks every endpoint, the prompt the model
+receives included.
+
+**Authorization fails closed, in three places.** `roles` on a source while
+`auth.provider` is `none` is a startup error — nobody logs in then, so "HR
+only" would silently mean "everyone". `auth.provider: "builtin"` is reserved
+and refuses to start ("not implemented yet") rather than run without the
+authentication it names. And a Bearer token that does not verify is a 401
+with `WWW-Authenticate`, never a quiet downgrade to anonymous: a script whose
+token expired would otherwise get the public sources only and conclude the
+others say nothing. No header at all is anonymous; an unreachable identity
+provider is a 503. A browser session that ended is anonymous plus a cleared
+cookie — the login button is the next step there.
+
+**The principal is resolved in `onRequest`, and only on the routes that return
+source data** (`PRINCIPAL_ROUTES` in `auth.ts`). The upload routes and the
+reconnect carry the write token in the same `Authorization` header; reading
+that as a JWT would make every upload a 401. Uploads are out of scope of
+per-source authorization on purpose: whoever holds `SITEMIND_ACCESS_TOKEN`
+writes into any source. A principal is looked up with `principalOf(req)` and
+defaults to anonymous, so a route that forgets the hook fails closed.
+
+**The login keeps no state for anonymous clients and no tokens in the
+browser.** `state`, `nonce` and the PKCE verifier travel in an encrypted
+cookie (`sealLoginState`, `SITEMIND_SESSION_SECRET`), so `/auth/login` costs
+the server nothing. The session is server-side and in memory: a restart logs
+everybody out. The only state-changing route a cookie authenticates is
+`POST /auth/logout`, behind an `x-csrf-token` header; keep it that way, or give
+the next one the same check. `returnTo` goes through `safeReturnTo()`. The
+permissions of an `/api/ask` stream are fixed at its start; a token that
+expires halfway does not cut it off.
+
+**Tokens: asymmetric algorithms only, and `aud` or `azp`.** `jose` verifies
+against the realm's JWKS with `RS256`/`ES256`/`PS256` (Keycloak signs refresh
+tokens with HS512; an `HS*` entry would accept symmetric forgeries). A token is
+for SiteMind when `aud` contains the audience (default the client id) *or*
+`azp` is the client id, and `typ` is `Bearer` when present — an ID token has
+the right audience and must still be refused. `jose` is the one dependency this
+added; no OIDC client library.
 
 **MCP delivers chunks, not an answer.** `src/mcp.ts` has three tools —
 `sitemind_search_passages`,

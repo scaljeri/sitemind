@@ -1,0 +1,10 @@
+[
+  {
+    "id": "deploy",
+    "url": "https://intranet.example.test/eng/deploy",
+    "title": "Deploying to production",
+    "format": "markdown",
+    "lastUpdated": "2026-09-20",
+    "body": "## Deploying {#deploy}\n\nDeploys run from the main branch through the pipeline. Nobody deploys while on leave.\n\n## Rollback {#rollback}\n\nRoll back with the previous image tag; the runbook names the command."
+  }
+]

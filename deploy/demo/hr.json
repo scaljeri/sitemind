@@ -1,0 +1,10 @@
+[
+  {
+    "id": "salary-bands",
+    "url": "https://intranet.example.test/hr/salary-bands",
+    "title": "Salary bands 2026",
+    "format": "markdown",
+    "lastUpdated": "2026-08-15",
+    "body": "## Salary bands {#bands}\n\nConfidential. The leave allowance and the salary bands for 2026 are reviewed every September by HR.\n\n## Sick leave {#sick}\n\nSick leave is reported to HR on the first day."
+  }
+]

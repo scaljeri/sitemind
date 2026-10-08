@@ -1,0 +1,76 @@
+# A local SiteMind with Keycloak login and per-source roles. See docs/AUTH.md.
+#
+#   docker compose up --build
+#   node scripts/upload.js --url http://localhost:4173 --token demo-upload-token \
+#     --source handbook deploy/demo/handbook.json   # likewise hr and engineering
+#
+# Then open http://localhost:4173 and log in as alice/alice (role hr),
+# bob/bob (role engineering) or carol/carol (no roles). Keycloak's admin
+# console is http://localhost:8080 (admin/admin).
+#
+# Demo secrets only. Every value below that says "demo" must be replaced
+# before this runs anywhere but your own machine.
+#
+# The two URLs of one realm. The browser reaches Keycloak at localhost:8080;
+# the sitemind container cannot (localhost is itself there) and uses
+# keycloak:8080. The issuer — the `iss` in every token — must be one fixed
+# value for both, so Keycloak is told its public URL (KC_HOSTNAME) and to
+# answer requests that come in over the internal network with internal
+# backchannel URLs (KC_HOSTNAME_BACKCHANNEL_DYNAMIC). SiteMind fetches the
+# discovery document from `auth.keycloak.backchannelUrl` and still checks
+# `iss` against `auth.keycloak.issuer`.
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/keycloak/sitemind-realm.json:/opt/keycloak/data/import/sitemind-realm.json:ro
+    # No curl in the image: bash's /dev/tcp against the management port.
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  sitemind:
+    build: .
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    ports:
+      - "4173:4173"
+    environment:
+      SITEMIND_CONFIG: ${SITEMIND_CONFIG:-/app/deploy/sitemind.compose.json}
+      SITEMIND_SESSION_SECRET: demo-session-secret-change-me-0123456789
+      SITEMIND_KEYCLOAK_CLIENT_SECRET: sitemind-demo-secret
+      SITEMIND_ACCESS_TOKEN: demo-upload-token
+      SITEMIND_MCP_TOKEN: demo-mcp-token
+    # The chat model runs on the host (Ollama on 11434) unless you point
+    # SITEMIND_CHAT_HOST elsewhere. Without one, login, search and the
+    # source filter work; answers say the model server is offline.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - sitemind-data:/data
+      - ./deploy:/app/deploy:ro
+    # A shutdown with an upload in flight may take up to 40 s; see Dockerfile.
+    stop_grace_period: 45s
+
+  # Optional vector search: `docker compose --profile embed up` together with
+  # SITEMIND_CONFIG=/app/deploy/sitemind.compose-embed.json. The image is
+  # large (~9 GB, the model is baked in); see embedding/README.md.
+  sitemind-embed:
+    profiles: ["embed"]
+    build: ./embedding
+
+volumes:
+  sitemind-data:
