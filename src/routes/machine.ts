@@ -3,6 +3,7 @@ import { announcedBytes, authorized, machineGuard, mayAdmit, routePath } from '.
 import type { AppContext } from './context.js';
 import { busyEstimator, registerUploadRoutes } from './upload.js';
 import { registerMcpRoute } from './mcp.js';
+import { registerProtectedResource, sendRefusal } from './auth.js';
 
 /**
  * Everything that requires a token and is called by a script or an agent.
@@ -39,7 +40,7 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
      */
     const MAX_INFLIGHT_BYTES = cfg.server.maxUploadBytes * (cfg.server.uploadConcurrency + 1);
     let inflightBytes = 0;
-    const tokens = { upload: ctx.accessToken, mcp: ctx.mcpToken };
+    const tokens = { upload: ctx.accessToken };
     /** One estimate for both 429s on this side; see `retryAfterSeconds`. */
     const busy = busyEstimator(cfg.server.maxQueuedRequests, cfg.server.uploadConcurrency);
 
@@ -64,7 +65,13 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
     scope.addHook('onRequest', async (req, reply) => {
       const guard = machineGuard(routePath(req));
       if (!guard) return;
-      if (!authorized(req.headers.authorization, tokens[guard])) {
+      if (guard === 'mcp') {
+        // The static MCP token, or an OAuth access token when a provider is
+        // configured; the principal decides which sources the tools see.
+        const outcome = await ctx.auth.authenticator.forMcp(req.headers);
+        if (!outcome.ok) return sendRefusal(reply, outcome);
+        ctx.auth.outcomes.set(req, outcome);
+      } else if (!authorized(req.headers.authorization, tokens[guard])) {
         return reply.code(401).send({ error: 'Invalid token.' });
       }
       if (req.method !== 'POST') return;
@@ -86,6 +93,18 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
     const withBody = { bodyLimit: cfg.server.maxUploadBytes };
 
     if (ctx.accessToken) registerUploadRoutes(scope, ctx, withBody, busy);
-    if (ctx.mcpToken) registerMcpRoute(scope, ctx, withBody);
+    if (mcpEnabled(ctx)) {
+      registerMcpRoute(scope, ctx, withBody);
+      registerProtectedResource(scope, ctx.auth, cfg);
+    }
   };
+}
+
+/**
+ * Does `/mcp` exist? With the static token, as before; and with an OAuth
+ * provider, because then a user's access token is the credential. Never
+ * open: without either there is nothing that could authenticate a call.
+ */
+export function mcpEnabled(ctx: Pick<AppContext, 'mcpToken' | 'cfg'>): boolean {
+  return Boolean(ctx.mcpToken) || ctx.cfg.auth.provider === 'keycloak';
 }

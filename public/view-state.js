@@ -270,3 +270,47 @@ export function reconnectOutcome(status) {
   if (status === 401 || status === 403) return 'status';
   return status >= 200 && status < 300 ? 'render' : 'error';
 }
+
+/**
+ * What the header shows about logging in, from `auth` in `/api/config`.
+ *
+ * Nothing at all under provider `none` (or an older server without the
+ * field): a login button that leads nowhere is worse than none. The "log in
+ * to see more" hint only for an anonymous visitor, and only when the server
+ * says something is hidden — it never says what or how much.
+ */
+export function accountView(auth) {
+  if (!auth || auth.provider === 'none') {
+    return { show: false, loggedIn: false, name: '', hint: false };
+  }
+  const loggedIn = Boolean(auth.user);
+  return {
+    show: true,
+    loggedIn,
+    name: loggedIn ? String(auth.user.name ?? '') : '',
+    hint: !loggedIn && Boolean(auth.hiddenSources),
+  };
+}
+
+/**
+ * The login link: back to exactly this page afterwards, question, sources and
+ * language included. The server accepts only a local path (`safeReturnTo`),
+ * so this is a convenience and not a trust boundary.
+ */
+export function loginHref({ pathname, search, hash }) {
+  const back = `${pathname}${withoutLoginFlag(search)}${hash ?? ''}`;
+  return `/auth/login?returnTo=${encodeURIComponent(back)}`;
+}
+
+/** Did the callback send us back with `?login=failed`? */
+export function loginFailed(search) {
+  return new URLSearchParams(search).get('login') === 'failed';
+}
+
+/** `search` without the `login` flag, so a reload does not show the message again. */
+export function withoutLoginFlag(search) {
+  const params = new URLSearchParams(search);
+  params.delete('login');
+  const rest = params.toString();
+  return rest ? `?${rest}` : '';
+}

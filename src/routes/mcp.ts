@@ -3,11 +3,12 @@ import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { createMcpServer } from '../mcp.js';
 import { clientAbort } from '../sse.js';
 import type { AppContext } from './context.js';
+import { visibleFor } from './auth.js';
 
 /**
  * `POST /mcp`, registered on the `scope` of `machineRoutes` — only when there
- * is a read token. The token is checked in that scope's `onRequest` hook, ahead
- * of the body.
+ * is a read token or an OAuth provider (`mcpEnabled`). The credential is
+ * checked in that scope's `onRequest` hook, ahead of the body.
  */
 export function registerMcpRoute(
   scope: FastifyInstance,
@@ -26,7 +27,9 @@ export function registerMcpRoute(
     // beside a slow `search` killed the search: no response was ever written
     // and the client hung until its own timeout.
     const abort = clientAbort(req, reply);
-    const mcp = createMcpServer({ cfg, store, searchWorker, questions, signal: abort.signal });
+    // The visible sources of whoever holds this token, fixed for the request.
+    const visible = visibleFor(cfg, ctx.auth, req);
+    const mcp = createMcpServer({ cfg, store, searchWorker, questions, signal: abort.signal, visible });
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.raw.on('close', () => void transport.close());
     await mcp.connect(transport);

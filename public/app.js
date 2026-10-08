@@ -2,7 +2,7 @@ import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from
 import {
   checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
   parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
-  stripCodeFence,
+  stripCodeFence, accountView, loginHref, loginFailed, withoutLoginFlag,
 } from './view-state.js';
 import { patchChildren } from './dom-patch.js';
 import { renderMarkdown } from './markdown.js';
@@ -45,6 +45,8 @@ const els = {
 };
 
 const state = {
+  /** The CSRF value for `POST /auth/logout`, from `/api/config`. */
+  csrf: null,
   raw: '',
   /**
    * The citations under the answer that is on screen right now. Called
@@ -1148,6 +1150,55 @@ els.sourcepickMenu?.addEventListener('change', (event) => {
   }
 });
 
+/* ---------------- account ---------------- */
+
+/**
+ * The login state in the header and the "log in to see more" hint. The
+ * decisions are `accountView` in view-state.js; this is only the DOM.
+ */
+function renderAccount(auth) {
+  const view = accountView(auth);
+  state.csrf = auth?.csrf ?? null;
+  const box = $('[data-field="account"]');
+  if (box) box.hidden = !view.show;
+  for (const el of field('account-name')) {
+    el.textContent = view.name;
+    el.hidden = !view.loggedIn || !view.name;
+  }
+  for (const el of field('login')) el.hidden = !view.show || view.loggedIn;
+  const logout = $('[data-action="logout"]');
+  if (logout) logout.hidden = !view.loggedIn;
+  for (const el of field('login-hint')) el.hidden = !view.hint;
+}
+
+// The login link carries the current page as `returnTo`, read at the moment
+// of the click: the question may have changed since the header was drawn.
+$('[data-field="login"]')?.addEventListener('click', (event) => {
+  event.currentTarget.href = loginHref(location);
+});
+
+// POST with the CSRF value from `/api/config`; the server ends the session
+// and names where to go — Keycloak's logout, so the SSO session ends too.
+$('[data-action="logout"]')?.addEventListener('click', async () => {
+  try {
+    const res = await fetch('/auth/logout', {
+      method: 'POST',
+      headers: state.csrf ? { 'x-csrf-token': state.csrf } : {},
+    });
+    const body = await readJson(res);
+    location.assign(body.redirect || '/');
+  } catch {
+    showError({ code: 'error.csrf', message: translate('error.csrf') });
+  }
+});
+
+// Back from a failed login: say so once, and take the flag out of the URL so
+// a reload or a shared link does not repeat it.
+if (loginFailed(location.search)) {
+  for (const el of field('login-failed')) el.hidden = false;
+  history.replaceState(history.state, '', `${location.pathname}${withoutLoginFlag(location.search)}${location.hash}`);
+}
+
 /* ---------------- start ---------------- */
 
 // The source choice from the URL must come before `route()`: `ask()` reads it,
@@ -1193,6 +1244,7 @@ try {
     list?.append(li);
   }
   renderSourcePick(config.sources);
+  renderAccount(config.auth);
 } catch {
   const meta = $('[data-field="home-meta"]');
   if (meta) meta.textContent = translate('server.quiet');

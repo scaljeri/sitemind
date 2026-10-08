@@ -402,3 +402,32 @@ checkedTest('SITEMIND_VECTOR_CACHE_MIB overrides the config, and refuses nonsens
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * `auth` goes through `loadConfig` like every other section: a known
+ * top-level key, `builtin` refused at load time rather than at the first
+ * request, and `roles` under provider `none` refused before anything opens.
+ */
+checkedTest('auth section in the config file', async (check) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-auth-config-'));
+  const cfgPath = join(dir, 'config.json');
+  const load = async (raw: Record<string, unknown>): Promise<AppConfig | string> => {
+    writeFileSync(cfgPath, JSON.stringify(raw));
+    try { return await loadConfig(cfgPath); } catch (err) { return (err as Error).message; }
+  };
+  try {
+    const plain = await load({ sources: [{ id: 'a', title: 'A' }] });
+    check('no auth section loads as provider none', typeof plain !== 'string' && plain.auth.provider === 'none', JSON.stringify(plain));
+    const builtin = await load({ sources: [{ id: 'a', title: 'A' }], auth: { provider: 'builtin' } });
+    check('builtin refuses to load', typeof builtin === 'string' && builtin.includes('not implemented yet'), String(builtin));
+    const roles = await load({ sources: [{ id: 'hr', title: 'HR', roles: ['hr'] }] });
+    check('roles without a provider refuse to load', typeof roles === 'string' && roles.includes('visible to everyone'), String(roles));
+    const kc = await load({
+      sources: [{ id: 'hr', title: 'HR', roles: ['hr'] }],
+      auth: { provider: 'keycloak', keycloak: { issuer: 'http://localhost:8080/realms/sitemind', clientId: 'sitemind', publicUrl: 'http://localhost:4173' } },
+    });
+    check('keycloak with roles loads', typeof kc !== 'string' && kc.sources[0]!.roles![0] === 'hr', String(kc));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

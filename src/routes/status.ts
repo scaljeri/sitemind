@@ -4,23 +4,50 @@ import { DEFAULT_MODE } from '../answer.js';
 import { modelInfo } from '../provider.js';
 import { authorized, livenessVerdict } from '../request.js';
 import type { AppContext } from './context.js';
+import { authSummary, scopeIndexStats, scopeSourceRows } from '../auth.js';
+import { principalOf, sessionOf, visibleFor } from './auth.js';
 
 /** Config, statistics, status and the manual reconnect: the site's own reads. */
 export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
   const { cfg, store, searchWorker, connection } = ctx;
+  let statsCache: { at: number; value: Awaited<ReturnType<Store['detailedStats']>> } | null = null;
+  /**
+   * `detailedStats()`, cached. The statistics page asks with 5 s; the status
+   * poll only for a visitor who cannot see every source (the chunk total
+   * must then add up to the visible sources alone), and accepts 30 s — it
+   * is polled every 15 s by every open tab, and this is the scan over the
+   * chunks that `stats()` deliberately avoids. Under provider `none` the
+   * poll never calls it.
+   */
+  const detailed = (maxAgeMs: number) => {
+    if (!statsCache || Date.now() - statsCache.at > maxAgeMs) {
+      statsCache = { at: Date.now(), value: store.detailedStats() };
+    }
+    return statsCache.value;
+  };
+
   return async (app) => {
-    app.get('/api/config', async () => ({
-      title: cfg.title,
-      subtitle: cfg.subtitle,
-      // From the config, so including a source that has nothing in it yet. If
-      // this list came from `pages`, exactly the source you push to first would be
-      // missing — and then you could not choose it in the UI either.
-      sources: store.stats().sources,
-      // The UI may show that searching happens without vectors; otherwise a thin
-      // answer looks like a model problem while it is the search half that is missing.
-      ...modelInfo(cfg),
-      defaultMode: DEFAULT_MODE,
-    }));
+    app.get('/api/config', async (req) => {
+      const visible = visibleFor(cfg, ctx.auth, req);
+      const session = sessionOf(ctx.auth, req);
+      return {
+        title: cfg.title,
+        subtitle: cfg.subtitle,
+        // From the config, so including a source that has nothing in it yet. If
+        // this list came from `pages`, exactly the source you push to first would be
+        // missing — and then you could not choose it in the UI either. Only the
+        // visible ones: the picker must not name a source the visitor may not see.
+        sources: scopeIndexStats(store.stats(), visible, () => []).sources,
+        // The UI may show that searching happens without vectors; otherwise a thin
+        // answer looks like a model problem while it is the search half that is missing.
+        ...modelInfo(cfg),
+        defaultMode: DEFAULT_MODE,
+        // Login state for the header. The CSRF value of `POST /auth/logout`
+        // rides along: this response is same-origin only (no CORS), so a page
+        // elsewhere cannot read it.
+        auth: { ...authSummary(cfg.auth.provider, principalOf(ctx.auth, req), cfg.sources, visible), csrf: session?.csrf ?? null },
+      };
+    });
 
     /**
      * What is in the index, per source. Its own endpoint and not an extension of
@@ -40,20 +67,18 @@ export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
      * Plus a short cache: the numbers only move on an upload, and an open stats
      * page with refresh should not cost a scan every time.
      */
-    let statsCache: { at: number; value: Awaited<ReturnType<Store['detailedStats']>> } | null = null;
-    app.get('/api/stats', async () => {
-      if (!statsCache || Date.now() - statsCache.at > 5_000) {
-        statsCache = { at: Date.now(), value: store.detailedStats() };
-      }
+    app.get('/api/stats', async (req) => {
+      const rows = detailed(5_000);
+      const visible = visibleFor(cfg, ctx.auth, req);
       return {
-        index: store.stats(),
-        sources: statsCache.value,
+        index: scopeIndexStats(store.stats(), visible, () => rows),
+        sources: scopeSourceRows(rows, visible),
         ...modelInfo(cfg),
       };
     });
 
-    app.get('/api/status', async () => ({
-      index: store.stats(),
+    app.get('/api/status', async (req) => ({
+      index: scopeIndexStats(store.stats(), visibleFor(cfg, ctx.auth, req), () => detailed(30_000)),
       ollama: connection.status,
       // Search can be broken while the index and the model are fine: the worker
       // runs separately and can OOM. Without this field the status bar stayed

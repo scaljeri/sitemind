@@ -15,7 +15,7 @@ import {
 import {
   allSelected, checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
   MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref,
-  shouldPollStatus, sourcePickLabel, stripCodeFence,
+  shouldPollStatus, sourcePickLabel, stripCodeFence, accountView, loginHref, loginFailed, withoutLoginFlag,
 } from '../public/view-state.js';
 import { renderMarkdown } from '../public/markdown.js';
 import { DEFAULT_LANGUAGE, browserLanguage, isLanguage } from '../public/i18n.js';
@@ -425,5 +425,29 @@ test('Unit — frontend', async (t) => {
     assert.equal(renderMarkdown('![i](https://x "t") and [l](http://y)', 0),
       '<p><em>i</em> and <a href="http://y" target="_blank" rel="noopener">l</a></p>');
     assert.equal(renderMarkdown('[a] (http://x) [b](ftp://y)', 0), '<p>[a] (http://x) [b](ftp://y)</p>');
+  });
+
+  await t.test('accountView: no login control at all under provider none or an older server', () => {
+    assert.deepEqual(accountView(undefined), { show: false, loggedIn: false, name: '', hint: false });
+    assert.deepEqual(accountView({ provider: 'none', user: null, hiddenSources: false }), { show: false, loggedIn: false, name: '', hint: false });
+  });
+
+  await t.test('accountView: the "log in to see more" hint only for an anonymous visitor with something hidden', () => {
+    assert.deepEqual(accountView({ provider: 'keycloak', user: null, hiddenSources: true }), { show: true, loggedIn: false, name: '', hint: true });
+    assert.deepEqual(accountView({ provider: 'keycloak', user: null, hiddenSources: false }), { show: true, loggedIn: false, name: '', hint: false });
+    assert.deepEqual(accountView({ provider: 'keycloak', user: { name: 'Alice' }, hiddenSources: true }), { show: true, loggedIn: true, name: 'Alice', hint: false });
+  });
+
+  await t.test('loginHref: back to the same question afterwards, without a stale login flag', () => {
+    const href = loginHref({ pathname: '/', search: '?q=leave&lang=nl&login=failed', hash: '#stats' });
+    assert.equal(href, `/auth/login?returnTo=${encodeURIComponent('/?q=leave&lang=nl#stats')}`);
+    assert.equal(loginHref({ pathname: '/', search: '', hash: '' }), '/auth/login?returnTo=%2F');
+  });
+
+  await t.test('loginFailed and withoutLoginFlag: the failure is shown once and leaves the URL', () => {
+    assert(loginFailed('?login=failed'));
+    assert(!loginFailed('?q=login'));
+    assert.equal(withoutLoginFlag('?login=failed'), '');
+    assert.equal(withoutLoginFlag('?q=a&login=failed&lang=de'), '?q=a&lang=de');
   });
 });

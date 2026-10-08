@@ -376,6 +376,31 @@ body[data-busy='true'] .page-body:empty::before {
 
 .home-subtitle { color: var(--text-muted); margin: 0 0 28px; }
 .home-meta { color: var(--text-muted); font-size: 13px; margin: 18px 0 0; min-height: 1.2em; }
+.home-hint { color: var(--text-muted); font-size: 13px; margin: 8px 0 0; }
+
+/* Login state in the header. The name truncates; the buttons never do. */
+.account { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.account-name {
+  font-size: 13px;
+  color: var(--text-muted);
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-button {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  text-decoration: none;
+  white-space: nowrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.account-button:hover { border-color: var(--accent); color: var(--accent); }
 
 .sources-list {
   list-style: none;
