@@ -216,7 +216,11 @@ export function safeReturnTo(raw: unknown): string {
   try {
     const url = new URL(raw, 'http://sitemind.invalid');
     if (url.origin !== 'http://sitemind.invalid') return '/';
-    return url.pathname + url.search + url.hash;
+    const out = url.pathname + url.search + url.hash;
+    // Check the *normalised* path as well: `/..//evil.example` passes the
+    // checks above and collapses into `//evil.example`, protocol-relative to
+    // another host — an open redirect from the login callback.
+    return out.startsWith('//') || out.startsWith('/\\') ? '/' : out;
   } catch {
     return '/';
   }

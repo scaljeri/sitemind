@@ -166,6 +166,12 @@ test('Auth — returnTo is never an open redirect', async (t) => {
     ['/#stats', '/#stats'],
     ['//evil.example/x', '/'],
     ['/\\evil.example', '/'],
+    // Normalisation collapses `..` into a leading `//`: an open redirect from
+    // the login callback before the normalised path was checked too.
+    ['/..//evil.example/path', '/'],
+    ['/%2e%2e//evil.example', '/'],
+    ['/a/../..//evil.example', '/'],
+    ['/a/../b', '/b'],
     ['https://evil.example/', '/'],
     ['javascript:alert(1)', '/'],
     ['/ok\r\nSet-Cookie: x=1', '/'],

@@ -356,6 +356,23 @@ test('Auth over HTTP', async (t) => {
       }
     });
 
+    await t.test('a cross-site logout POST without the cookie does not clear the browser session', async () => {
+      // SameSite=Lax keeps the cookie off a cross-site form POST, but the
+      // clearing Set-Cookie in the reply was still applied: any page could
+      // log a visitor out. Without a cookie there is nothing to clear.
+      const bare = await app.inject({ method: 'POST', url: '/auth/logout' });
+      assert.equal(bare.statusCode, 200);
+      assert.equal(bare.headers['set-cookie'], undefined);
+      // A forged CSRF value with a live session neither ends nor clears it.
+      const { cookie } = await login(bob);
+      const forged = await app.inject({ method: 'POST', url: '/auth/logout', headers: { cookie: cookie! } });
+      assert.equal(forged.statusCode, 403);
+      assert.equal(forged.headers['set-cookie'], undefined);
+      // A stale cookie (unknown session) is cleared: only same-site can send it.
+      const stale = await app.inject({ method: 'POST', url: '/auth/logout', headers: { cookie: 'sitemind_session=gone' } });
+      assert.match(String(stale.headers['set-cookie']), /sitemind_session=; .*Max-Age=0/);
+    });
+
     await t.test('logout needs the CSRF value, ends the session and goes through Keycloak', async () => {
       const { cookie } = await login(bob);
       const csrf = (await app.inject({ url: '/api/config', headers: { cookie: cookie! } })).json().auth.csrf;

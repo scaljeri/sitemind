@@ -194,12 +194,23 @@ export function authRoutes(auth: AuthRuntime): FastifyPluginAsync {
      * off a cross-site POST; the header is the second lock.
      */
     app.post('/auth/logout', async (req, reply) => {
-      const session = sessions.get(readCookie(req.headers.cookie, SESSION_COOKIE));
-      reply.header('set-cookie', clearCookie(SESSION_COOKIE, '/', secureCookies));
-      if (!session) return { redirect: '/' };
+      const cookie = readCookie(req.headers.cookie, SESSION_COOKIE);
+      // No cookie at all: nothing to clear. Answering with a clearing
+      // Set-Cookie anyway let any cross-site form POST wipe the visitor's
+      // cookie — SameSite=Lax keeps the cookie off that request, so the
+      // server never saw a session, but the browser still applied the reply.
+      if (!cookie) return { redirect: '/' };
+      const session = sessions.get(cookie);
+      if (!session) {
+        // A stale cookie (expired, or the app restarted): clear it. Only a
+        // same-site request can carry it, so this is not forceable.
+        reply.header('set-cookie', clearCookie(SESSION_COOKIE, '/', secureCookies));
+        return { redirect: '/' };
+      }
       if (!sameSecret(req.headers['x-csrf-token'], session.csrf)) {
         return reply.code(403).send({ message: 'The logout request is missing its CSRF token.', code: 'error.csrf' });
       }
+      reply.header('set-cookie', clearCookie(SESSION_COOKIE, '/', secureCookies));
       sessions.delete(session.id);
       return { redirect: await oidc.endSessionUrl(session.idToken) };
     });
