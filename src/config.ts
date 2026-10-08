@@ -2,6 +2,20 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 /**
+ * The id of the built-in help source: SiteMind's own documentation, shipped in
+ * `help/*.md` and indexed by the app itself at startup (see `src/help.ts`).
+ * Reserved, so a configured source cannot take it: the two would share their
+ * pages, and the startup indexing would delete whatever was uploaded there
+ * that is not one of the shipped files.
+ *
+ * Here and not in `help.ts`: `readSources` needs it, and this module must not
+ * pull the ingest path in along with it.
+ */
+export const HELP_SOURCE_ID = 'sitemind-help';
+/** The label on a citation that comes from the help source. */
+export const HELP_SOURCE_TITLE = 'SiteMind help';
+
+/**
  * A declared source. That is all it is: the app no longer fetches anything
  * itself, it receives. What ends up in a source is decided by the script that
  * uploads to `POST /api/upload/:source` — an export from Jira, from Confluence,
@@ -249,6 +263,12 @@ export interface AppConfig {
   answerLanguage: string;
   dbPath: string;
   auth: AuthConfig;
+  /**
+   * Index the shipped help (`help/*.md`) as the hidden, always-searched source
+   * `sitemind-help`. `false` leaves it out, and the next startup removes its
+   * pages — the same rule as a source taken out of `sources[]`.
+   */
+  help: boolean;
 }
 
 /**
@@ -269,7 +289,7 @@ export function readEnv(name: string): string | undefined {
   return undefined;
 }
 
-const DEFAULTS: Omit<AppConfig, 'sources' | 'embed' | 'auth'> & { embed: EmbedEndpoint } = {
+const DEFAULTS: Omit<AppConfig, 'sources' | 'embed' | 'auth' | 'help'> & { embed: EmbedEndpoint } = {
   title: 'SiteMind',
   subtitle: 'Your site thinks along with you',
   chat: {
@@ -472,6 +492,15 @@ export function readSources(sourcesRaw: readonly unknown[]): Source[] {
       );
     }
     seenIds.set(id, i);
+    // Reserved for the built-in help. Sharing it would put uploaded pages and
+    // the shipped help under one id, and the startup indexing removes every
+    // page of that source that is not a shipped file.
+    if (id === HELP_SOURCE_ID) {
+      throw new Error(
+        `sources[${i}].id "${id}" is reserved for SiteMind's built-in help; choose another id. ` +
+          `The help itself is switched with the top-level "help" key.`,
+      );
+    }
 
     // Required, unlike before. There is nothing left to fall back on: the app
     // no longer crawls and therefore never sees a page title that could serve
@@ -728,7 +757,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   // path instead of on the volume. After the three name-specific checks above,
   // so that those keep their own, better message.
   const TOP_LEVEL = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
-    'search', 'server', 'answerLanguage', 'dbPath', 'auth'];
+    'search', 'server', 'answerLanguage', 'dbPath', 'auth', 'help'];
   const unknownTop = Object.keys(raw).filter((k) => !TOP_LEVEL.includes(k));
   if (unknownTop.length) {
     throw new Error(
@@ -871,7 +900,34 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     // mistake is still in the file, and it comes back the day the variable goes.
     dbPath: dbPathEnv?.trim() ?? readText(raw, 'dbPath', DEFAULTS.dbPath, abs, true),
     auth,
+    help: readHelpFlag(raw.help, abs),
   };
+}
+
+/**
+ * Every source the store has to know a title for: the configured ones, plus
+ * the built-in help when it is on — marked `hidden`, so it gets a label on its
+ * citations but no row in the picker, the statistics or their totals. Used by
+ * the main store *and* the search worker's: a citation from the worker with
+ * the bare id `sitemind-help` as its label is what this prevents.
+ */
+export function declaredSources(cfg: Pick<AppConfig, 'sources' | 'help'>): { id: string; title: string; hidden?: boolean }[] {
+  const sources: { id: string; title: string; hidden?: boolean }[] = cfg.sources.map(({ id, title }) => ({ id, title }));
+  if (cfg.help) sources.push({ id: HELP_SOURCE_ID, title: HELP_SOURCE_TITLE, hidden: true });
+  return sources;
+}
+
+/**
+ * The top-level `help` switch: absent means on. Anything but a boolean is an
+ * error — `"help": "false"` is a non-empty string, and read as truthy it
+ * would keep the help on while the file says off.
+ */
+export function readHelpFlag(raw: unknown, source: string): boolean {
+  if (raw === undefined) return true;
+  if (typeof raw !== 'boolean') {
+    throw new Error(`"help" in ${source} must be true or false (got: ${JSON.stringify(raw)}).`);
+  }
+  return raw;
 }
 
 /**

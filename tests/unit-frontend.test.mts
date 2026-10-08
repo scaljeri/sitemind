@@ -15,9 +15,10 @@ import {
 import {
   allSelected, checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
   MIN_RENDER_INTERVAL_MS, parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref,
-  shouldPollStatus, sourcePickLabel, stripCodeFence, accountView, loginHref, loginFailed, withoutLoginFlag,
+  shouldPollStatus, showSourceOrigin, sourcePickLabel, stripCodeFence, accountView, loginHref, loginFailed, withoutLoginFlag,
 } from '../public/view-state.js';
 import { renderMarkdown } from '../public/markdown.js';
+import { groupByPage } from '../public/citations.js';
 import { DEFAULT_LANGUAGE, browserLanguage, isLanguage } from '../public/i18n.js';
 
 test('Unit — frontend', async (t) => {
@@ -276,6 +277,28 @@ test('Unit — frontend', async (t) => {
     // A missing url does not come from here — `groupByPage` always delivers one
     // — and is returned untouched instead of as '#'.
     assert.equal(safeSourceHref(undefined), undefined);
+  });
+
+  await t.test('safeSourceHref: the built-in help links to /help/<name> on this origin', () => {
+    // The server does not know its public origin, so the help's address is a
+    // scheme of its own and the browser makes the link.
+    assert.equal(safeSourceHref('sitemind:help/sitemind'), '/help/sitemind');
+    assert.equal(safeSourceHref('sitemind:help/keycloak#roles-or-groups'), '/help/keycloak#roles-or-groups');
+    // Anything that is not a plain help name is left to the ordinary check.
+    assert.equal(safeSourceHref('sitemind:help/../admin'), 'sitemind:help/../admin');
+    assert.notEqual(safeSourceHref('sitemind:help//evil.test'), '//evil.test');
+    assert.notEqual(safeSourceHref('sitemind:help/x y'), '/help/x y');
+  });
+
+  await t.test('showSourceOrigin: the help is named even when only one source is configured', () => {
+    assert.equal(showSourceOrigin('a', ['a']), false, 'one source: every row would say the same');
+    assert.equal(showSourceOrigin('sitemind-help', ['a']), true, 'a help row would pass for a page of the site');
+    assert.equal(showSourceOrigin('a', ['a', 'b']), true);
+    assert.equal(showSourceOrigin('', ['a']), false);
+    assert.equal(showSourceOrigin('sitemind-help', undefined), false, 'no config yet: nothing to compare with');
+    // groupByPage carries the id along, or app.js cannot decide.
+    const [page] = groupByPage([{ n: 1, pageId: 4, url: 'sitemind:help/sitemind', source: 'SiteMind help', sourceId: 'sitemind-help' }]);
+    assert.equal(page.sourceId, 'sitemind-help');
   });
 
   await t.test('stripCodeFence: removes the fence that models put around it anyway', () => {

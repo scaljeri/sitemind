@@ -14,7 +14,7 @@
  * tells an anonymous visitor that an "hr" source exists and how many pages it
  * holds.
  */
-import type { Source } from './config.js';
+import { HELP_SOURCE_ID, type Source } from './config.js';
 
 /** Who a request is from. `roles` is what source visibility is decided on. */
 export interface Principal {
@@ -73,6 +73,30 @@ export function effectiveFilter(
   if (visible === null) return requested;
   if (requested === null) return new Set(visible);
   return new Set([...requested].filter((id) => visible.has(id)));
+}
+
+/**
+ * The filter that goes into the search query, with the built-in help added.
+ *
+ * The help has no roles and no row in the picker, so neither the visible set
+ * nor `?sources=` can name it; it is added here, after both, so a subset
+ * selection, a restricted visitor and an anonymous one all keep it. `null`
+ * stays `null`: "no filter" already includes it. With `help` off nothing is
+ * added — its pages are gone by then anyway, and an id nobody can search
+ * should not ride along.
+ *
+ * Only for the search itself. "Everything selected = no `sources` parameter"
+ * is decided before this, on the configured sources alone, so the help can
+ * never make a selection look partial.
+ */
+export function withHelpSource(filter: Set<string> | null, help: boolean): Set<string> | null {
+  if (filter === null || !help) return filter;
+  return new Set([...filter, HELP_SOURCE_ID]);
+}
+
+/** `canSee`, with the built-in help readable by everyone (`sitemind_get_page`). */
+export function canRead(visible: ReadonlySet<string> | null, sourceId: string, help: boolean): boolean {
+  return canSee(visible, sourceId) || (help && sourceId === HELP_SOURCE_ID);
 }
 
 /** The ids of the sources this principal may see, in config order. */

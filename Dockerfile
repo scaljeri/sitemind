@@ -71,6 +71,9 @@ COPY src ./src
 COPY scripts ./scripts
 COPY public ./public
 COPY skills ./skills
+# The built-in help source: the app indexes these files itself at startup (see
+# src/help.ts). `*.md` in .dockerignore only matches the root, so these stay.
+COPY help ./help
 COPY sitemind.config.json ./
 
 # Empty, and owned by the sitemind user. Mount your volume over it; without a

@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import type { AppConfig } from './config.js';
+import { declaredSources, HELP_SOURCE_ID, type AppConfig } from './config.js';
 import { Store } from './store.js';
 import { indexFingerprint } from './ingest.js';
 import { SearchWorker } from './search-worker-client.js';
@@ -16,6 +16,8 @@ import { statusRoutes } from './routes/status.js';
 import { askRoutes } from './routes/ask.js';
 import { warmExtractPool } from './extract-pool.js';
 import { authRoutes, buildAuthRuntime, principalHook, type AuthEnv } from './routes/auth.js';
+import { helpRoutes } from './routes/help.js';
+import { HELP_DIR, startHelpIndexing } from './help.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -61,7 +63,10 @@ export async function createApp(
    * app instead of running it half-configured.
    */
   authEnv: AuthEnv = {},
+  /** Where the shipped help is read from; a test points it at a directory of its own. */
+  options: { helpDir?: string } = {},
 ) {
+  const helpDir = options.helpDir ?? HELP_DIR;
   const auth = buildAuthRuntime(cfg, authEnv, mcpToken?.trim() || null);
   // Without a vector cache budget: this store does no `loadVectors`, that is
   // the work of the search worker. If it were here, it would look as if the app
@@ -76,16 +81,21 @@ export async function createApp(
   if (accessToken) warmExtractPool();
   // Again on every startup, before the first request: a title you adjust in the
   // config should take effect immediately.
-  store.setSources(cfg.sources);
+  // With the built-in help, hidden, when it is on; see `declaredSources`.
+  store.setSources(declaredSources(cfg));
   // Changed chunk settings or extractor: clear the hashes so pages re-chunk.
   store.applyIndexFingerprint(indexFingerprint(cfg.chunk));
 
   // Sources that have disappeared from the config are removed here. This is the
   // only place that wipes a whole source, so it says *what* is gone — a count
   // alone is indistinguishable from a source you just removed yourself.
-  for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)))) {
+  // The help counts as declared while it is on; `help: false` removes it here
+  // like any source that left the config, with a line that says why.
+  for (const { source, pages } of store.pruneSourcesExcept(new Set(declaredSources(cfg).map((s) => s.id)))) {
     console.warn(
-      `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
+      source === HELP_SOURCE_ID
+        ? `  Help is off ("help": false); removed its ${pages} page(s).`
+        : `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
     );
   }
   // After the startup writes, so the writer's baseline for foreign writes
@@ -147,8 +157,22 @@ export async function createApp(
   await (machine ?? app).register(machineRoutes(ctx));
 
   await app.register(askRoutes(ctx));
+  if (cfg.help) await app.register(helpRoutes(helpDir));
+
+  /**
+   * The help is indexed after `listen`, by `server.ts`, never awaited: a
+   * model that takes minutes to load must not hold the site back. Stopped
+   * first on close, so no help write is in flight when the store closes.
+   */
+  let help: ReturnType<typeof startHelpIndexing> | null = null;
+  const startHelp = (opts: Parameters<typeof startHelpIndexing>[1] = {}) => {
+    if (!cfg.help) return null;
+    help ??= startHelpIndexing({ cfg, store, dir: helpDir }, opts);
+    return help;
+  };
 
   app.addHook('onClose', async () => {
+    await help?.stop();
     connection.close();
     await searchWorker.close();
     store.close();
@@ -157,6 +181,7 @@ export async function createApp(
   return {
     app, machine, machinePort,
     connectModels: (opts?: { quiet?: boolean }) => connection.connect(opts),
+    startHelp,
     store,
   };
 }

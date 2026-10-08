@@ -1206,11 +1206,30 @@ export class Store {
    * disappeared along with crawling. Adjusting a title in the config therefore
    * takes effect right at the next start.
    */
-  private declared: { id: string; title: string }[] = [];
+  private declared: { id: string; title: string; hidden?: boolean }[] = [];
 
-  setSources(sources: { id: string; title: string }[]): void {
+  /**
+   * `hidden` marks a built-in source (the shipped help): it has a title for its
+   * citations, but no row in `stats()` or `detailedStats()` and no share in
+   * their totals. A visitor who uploaded ten pages should read ten, not twelve,
+   * and the picker must not offer a source that is searched anyway.
+   */
+  setSources(sources: { id: string; title: string; hidden?: boolean }[]): void {
     this.declared = sources.map((s) => ({ ...s }));
     this.statsCache = null;
+  }
+
+  /** The ids of the hidden sources, as one JSON parameter for `json_each`. */
+  private hiddenJson(): string {
+    return JSON.stringify(this.declared.filter((s) => s.hidden).map((s) => s.id));
+  }
+
+  /** The `externalId`s of one source's pages; the help indexing removes what is no longer shipped. */
+  externalIds(source: string): string[] {
+    return (
+      this.prepare('SELECT external_id FROM pages WHERE source = ? AND external_id IS NOT NULL ORDER BY external_id')
+        .all(source) as { external_id: string }[]
+    ).map((r) => r.external_id);
   }
 
   /** What the visitor reads. An unknown id falls back to the id itself. */
@@ -1294,11 +1313,14 @@ export class Store {
       lastUpload: r?.lastUploaded ?? null,
     });
 
-    const out: SourceStats[] = this.declared.map((d) => {
+    const out: SourceStats[] = this.declared.filter((d) => !d.hidden).map((d) => {
       const r = perSource.get(d.id);
       perSource.delete(d.id);
       return toRow(d.id, d.title, true, r);
     });
+    // A hidden source is not a leftover either; without this it showed up as
+    // a source "no longer in the config" that is about to be removed.
+    for (const d of this.declared) if (d.hidden) perSource.delete(d.id);
     for (const r of perSource.values()) out.push(toRow(r.source, r.source, false, r));
     return out;
   }
@@ -1308,8 +1330,19 @@ export class Store {
     const now = Date.now();
     const cached = this.statsCache;
     if (cached && statsCacheUsable({ ...cached, chunks: cached.value.chunks }, version, now)) return cached.value;
-    const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
-    const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
+    const hidden = this.hiddenJson();
+    // The hidden sources' share is taken off the totals, not left out of one
+    // big join: `COUNT(*)` over the whole table stays the cheap count, and the
+    // subtraction only touches the handful of help pages.
+    const hiddenPages = this.prepare(
+      'SELECT COUNT(*) n FROM pages WHERE source IN (SELECT value FROM json_each(?))',
+    ).get(hidden) as { n: number };
+    const hiddenChunks = this.prepare(
+      `SELECT COUNT(*) n FROM chunks WHERE page_id IN
+         (SELECT id FROM pages WHERE source IN (SELECT value FROM json_each(?)))`,
+    ).get(hidden) as { n: number };
+    const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n - hiddenPages.n;
+    const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n - hiddenChunks.n;
     const perSource = new Map(
       (
         this.prepare('SELECT source, COUNT(*) n FROM pages GROUP BY source').all() as {
@@ -1321,13 +1354,17 @@ export class Store {
     // From the config and not from `pages`: a source with nothing in it yet must
     // be visible, because that is exactly the source you push to first. If it
     // were not in this list, you could not pick it anywhere.
-    const sources = this.declared.map((s) => ({
+    const sources = this.declared.filter((s) => !s.hidden).map((s) => ({
       id: s.id,
       title: s.title,
       pages: perSource.get(s.id) ?? 0,
     }));
-    const last = this.prepare('SELECT MAX(fetched_at) AS last FROM pages').get()!.last;
-    const models = this.prepare("SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != ''").all() as { model: string }[];
+    const last = this.prepare(
+      'SELECT MAX(fetched_at) AS last FROM pages WHERE source NOT IN (SELECT value FROM json_each(?))',
+    ).get(hidden)!.last;
+    const models = this.prepare(
+      "SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != '' AND source NOT IN (SELECT value FROM json_each(?))",
+    ).all(hidden) as { model: string }[];
     const value: IndexStats = {
       pages,
       chunks,
@@ -1619,6 +1656,12 @@ export class Store {
    * data version moved — and during an upload it moves all the time.
    */
   hasChunks(): boolean {
-    return this.prepare('SELECT 1 FROM chunks LIMIT 1').get() !== undefined;
+    // Outside the hidden sources: the shipped help is always there, and with
+    // it counted a fresh install never said "nothing in the index yet" — the
+    // message that names the next step.
+    return this.prepare(
+      `SELECT 1 FROM pages p WHERE p.source NOT IN (SELECT value FROM json_each(?))
+         AND EXISTS (SELECT 1 FROM chunks c WHERE c.page_id = p.id) LIMIT 1`,
+    ).get(this.hiddenJson()) !== undefined;
   }
 }

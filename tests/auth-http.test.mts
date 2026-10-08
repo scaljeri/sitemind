@@ -14,7 +14,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from 'jose';
@@ -504,6 +504,45 @@ test('Auth over HTTP', async (t) => {
         assert.equal((await dead.app.inject('/api/config')).statusCode, 200);
         assert.equal((await dead.app.inject('/auth/login')).statusCode, 503);
       } finally { await dead.app.close(); }
+    });
+
+    await t.test('the built-in help is searched for every visitor and opens by page id for every MCP caller', async () => {
+      // Its own app and index: in the shared one, help hits would join every
+      // source set the cases above compare.
+      const helpDir = join(dir, 'help');
+      mkdirSync(helpDir);
+      writeFileSync(join(helpDir, 'guide.md'), '# Guide {#top}\n\n## Wombat policy {#wombat}\n\nThe wombat policy is the policy for logging in.');
+      const helped = await createApp({ ...cfg, dbPath: join(dir, 'helped.db') }, 'write-token', 'mcp-static', null,
+        { sessionSecret: SECRET, clientSecret: CLIENT_SECRET }, { helpDir });
+      await helped.app.ready();
+      const helpedBase = `http://127.0.0.1:${await listen(helped.app.server)}`;
+      try {
+        assert.equal((await helped.startHelp({ log: () => {} })!.done)?.new, 1);
+        const up = await helped.app.inject({ method: 'POST', url: '/api/upload/hr', headers: { authorization: 'Bearer write-token' },
+          payload: [{ id: 'hr-1', url: 'https://hr.test/policy', body: 'The hr policy says salarybanana.' }] });
+        assert.equal(up.json().failed, 0, up.body);
+        const hits = async (headers: Record<string, string>, extra = '') =>
+          sourcesOf((await helped.app.inject({ url: `/api/search?q=policy${extra}`, headers })).json().hits);
+        // Anonymous: no content source of its own is visible here, the help is.
+        assert.deepEqual(await hits({}), ['sitemind-help']);
+        assert.deepEqual(await hits(await bearer(alice), '&sources=hr'), ['hr', 'sitemind-help'], 'a subset');
+        assert.deepEqual(await hits(await bearer(bob)), ['sitemind-help'], 'roles without content');
+        // The help never shows up as a source anybody can pick or count.
+        const config = (await helped.app.inject('/api/config')).json();
+        assert.deepEqual(config.sources.map((x: { id: string }) => x.id), ['public']);
+        // MCP with the static token (anonymous rights) reads the help page by id.
+        const helpPage = (await helped.app.inject('/api/search?q=wombat')).json().hits
+          .find((h: { sourceId: string }) => h.sourceId === 'sitemind-help').pageId as number;
+        const res = await fetch(`${helpedBase}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: 'Bearer mcp-static' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sitemind_get_page', arguments: { pageId: helpPage } } }),
+        });
+        const line = (await res.text()).split('\n').filter((l) => l.startsWith('data:')).at(-1)!;
+        const page = JSON.parse(line.slice(5)).result as { isError?: boolean; content: { text: string }[] };
+        assert(!page.isError, page.content[0]?.text ?? 'an error');
+        assert.match(page.content[0]!.text, /wombat policy/);
+      } finally { await helped.app.close(); }
     });
 
     await t.test('keycloak without SITEMIND_SESSION_SECRET does not start', async () => {

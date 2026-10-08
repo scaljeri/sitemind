@@ -214,7 +214,7 @@ export function applyHeadingAnchors(html: string): string {
   });
 }
 
-function markdownAsHtml(text: string): string {
+export function markdownAsHtml(text: string): string {
   // `upload`: real heading levels, `\|` in table cells, inline HTML and
   // entities kept — see `render` in `public/markdown.js`. The UI's rendering
   // of model output does not pass it and stays as it was.
