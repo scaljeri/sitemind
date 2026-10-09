@@ -14,27 +14,11 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-
-const CHROME = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-];
-
-function findChrome(): string | null {
-  // `CHROME_PATH` is checked too: a path that does not exist should make the
-  // suite skip and not fall over an ENOENT out of execFile.
-  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : CHROME;
-  return candidates.find((candidate) => existsSync(candidate)) ?? null;
-}
+import { chromeOutput, findChrome } from './helpers.mjs';
 
 /**
  * Runs `body` as a module script in headless Chrome and returns what it put in
@@ -60,13 +44,9 @@ ${body}
 }
 document.getElementById('out').textContent = JSON.stringify(out);
 </script>`);
-    const { stdout } = await promisify(execFile)(chrome, [
-      '--headless', '--disable-gpu', '--no-sandbox', '--virtual-time-budget=5000',
-      '--allow-file-access-from-files', '--dump-dom', `file://${fixture}`,
-    ], { timeout: 90_000, maxBuffer: 32 * 1024 * 1024 });
-    const match = /<pre id="out">([\s\S]*?)<\/pre>/.exec(stdout);
-    if (!match) throw new Error(`no output from Chrome:\n${stdout.slice(0, 500)}`);
-    const json = match[1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    // Chrome failing to start or finish is retried and reported by `chromeOutput`.
+    const json = await chromeOutput(chrome, `file://${fixture}`, 5000);
+    if (!json) throw new Error('the page wrote nothing into <pre id="out">');
     return JSON.parse(json);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -104,13 +84,8 @@ for (const { name, html } of cases) {
 }
 document.getElementById('out').textContent = JSON.stringify(out);
 </script>`);
-    const { stdout } = await promisify(execFile)(chrome, [
-      '--headless', '--disable-gpu', '--no-sandbox', '--virtual-time-budget=3000',
-      '--allow-file-access-from-files', '--dump-dom', `file://${fixture}`,
-    ], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });
-    const match = /<pre id="out">([\s\S]*?)<\/pre>/.exec(stdout);
-    if (!match) throw new Error(`no output from Chrome:\n${stdout.slice(0, 500)}`);
-    const json = match[1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    const json = await chromeOutput(chrome, `file://${fixture}`, 3000);
+    if (!json) throw new Error('the page wrote nothing into <pre id="out">');
     return JSON.parse(json) as Record<string, string>;
   } finally {
     rmSync(dir, { recursive: true, force: true });

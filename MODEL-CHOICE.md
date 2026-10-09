@@ -16,7 +16,7 @@ choice.
 There are two roles, each with its own requirements. Both are kept warm at the
 same time, so the memory of both adds up.
 
-### `embedModel` — indexing and searching
+### `embed.model` — indexing and searching
 
 - Gets the text of each chunk including its heading path (`embeddableText`),
   ~1400 characters. That is roughly 350–500 tokens; Dutch tokenizes slightly less
@@ -29,7 +29,7 @@ same time, so the memory of both adds up.
 - Is called hundreds of times while indexing and once per question. So speed
   matters mainly while indexing; while searching you do not notice it.
 
-### `chatModel` — answering
+### `chat.model` — answering
 
 - Gets an **English** system prompt and a user message with numbered chunks and
   the question. Has to answer in the language of the question (`Write in the same
@@ -192,27 +192,26 @@ on this machine: 1024 and 8192.
 
 ### What happens when you switch embedding models
 
-This is handled, but not completely.
+The app never re-indexes on its own: content only changes when it is pushed.
+Switching the embedding model is therefore a change to the config **plus a
+re-push of every source**.
 
-- The store keeps the name under `meta.embedModel`; it is only written
-  **at the end of a successful run** (`src/indexer.ts`).
-- At the next startup, `needsRefresh()` compares the name with the config and
-  `Indexer.run()` starts a **full reindex** as soon as they differ. The terminal
-  reports `embedding model changed: A → B`.
-- If that run breaks off halfway, the old name is still in `meta`, so the next
-  startup does it again. Self-healing.
-- **During** the reindex there are vectors from two models in `chunks`.
-  `loadVectors()` in `src/store.ts` picks the most common dimension and ignores
-  the rest — so with `bge-m3` (1024) → `nomic-embed-text` (768) you keep searching
-  the old vectors at first and it flips over as soon as the new ones are in the
-  majority. Question vectors with a different dimension produce zero vector hits;
-  searching then silently falls back to BM25.
-- **Not handled:** two models with **the same dimension**, e.g. `bge-m3` →
-  `mxbai-embed-large` or `snowflake-arctic-embed2` (all 1024). Then the old and
-  new vectors cannot be told apart and get compared with each other during the
-  reindex. The scores are nonsense in that case, without any message, until the run
-  finishes. So keep the app closed to visitors for a while, or run
-  `npm run index -- --force` separately before you start the server.
+- Every page records which model made its vectors (`pages.embed_model`), and
+  vector search only reads vectors of the model in the config. Old vectors are
+  never compared with new ones, also not when both models have the same
+  dimension (e.g. `bge-m3` → `snowflake-arctic-embed2`, both 1024).
+- After the switch, a page that has not been pushed again has no vectors for
+  the new model. Vector search does not find it until it is re-pushed; keyword
+  search still does. So re-push everything right after switching
+  (`node scripts/upload.js --source <id> <export>` per source).
+- The re-push re-embeds every item even when its content is unchanged: a
+  different embedding model always counts as "needs work". `--force` is not
+  needed.
+- **Same name, different model:** if a model under the same name starts to
+  return a different number of dimensions, the upload of that page is refused
+  with a message that says what to do (`embedDim:<model>` is pinned in the
+  index). Same name *and* same dimension but different weights cannot be
+  detected — give a new model a new name.
 - Switching **chat models** has no consequences for the index: one line in the
   config, restart, done.
 
@@ -287,7 +286,7 @@ language of your visitors. Deliberately include:
 curl -s 'http://127.0.0.1:4173/api/search?q=how+do+i+install+this' > /tmp/claude/search.json
 ```
 
-Is the right page in the top 8? If not, the problem is with `embedModel`, `topK`
+Is the right page in the top 8? If not, the problem is with `embed.model`, `topK`
 or the chunking, and the chat model changes nothing about it. Look at
 `from.keyword` and `from.vector`: a hit that only comes in through BM25 is a sign
 that the embedding model misses the paraphrase.

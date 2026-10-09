@@ -25,7 +25,8 @@ The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
 more than `{ "id", "title", "roles"? }`: where the content comes from is known
 only to the script that pushes it; `roles` says who may see it (docs/AUTH.md).
 
-See `README.md` for the configuration and `OLLAMA.md` for the models.
+See `README.md` to get started, `docs/CONFIGURATION.md` for every setting and
+`OLLAMA.md` for the models.
 
 ## Running and testing
 
@@ -67,10 +68,18 @@ nothing — and reports a green file. Match the parent (`"^Unit — core logic$"
 and all its subtests run. Chrome-based tests call `t.skip()` when there is no
 Chrome; a skipped test shows as skipped in the summary, not as passed.
 
-A timing bound under parallel load needs slack: the stream-deadline test in
-`provider.test.mts` used a 60 ms deadline that the response *headers* had to
-beat, and with test processes side by side on a Pi 5 they sometimes did not. It is 400
-ms now, against a stream that lasts a second.
+**A test with a clock in it says what kind of claim it makes.** On a Pi 5
+under a load of 14–30 six tests failed while the code was fine (2026-10-09).
+"Eventually X" polls with a generous deadline that a passing run never waits
+out (30 s, below any server timeout that would undo X). An ordering — "close
+does not wait for the retry timer", "the search does not wait for the
+answers" — is measured against the other side, not a fixed budget: hold that
+side on a gate or race it against a timer of its own length, and know first
+that the precondition holds (the run *is* in its wait; the headers *did* beat
+the deadline, else retry with a longer one). Two real timers racing each other
+get a wide ratio or one of them made deterministic. Chrome gets its own launch
+budget (`chromeOutput` in `helpers.mts`, killed with SIGKILL: on SIGTERM it
+exits 0 with an empty stdout, which read as "no output from Chrome").
 
 **Logic you cannot call on its own is logic nobody tests.** For a long time the
 suite consisted of integration tests: start an app, open a store, run a search

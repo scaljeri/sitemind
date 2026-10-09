@@ -17,28 +17,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { finishState, safeSourceHref } from '../public/view-state.js';
 import { groupByPage } from '../public/citations.js';
-import { checkedTest } from './helpers.mjs';
-
-const CHROME = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-];
-
-function findChrome(): string | null {
-  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : CHROME;
-  return candidates.find((candidate) => existsSync(candidate)) ?? null;
-}
+import { checkedTest, chromeOutput, findChrome } from './helpers.mjs';
 
 const asset = (name: string) => fileURLToPath(new URL(`../public/${name}`, import.meta.url));
 
@@ -46,22 +31,17 @@ const asset = (name: string) => fileURLToPath(new URL(`../public/${name}`, impor
  * Runs one fixture and hands back whatever it put in `<pre id="out">`.
  *
  * The fixture reports its own errors as a field instead of throwing: a page
- * that dies halfway leaves an empty `<pre>` and then the failure says "no
- * output from Chrome", which tells you nothing about which of ten cases broke.
+ * that dies halfway leaves an empty `<pre>` and then the failure says "the
+ * page wrote nothing", which tells you nothing about which of ten cases broke.
+ * Chrome failing to start or finish is a different error; see `chromeOutput`.
  */
 async function inChrome(chrome: string, html: string, search = ''): Promise<Record<string, unknown>> {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-audit-'));
   try {
     const fixture = join(dir, 'fixture.html');
     writeFileSync(fixture, html);
-    const { stdout } = await promisify(execFile)(chrome, [
-      '--headless', '--disable-gpu', '--no-sandbox', '--virtual-time-budget=8000',
-      '--allow-file-access-from-files', '--dump-dom', `file://${fixture}${search}`,
-    ], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });
-    const match = /<pre id="out">([\s\S]*?)<\/pre>/.exec(stdout);
-    if (!match) throw new Error(`no output from Chrome:\n${stdout.slice(0, 500)}`);
-    const json = match[1]!
-      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    const json = await chromeOutput(chrome, `file://${fixture}${search}`, 8000);
+    if (!json) throw new Error('the page wrote nothing into <pre id="out">');
     return JSON.parse(json) as Record<string, unknown>;
   } finally {
     rmSync(dir, { recursive: true, force: true });

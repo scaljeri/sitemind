@@ -228,4 +228,4 @@ Oversized tables also fail per item: extraction allows at most 256 columns,
 characters per document. Split such items into smaller documents and retry.
 
 Uploads and deletions for the same item are serialized. Queues are bounded;
-HTTP 429 means the server is busy. See the main README for concurrency settings.
+HTTP 429 means the server is busy. See [CONFIGURATION.md](CONFIGURATION.md#server) for concurrency settings.

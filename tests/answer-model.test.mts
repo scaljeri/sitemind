@@ -16,7 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
 import { chatStream } from '../src/provider.js';
-import { ModelError } from '../src/model.js';
+import { IDLE_TIMEOUT_MS, ModelError } from '../src/model.js';
 import { close, listen } from './helpers.mjs';
 
 type ChatMode = 'gate' | 'burst' | 'stall';
@@ -69,7 +69,8 @@ function fakeOllama() {
   return { server, state, release };
 }
 
-async function until(condition: () => boolean, ms = 5_000): Promise<void> {
+/** "Eventually": generous, and a passing check returns as soon as it holds. */
+async function until(condition: () => boolean, ms = 30_000): Promise<void> {
   const end = Date.now() + ms;
   while (!condition()) {
     if (Date.now() > end) throw new Error('timed out waiting for a condition');
@@ -151,7 +152,12 @@ test('Answer path — queues, first token, preload, SSE frames', async (t) => {
       const asks = [app.inject('/api/ask?q=plugins&refs=true'), app.inject('/api/ask?q=plugins&refs=true')];
       try {
         await until(() => fake.state.streams - before === 2 && fake.state.waiting.length === 2);
-        const found = await within(app.inject('/api/search?q=plugins'), 3_000, '/api/search');
+        // Both answers are held on the stub's gate until `release()` in the
+        // `finally`, so a search that waited for an answer slot could never
+        // finish here: the bound only turns that hang into a failure, and is
+        // not a speed limit. 3 s was, and a correct search on a loaded Pi
+        // missed it.
+        const found = await within(app.inject('/api/search?q=plugins'), 60_000, '/api/search');
         assert.equal(found.statusCode, 200, found.body);
         assert(found.json().hits.length > 0);
       } finally {
@@ -223,11 +229,14 @@ async function testOpenAiSide(t: TestContext): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-openai-'));
   const fake = fakeOpenAi();
   const port = await listen(fake.server);
-  const configFor = async (model: string) => {
+  // The first-token budget is also the header deadline. Only the `slow` case
+  // is about that budget; for the others 300 ms was a race the stub's headers
+  // lost on a loaded Pi ("did not answer within 0.3s"), so they get room.
+  const configFor = async (model: string, firstTokenTimeoutMs = 30_000) => {
     const file = join(dir, `${model}-${Math.random().toString(36).slice(2)}.json`);
     writeFileSync(file, JSON.stringify({
       sources: [{ id: 'a', title: 'A' }],
-      chat: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model, warmup: false, firstTokenTimeoutMs: 300 },
+      chat: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model, warmup: false, firstTokenTimeoutMs },
       embed: null,
       dbPath: join(dir, 'x.db'),
     }));
@@ -258,10 +267,15 @@ async function testOpenAiSide(t: TestContext): Promise<void> {
       // vLLM sends its headers at once and evaluates the prompt afterwards: the
       // wait for the first token must be bounded by the first-token budget,
       // not by a fresh idle clock that starts at the headers.
+      // A relationship, not a speed: the budget has to beat the idle clock by
+      // a wide margin. The budget is 5 s, not 300 ms, because the headers must
+      // arrive within it for this path to run at all, and under load they did
+      // not always; the idle clock it is compared against is 60 s.
+      const cfg = await configFor('slow', 5_000);
       const started = Date.now();
-      await assert.rejects(talk(await configFor('slow')), (err: unknown) =>
+      await assert.rejects(talk(cfg), (err: unknown) =>
         err instanceof ModelError && err.timedOut && /first token/.test(err.message));
-      assert(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+      assert(Date.now() - started < IDLE_TIMEOUT_MS / 2, `took ${Date.now() - started} ms`);
     });
   } finally {
     await close(fake.server);

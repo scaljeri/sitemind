@@ -258,6 +258,12 @@ Open http://localhost:4173 and log in:
 | dave | dave | `hr`, inherited from the group `HR` | handbook, hr |
 | (anonymous) | | | handbook, plus the "log in to see more" hint |
 
+Both the index and Keycloak's database live in named volumes (`sitemind-data`,
+`keycloak-data`): they survive `docker compose down`, and `docker compose down -v`
+deletes them. The demo realm is imported once, into an empty `keycloak-data`;
+after that, changes made in the admin console are kept, and an edited realm file
+only takes effect after `down -v`.
+
 The Keycloak admin console is http://localhost:8080 (admin/admin). Port 8080
 taken? `KEYCLOAK_PORT=18080 docker compose up --build` moves Keycloak and sets
 `SITEMIND_KEYCLOAK_ISSUER` to match; SiteMind itself stays on 4173, because the

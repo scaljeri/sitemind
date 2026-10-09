@@ -39,6 +39,12 @@ services:
     ports:
       - "${KEYCLOAK_PORT:-8080}:8080"
     volumes:
+      # Keycloak's own database (dev mode: an H2 file under data/h2). Without
+      # this, every user, password and role made in the admin console was
+      # gone as soon as the container was recreated. With it, the demo realm
+      # is imported once: --import-realm skips a realm that already exists,
+      # so later changes in the admin console survive `down` and `up`.
+      - keycloak-data:/opt/keycloak/data
       - ./deploy/keycloak/sitemind-realm.json:/opt/keycloak/data/import/sitemind-realm.json:ro
     # No curl in the image: bash's /dev/tcp against the management port.
     healthcheck:
@@ -63,9 +69,14 @@ services:
       # The issuer as the browser sees it, with whatever host port Keycloak
       # got; overrides auth.keycloak.issuer in the config file.
       SITEMIND_KEYCLOAK_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/sitemind
-    # The chat model runs on the host (Ollama on 11434) unless you point
-    # SITEMIND_CHAT_HOST elsewhere. Without one, login, search and the
-    # source filter work; answers say the model server is offline.
+      # The model that writes the answers. Default: Ollama on this machine
+      # with llama3.1:8b (`ollama pull llama3.1:8b`). Another server or model:
+      #   CHAT_HOST=http://192.168.1.20:8000 CHAT_MODEL=my-model docker compose up
+      # The config file names no model, so without these the answer could
+      # never be written. Without a reachable server, login, search and the
+      # source filter still work; answers say the model server is offline.
+      SITEMIND_CHAT_HOST: ${CHAT_HOST:-http://host.docker.internal:11434}
+      SITEMIND_CHAT_MODEL: ${CHAT_MODEL:-llama3.1:8b}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -80,6 +91,15 @@ services:
   sitemind-embed:
     profiles: ["embed"]
     build: ./embedding
+    # Named, so an image built earlier with `docker build -t sitemind-embed
+    # embedding/` is reused instead of building ~9 GB again. `up --build`
+    # does rebuild it (and pulls the model again when the Ollama base image
+    # moved); after the first run, start without --build.
+    image: sitemind-embed
 
+# Both survive `docker compose down`; `docker compose down -v` deletes them
+# (the index and every Keycloak change). A changed demo realm file is only
+# imported into an empty keycloak-data volume.
 volumes:
   sitemind-data:
+  keycloak-data:

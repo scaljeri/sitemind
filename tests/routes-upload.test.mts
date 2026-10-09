@@ -168,9 +168,22 @@ test('Upload route — over HTTP', async (t) => {
       const request = fetch(`${base}/api/upload/a`, { method: 'POST', headers: { ...headers, accept: 'application/x-ndjson' },
         body: JSON.stringify([item('x1')]) }).then((r) => r.text()).catch(() => null);
       await embedding;
+      // The claim is "close aborts the started item instead of sitting out the
+      // drain budget", not "close is fast": closing also checkpoints the store,
+      // an fsync that took 7.5 s on a loaded SD card and failed a 5 s bound.
+      // The drain timing out is what says so, so that is what is checked; the
+      // 60 s bound only catches a hang.
+      const warnings: string[] = [];
+      const warn = console.warn;
+      console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')); };
       const closing = Date.now();
-      await app.close();
-      assert(Date.now() - closing < 5000, `close took ${Date.now() - closing} ms`);
+      try {
+        await app.close();
+      } finally {
+        console.warn = warn;
+      }
+      assert(!warnings.some((w) => w.includes('still writing')), `close sat out the drain budget: ${warnings.join(' | ')}`);
+      assert(Date.now() - closing < 60_000, `close took ${Date.now() - closing} ms`);
       await request;
       hold = null; started = null;
       assert.equal(stored('x1'), undefined);
