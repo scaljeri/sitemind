@@ -143,15 +143,18 @@ The current status is always in `GET /api/status` under `ollama`:
 In `sitemind.config.json`:
 
 ```jsonc
-"ollama": {
+"chat": {
   "host": "http://127.0.0.1:11434",
-  "embedModel": "bge-m3",
-  "chatModel": "mistral-small:24b",
+  "model": "mistral-small:24b",
   "temperature": 0.2,      // keep it low: we want citation, not invention
   "numCtx": 8192,          // context window; determines how many chunks fit
   "startupTimeoutMs": 30000,
-  "keepAlive": "10m",      // how long Ollama keeps the models loaded
+  "keepAlive": "10m",      // how long Ollama keeps the model loaded
   "warmup": true
+},
+"embed": {
+  "host": "http://127.0.0.1:11434",
+  "model": "bge-m3"
 }
 ```
 
@@ -166,6 +169,9 @@ Watch out: `"-1"` *with* quotes is not a valid duration. Ollama then answers
 recently started checking this while loading the config, because the message you
 used to get ("Start the server with `ollama serve`") pointed the wrong way while
 Ollama was running just fine.
+
+Older versions had one `"ollama"` section with `chatModel` and `embedModel`; the
+app now refuses that section at startup and names the two that replace it.
 
 If Ollama runs somewhere else, you do not have to touch the config: the app
 follows the same env var as the Ollama CLI.

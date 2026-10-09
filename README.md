@@ -16,7 +16,8 @@ users and demo content.
 docker compose up --build
 ```
 
-Port 8080 already in use? Start with `KEYCLOAK_PORT=18080 docker compose up --build`.
+Port 8080 already in use? Start with `KEYCLOAK_PORT=18080 docker compose up --build`
+(the login server's admin console then moves to that port too).
 
 In a second terminal, upload the demo content (Node 24 or newer):
 
@@ -114,7 +115,7 @@ All in `sitemind.config.json`. Every setting is in
 | `chat.host`, `chat.model` | The model that writes the answers, and where it runs | `http://127.0.0.1:11434`, `mistral-small:24b` |
 | `embed.host`, `embed.model` | The model that turns text into searchable meaning, so a question also finds passages worded differently. `"embed": null` turns it off: search then matches exact words only | `http://127.0.0.1:11434`, `bge-m3` |
 | `auth.provider` | Who logs in: `none` (nobody, the default) or `keycloak`. `builtin` is not available yet | `"none"` |
-| `auth.keycloak.issuer` | The address of your Keycloak realm | `https://login.example.com/realms/acme` |
+| `auth.keycloak.issuer` | The address of your Keycloak realm (a realm is one set of users, roles and settings in Keycloak) | `https://login.example.com/realms/acme` |
 | `auth.keycloak.clientId` | The name SiteMind is registered under in Keycloak | `"sitemind"` |
 | `auth.keycloak.publicUrl` | The address people use to open SiteMind | `https://ask.example.com` |
 | `auth.keycloak.backchannelUrl` | Only when SiteMind itself reaches Keycloak at a different address than browsers do (e.g. inside Docker) | `http://keycloak:8080/realms/acme` |
