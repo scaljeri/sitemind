@@ -18,7 +18,7 @@ import {
 } from '../src/session.js';
 import { AuthUnavailableError, classifyVerifyError, InvalidTokenError, pkceChallenge, type OidcClient } from '../src/oidc.js';
 import { Authenticator } from '../src/authenticator.js';
-import { readAuth, readSources, type AuthConfig, type Source } from '../src/config.js';
+import { applyKeycloakEnv, readAuth, readSources, type AuthConfig, type Source } from '../src/config.js';
 import { readSourceFilter } from '../src/request.js';
 
 const SOURCES: Source[] = [
@@ -500,4 +500,51 @@ test('Auth — the demo realm has a group that hands out a role', async () => {
     sources: { id: string; roles?: string[] }[];
   };
   assert(compose.sources.some((s) => s.roles?.includes('hr')));
+});
+
+test('Auth — Keycloak addresses per host', async (t) => {
+  // The issuer is the URL the browser uses, port included; on one Pi port
+  // 8080 belonged to another project, so the committed compose config named
+  // the wrong issuer there. SITEMIND_KEYCLOAK_ISSUER, _BACKCHANNEL_URL and
+  // SITEMIND_PUBLIC_URL override it per host.
+  const kc = () => ({ issuer: 'http://localhost:8080/realms/s', backchannelUrl: '', publicUrl: 'http://localhost:4173' });
+  const env = (vars: Record<string, string>) => (name: string) => vars[name];
+
+  await t.test('applyKeycloakEnv: a set variable wins over the config file', () => {
+    const out = kc();
+    applyKeycloakEnv(out, env({ KEYCLOAK_ISSUER: ' http://localhost:18080/realms/s ', PUBLIC_URL: 'https://sm.example' }));
+    assert.deepEqual(out, { issuer: 'http://localhost:18080/realms/s', backchannelUrl: '', publicUrl: 'https://sm.example' });
+  });
+
+  await t.test('applyKeycloakEnv: unset leaves the config alone', () => {
+    const out = kc();
+    applyKeycloakEnv(out, env({}));
+    assert.deepEqual(out, kc());
+  });
+
+  await t.test('applyKeycloakEnv: set but empty is an error, not a silent fallback', () => {
+    assert.throws(() => applyKeycloakEnv(kc(), env({ KEYCLOAK_ISSUER: '  ' })), /SITEMIND_KEYCLOAK_ISSUER is set but empty/);
+  });
+
+  await t.test('readAuth: the override is validated like the config value', () => {
+    const before = process.env.SITEMIND_KEYCLOAK_ISSUER;
+    process.env.SITEMIND_KEYCLOAK_ISSUER = 'localhost:18080/realms/s';
+    try {
+      assert.throws(() => readAuth({ provider: 'keycloak', keycloak: {
+        issuer: 'http://localhost:8080/realms/s', clientId: 'sitemind', publicUrl: 'http://localhost:4173',
+      } }, [], 'cfg'), /auth\.keycloak\.issuer/);
+    } finally {
+      if (before === undefined) delete process.env.SITEMIND_KEYCLOAK_ISSUER; else process.env.SITEMIND_KEYCLOAK_ISSUER = before;
+    }
+  });
+
+  await t.test('readAuth: a Keycloak variable under provider none is an error', () => {
+    const before = process.env.SITEMIND_PUBLIC_URL;
+    process.env.SITEMIND_PUBLIC_URL = 'https://sm.example';
+    try {
+      assert.throws(() => readAuth({ provider: 'none' }, [], 'cfg'), /SITEMIND_PUBLIC_URL is set, but auth.provider is "none"/);
+    } finally {
+      if (before === undefined) delete process.env.SITEMIND_PUBLIC_URL; else process.env.SITEMIND_PUBLIC_URL = before;
+    }
+  });
 });

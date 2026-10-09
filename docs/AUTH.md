@@ -108,6 +108,7 @@ Secrets come from the environment, never from the config file:
 | --- | --- | --- |
 | `SITEMIND_SESSION_SECRET` | required for `keycloak` | At least 32 characters. Encrypts the state of a login in progress. `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` |
 | `SITEMIND_KEYCLOAK_CLIENT_SECRET` | confidential client | The client secret. Left out, SiteMind acts as a public client (PKCE only). |
+| `SITEMIND_KEYCLOAK_ISSUER`, `SITEMIND_KEYCLOAK_BACKCHANNEL_URL`, `SITEMIND_PUBLIC_URL` | optional | Override `issuer`, `backchannelUrl` and `publicUrl` per host. Empty is an error; set under provider `none` is an error. |
 | `SITEMIND_MCP_TOKEN_ROLES` | optional | Roles of the static `SITEMIND_MCP_TOKEN`, comma-separated. See [MCP](#mcp). |
 
 In Keycloak, the `sitemind` client is a confidential OpenID Connect client with
@@ -257,7 +258,10 @@ Open http://localhost:4173 and log in:
 | dave | dave | `hr`, inherited from the group `HR` | handbook, hr |
 | (anonymous) | | | handbook, plus the "log in to see more" hint |
 
-The Keycloak admin console is http://localhost:8080 (admin/admin). The realm
+The Keycloak admin console is http://localhost:8080 (admin/admin). Port 8080
+taken? `KEYCLOAK_PORT=18080 docker compose up --build` moves Keycloak and sets
+`SITEMIND_KEYCLOAK_ISSUER` to match; SiteMind itself stays on 4173, because the
+demo realm's redirect URIs name that port. The realm
 export is `deploy/keycloak/sitemind-realm.json`; the SiteMind config
 `deploy/sitemind.compose.json`. Every secret in the compose file is a demo
 value.
