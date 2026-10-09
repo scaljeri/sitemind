@@ -9,6 +9,11 @@
 # through the group HR). Keycloak's admin
 # console is http://localhost:8080 (admin/admin).
 #
+# Port 8080 taken? `KEYCLOAK_PORT=18080 docker compose up --build` moves
+# Keycloak's host port, and everything that names it follows: Keycloak's own
+# hostname and the issuer SiteMind checks. SiteMind stays on 4173, because the
+# demo realm's redirect URIs name that port and Keycloak has no port wildcard.
+#
 # Demo secrets only. Every value below that says "demo" must be replaced
 # before this runs anywhere but your own machine.
 #
@@ -28,11 +33,11 @@ services:
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin
-      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8080}
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HEALTH_ENABLED: "true"
     ports:
-      - "8080:8080"
+      - "${KEYCLOAK_PORT:-8080}:8080"
     volumes:
       - ./deploy/keycloak/sitemind-realm.json:/opt/keycloak/data/import/sitemind-realm.json:ro
     # No curl in the image: bash's /dev/tcp against the management port.
@@ -55,6 +60,9 @@ services:
       SITEMIND_KEYCLOAK_CLIENT_SECRET: sitemind-demo-secret
       SITEMIND_ACCESS_TOKEN: demo-upload-token
       SITEMIND_MCP_TOKEN: demo-mcp-token
+      # The issuer as the browser sees it, with whatever host port Keycloak
+      # got; overrides auth.keycloak.issuer in the config file.
+      SITEMIND_KEYCLOAK_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/sitemind
     # The chat model runs on the host (Ollama on 11434) unless you point
     # SITEMIND_CHAT_HOST elsewhere. Without one, login, search and the
     # source filter work; answers say the model server is offline.

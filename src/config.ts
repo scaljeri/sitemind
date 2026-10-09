@@ -621,6 +621,14 @@ export function readAuth(raw: unknown, sources: readonly Source[], source: strin
     );
   }
   if (provider === 'none') {
+    for (const name of KEYCLOAK_ENV) {
+      if (readEnv(name) !== undefined) {
+        throw new Error(
+          `SITEMIND_${name} is set, but auth.provider is "none" in ${source}, so it would do nothing. ` +
+            'Set auth.provider to "keycloak", or unset the variable.',
+        );
+      }
+    }
     const restricted = sources.filter((s) => s.roles);
     if (restricted.length) {
       throw new Error(
@@ -644,6 +652,7 @@ export function readAuth(raw: unknown, sources: readonly Source[], source: strin
     );
   }
   const kc = mergeSection(KEYCLOAK_DEFAULTS, obj.keycloak, 'auth.keycloak', source);
+  applyKeycloakEnv(kc, readEnv);
   for (const key of ['issuer', 'clientId', 'publicUrl'] as const) {
     if (!kc[key].trim()) throw new Error(`auth.keycloak.${key} in ${source} is required.`);
   }
@@ -660,6 +669,33 @@ export function readAuth(raw: unknown, sources: readonly Source[], source: strin
     );
   }
   return { provider, keycloak: kc };
+}
+
+/**
+ * The Keycloak addresses that belong to the host, not to the repository.
+ *
+ * The issuer is the URL the *browser* uses for Keycloak, and that includes a
+ * port. In the docker compose setup that port is whatever is free on the
+ * machine — on one Pi 8080 was taken by another project's Adminer — so the
+ * issuer in a committed config file was wrong there before anyone typed a
+ * line. Same reasoning as `SITEMIND_DB_PATH`: one image, one config file, a
+ * different address per host. An empty value is an error, not a fallback.
+ */
+export const KEYCLOAK_ENV = ['KEYCLOAK_ISSUER', 'KEYCLOAK_BACKCHANNEL_URL', 'PUBLIC_URL'] as const;
+
+export function applyKeycloakEnv(
+  kc: { issuer: string; backchannelUrl: string; publicUrl: string },
+  env: (name: string) => string | undefined,
+): void {
+  const fields = { KEYCLOAK_ISSUER: 'issuer', KEYCLOAK_BACKCHANNEL_URL: 'backchannelUrl', PUBLIC_URL: 'publicUrl' } as const;
+  for (const name of KEYCLOAK_ENV) {
+    const value = env(name);
+    if (value === undefined) continue;
+    if (!value.trim()) {
+      throw new Error(`SITEMIND_${name} is set but empty; give a URL or unset it.`);
+    }
+    kc[fields[name]] = value.trim();
+  }
 }
 
 /**

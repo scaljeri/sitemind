@@ -84,6 +84,18 @@ Two secrets come from the environment, never from the file:
 `SITEMIND_KEYCLOAK_CLIENT_SECRET` (the client secret of a confidential
 client).
 
+Three addresses may also come from the environment, because they belong to
+the machine rather than to the config file: `SITEMIND_KEYCLOAK_ISSUER`,
+`SITEMIND_KEYCLOAK_BACKCHANNEL_URL` and `SITEMIND_PUBLIC_URL` override
+`issuer`, `backchannelUrl` and `publicUrl`. One image and one config file can
+then run on hosts where Keycloak or SiteMind sits at a different address. A
+variable that is set but empty is an error, and so is one set while the
+provider is `none`.
+
+There is no separate login URL to configure. The browser is sent to the
+authorization endpoint and the backend checks tokens against the signing keys;
+both come from the discovery document at `<issuer>/.well-known/openid-configuration`.
+
 ## Setting up the client in Keycloak {#keycloak-client}
 
 In the Keycloak admin console, in your realm:
@@ -233,7 +245,9 @@ exact commands), then open http://localhost:4173 and log in as one of the demo
 users: `alice` (role `hr`), `bob` (role `engineering`), `carol` (no roles) or
 `dave` (no role of his own, member of the group `HR`, so he inherits `hr` —
 variant 1 above). Their passwords are demo values listed in `docs/AUTH.md`.
-The Keycloak admin console is http://localhost:8080.
+The Keycloak admin console is http://localhost:8080. If port 8080 is taken on
+your machine, start with `KEYCLOAK_PORT=18080 docker compose up --build`:
+Keycloak moves to that port and SiteMind's issuer follows it.
 
 Every secret in that compose file is a demo value and must be replaced before
 the setup runs anywhere but your own machine. The demo uses keyword search
