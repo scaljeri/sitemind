@@ -9,7 +9,8 @@
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -55,6 +56,70 @@ export async function baseConfig(): Promise<AppConfig> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+const CHROME_CANDIDATES = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+];
+
+/**
+ * The headless Chrome the browser tests run in, or `null` to skip them.
+ * `CHROME_PATH` is checked too: a path that does not exist should make the
+ * suite skip and not fall over an ENOENT out of execFile.
+ */
+export function findChrome(): string | null {
+  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : CHROME_CANDIDATES;
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+/**
+ * How long one Chrome launch may take, start to exit. Generous on purpose and
+ * separate from the page's `--virtual-time-budget`: the fixtures' own timers
+ * run on virtual time and do not stretch under load, but starting the
+ * browser does. On a Pi 5 under a load of ~30 an empty page took 13-18 s and
+ * a fixture past 60 s.
+ */
+export const CHROME_LAUNCH_MS = 240_000;
+
+/**
+ * Loads `url` in headless Chrome and returns the text the page put in
+ * `<pre id="out">` (entities decoded; empty when the page wrote nothing).
+ *
+ * The launch is retried once when Chrome itself failed — it did not exit in
+ * time, exited non-zero, or dumped no page at all — and never when the page
+ * ran and its outcome is wrong: that is what the test is for.
+ *
+ * SIGKILL and not execFile's default SIGTERM: Chrome traps SIGTERM, shuts
+ * down cleanly and exits 0 with nothing on stdout. The 60 s timeout this
+ * replaced therefore did not look like a timeout at all, but like a page that
+ * wrote nothing — "no output from Chrome" — on a machine that was simply busy.
+ */
+export async function chromeOutput(chrome: string, url: string, budgetMs: number): Promise<string> {
+  const args = ['--headless', '--disable-gpu', '--no-sandbox', `--virtual-time-budget=${budgetMs}`,
+    '--allow-file-access-from-files', '--dump-dom', url];
+  let failure = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const started = Date.now();
+    const { error, stdout, stderr } = await new Promise<{ error: (Error & { killed?: boolean }) | null; stdout: string; stderr: string }>(
+      (resolve) => execFile(chrome, args, { timeout: CHROME_LAUNCH_MS, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 },
+        (err, out, errOut) => resolve({ error: err, stdout: String(out), stderr: String(errOut) })));
+    const match = /<pre id="out">([\s\S]*?)<\/pre>/.exec(stdout);
+    if (!error && match) {
+      return match[1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    }
+    const seconds = ((Date.now() - started) / 1000).toFixed(1);
+    failure = error?.killed
+      ? `Chrome did not exit within ${CHROME_LAUNCH_MS / 1000} s (attempt ${attempt})`
+      : error
+        ? `Chrome failed after ${seconds} s (attempt ${attempt}): ${error.message.split('\n')[0]}`
+        : `Chrome exited after ${seconds} s without a page (attempt ${attempt}):\n${stdout.slice(0, 300)}`;
+    failure += `\n${stderr.slice(-500)}`;
+  }
+  throw new Error(failure);
 }
 
 /** A port nothing listens on: bound by the OS, then released again. */

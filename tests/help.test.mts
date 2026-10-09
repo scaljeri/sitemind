@@ -470,12 +470,27 @@ test('Help — a model that is not up yet does not hold the startup back', async
     await t.test('close stops a help run that is still waiting', async () => {
       const other = await createApp({ ...cfg, dbPath: join(dir, 'other.db'),
         embed: { ...cfg.embed!, host: `http://127.0.0.1:${await closedPort()}` } }, null, null, null, {}, { helpDir });
-      const help = other.startHelp({ log: () => {}, delayMs: () => 60_000 })!;
-      await new Promise((r) => setTimeout(r, 50));
-      const started = Date.now();
-      await other.app.close();
+      // What this proves is an ordering — close ends the wait instead of
+      // sitting it out — so it is measured against the retry timer itself, not
+      // against a fixed budget. The old bound was 5 s against a 60 s timer, and
+      // on a loaded Pi with an SD card under fsync load a correct close took
+      // 27 s (the store's checkpoint on close is an fsync). Now the run is
+      // known to be *in* the wait (`delayMs` was asked) before close starts,
+      // and close must finish before a watchdog of the same length as the
+      // retry delay, started after it, fires: a close that waited for the
+      // timer cannot beat it.
+      const RETRY_MS = 120_000;
+      let waiting!: () => void;
+      const inWait = new Promise<void>((resolve) => { waiting = resolve; });
+      const help = other.startHelp({ log: () => {}, delayMs: () => { waiting(); return RETRY_MS; } })!;
+      await inWait;
+      let watchdog: NodeJS.Timeout | undefined;
+      const timerFired = new Promise<'timer'>((resolve) => { watchdog = setTimeout(() => resolve('timer'), RETRY_MS); });
+      try {
+        const first = await Promise.race([other.app.close().then(() => 'closed' as const), timerFired]);
+        assert.equal(first, 'closed', 'close waited for the retry timer');
+      } finally { clearTimeout(watchdog); }
       assert.equal(await help.done, null);
-      assert(Date.now() - started < 5_000, 'close waited for the retry timer');
     });
   } finally {
     await app.app.close();
