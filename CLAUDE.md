@@ -25,7 +25,8 @@ The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
 more than `{ "id", "title", "roles"? }`: where the content comes from is known
 only to the script that pushes it; `roles` says who may see it (docs/AUTH.md).
 
-See `README.md` for the configuration and `OLLAMA.md` for the models.
+See `README.md` to get started, `docs/CONFIGURATION.md` for every setting and
+`OLLAMA.md` for the models.
 
 ## Running and testing
 

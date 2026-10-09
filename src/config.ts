@@ -781,7 +781,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
       `The "ollama" section in ${abs} no longer exists: it has been split into "chat" (the model ` +
         'that answers) and "embed" (the model that makes vectors), so that they may run on ' +
         'different servers. Put host/chatModel under "chat" as host/model, and host/embedModel ' +
-        'under "embed". See README.md.',
+        'under "embed". See docs/CONFIGURATION.md.',
     );
   }
 

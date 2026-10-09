@@ -279,7 +279,7 @@ export function hintForStatus(status: number, protocol: Protocol, call: CallKind
   if (status === 400) {
     return protocol === 'ollama'
       ? 'Ollama did not understand the request; check "keepAlive" and "numCtx" in the config.'
-      : 'The server rejected the request. With Gemma-like chat templates this is often caused by the system role; see README.';
+      : 'The server rejected the request. With Gemma-like chat templates this is often caused by the system role; see chat.foldSystemPrompt in docs/CONFIGURATION.md.';
   }
   if (status >= 500) return 'Not enough memory or a crashed model process; look in the server log.';
   return undefined;
