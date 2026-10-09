@@ -407,7 +407,11 @@ test('Storage — write side, FTS and WAL', async (t) => {
       } finally { store.close(); }
     });
 
-    const until = async (condition: () => boolean, ms = 5000) => {
+    // 30 s, not 5: these wait for "a checkpoint happens", not for how fast.
+    // A checkpoint ends in an fsync, and on the Pi's SD card under load one
+    // took 2-21 s, so 5 s failed "the paused writer got its checkpoint" while
+    // nothing was wrong. A passing check returns as soon as it holds.
+    const until = async (condition: () => boolean, ms = 30_000) => {
       const deadline = Date.now() + ms;
       while (!condition() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
       return condition();
