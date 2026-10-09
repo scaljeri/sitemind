@@ -69,6 +69,18 @@ See [docs/README.md](docs/README.md) for the item format and examples per source
 system, and [embedding/README.md](embedding/README.md) for the embedding
 endpoint.
 
+## Built-in help
+
+`help/sitemind.md` (how SiteMind works) and `help/keycloak.md` (login and
+per-source access) ship with the app. At startup, after the server listens,
+the app indexes them itself as the hidden source `sitemind-help`: always
+searched whatever sources are selected, visible to everyone, absent from the
+source picker, the statistics and `sitemind_list_sources`. Citations show
+"SiteMind help" and link to `/help/<name>`, where the file is served rendered.
+Unchanged files are skipped on the next start. `"help": false` at the top
+level of the config switches it off and removes its pages at the next start;
+the id `sitemind-help` is reserved.
+
 ## Large imports
 
 By default the upload script sends at most **50 items per request**, with **four
@@ -263,7 +275,8 @@ IDs.
     "maxQueuedRequests": 16
   },
   "answerLanguage": "auto",
-  "dbPath": "data/index.db"
+  "dbPath": "data/index.db",
+  "help": true
 }
 ```
 
@@ -438,6 +451,7 @@ covered by the sources.
 | `GET /api/stats` | Statistics per source |
 | `GET /api/search?q=…` | Retrieval with sources and rankings |
 | `GET /api/ask?q=…` | SSE: `mode`, `sources`, `token`, followed by `done` or `error` |
+| `GET /help/:name` | A shipped help file, rendered; the link target of a help citation |
 | `POST /api/ollama/reconnect` | Check the model connection again |
 | `GET /api/upload` | Check the token and list the sources; Bearer token required |
 | `POST /api/upload/:source` | Receive a single item or an array; Bearer token required |
@@ -460,7 +474,9 @@ that does not exist, in the answer, the citations, search, statistics and every
 MCP tool. Uploads keep using `SITEMIND_ACCESS_TOKEN` and are not affected.
 
 `docker compose up --build` starts a local Keycloak with demo users alice (hr),
-bob (engineering) and carol (no roles). See [docs/AUTH.md](docs/AUTH.md).
+bob (engineering), carol (no roles) and dave (hr, inherited from the group
+`HR`). See [docs/AUTH.md](docs/AUTH.md); whether to use groups or roles in
+Keycloak is in [help/keycloak.md](help/keycloak.md#roles-or-groups).
 
 ## MCP
 

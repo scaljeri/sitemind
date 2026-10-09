@@ -16,6 +16,11 @@ script → POST /api/upload/<source> → extract → chunk → embed → SQLite
 question → embed → BM25 + cosine → RRF → recency → topK → LLM → page or answer
 ```
 
+**The one exception is the shipped help.** `help/*.md` is SiteMind's own
+documentation, and the app indexes it itself at startup as the hidden source
+`sitemind-help` — its own files, nothing fetched. See "The built-in help
+source" below.
+
 The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
 more than `{ "id", "title", "roles"? }`: where the content comes from is known
 only to the script that pushes it; `roles` says who may see it (docs/AUTH.md).
@@ -25,7 +30,7 @@ See `README.md` for the configuration and `OLLAMA.md` for the models.
 ## Running and testing
 
 ```bash
-npm start          # the server only; nothing is indexed at startup
+npm start          # the server; only the shipped help is indexed at startup
 npm test           # regression and HTTP integration tests with local model stubs
 npm run typecheck
 
@@ -94,7 +99,7 @@ that found the bug: `store`, `store-write`, `store-writer`, `store-vectors`, `ex
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
 `app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app`,
-`upload-script-progress`, `auth` (the pure decisions of `auth.ts`, `session.ts`,
+`upload-script-progress`, `help` (the built-in help source), `auth` (the pure decisions of `auth.ts`, `session.ts`,
 `oidc.ts` and `authenticator.ts`) and `auth-http` (every endpoint against a local
 identity provider that signs its own tokens — no Keycloak). A new test goes in
 the file of its module; a new module with tests gets a file of its own.
@@ -325,6 +330,54 @@ longer exists. An index from before this conversion still carries a `site`
 column with such a derived key; the store refuses to open it with an error that
 says what you have to do, because guessing would land content under the wrong
 source.
+
+**The built-in help source.** `src/help.ts` indexes `help/*.md` after
+`listen` (`startHelp()` in `server.ts`, never awaited) through `ingestItem`,
+the same path as an upload: unchanged files skip by hash, a changed file is
+re-indexed, a file that is gone is removed (`staleHelpIds`). It writes where
+the store writes — the writer thread with an upload token, the main
+connection without one — and retries with a backoff up to a minute while the
+embedder is down, logging one line for the first wait and one for the
+outcome. Storing help keyword-only meanwhile was left out on purpose: a
+question is embedded too, so with the embedder down no search runs at all.
+The rules that keep it in its lane, each with a test in
+`tests/help.test.mts`:
+
+- **Reserved id.** `sitemind-help` in `sources[]` is a startup error; uploads
+  to it are a 404 like any unknown source.
+- **Always searched, never selectable.** `withHelpSource()` adds it to the
+  search filter *after* `effectiveFilter`, in `/api/search`, `/api/ask` and
+  MCP search. "Everything selected = no `sources` param" is decided before
+  that, on the configured sources only, so the help cannot make a selection
+  look partial. `null` stays `null`. `canRead()` opens a help page by id for
+  every MCP caller: it has no roles.
+- **Hidden.** `declaredSources(cfg)` gives the store (and the search
+  worker's) the help as `hidden`: a title for citations ("SiteMind help"), no
+  row in `stats()`/`detailedStats()`, no share in their totals, `hasChunks()`
+  ignores it — so a fresh install still says "nothing in the index yet".
+- **Its url is `sitemind:help/<name>`.** Item urls must be absolute and the
+  app does not know its own origin; `safeSourceHref` in `view-state.js`
+  turns it into `/help/<name>`, which `routes/help.ts` serves rendered.
+- **The prompt says what it is.** `helpRule()` adds one instruction when a
+  help passage is a candidate: use it only for questions about the
+  application, never as content of the site.
+- **`"help": false`** removes its pages at the next start, like a source taken
+  out of `sources[]`.
+- **No down-weight in ranking**, because measuring showed no need (2026-10-08,
+  BM25 only — no embedder on the machine — on the docs/MCP.md corpus plus
+  deploy/demo and the docs/ examples, 40 help chunks against ~30 user ones):
+  for 17 content questions with a known page, that page kept its rank 16
+  times (once 1 → 2, an IDF shift between two user pages), a help passage was
+  never first, and the 14 user hits it pushed out of the top 8 were all
+  off-topic tail matches. 9 of 10 questions about SiteMind got a help passage
+  first. Re-measure with vectors before adding a weight.
+
+Every help section has a `{#anchor}` and fits one chunk; a test checks both,
+and that every config key and `SITEMIND_*` variable the help names exists.
+**`help/keycloak.md` is the source of truth for groups versus roles**;
+`docs/AUTH.md` links to it instead of repeating it. The demo realm's `dave`
+gets `hr` through the group `HR` (verified against Keycloak 26.4.0, as were
+the client-role and Group Membership variants).
 
 **Deleting is explicit.** Taking a source out of `sources[]` cleans that source
 up at the next startup. `DELETE /api/upload/:source/:id` removes a single item,

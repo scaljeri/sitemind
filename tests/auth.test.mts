@@ -472,3 +472,32 @@ test('Auth — the authenticator', async (t) => {
     assert(!bad.ok && bad.challenge === null && bad.body.error === 'Invalid token.');
   });
 });
+
+/**
+ * The demo realm shows "groups decide who, roles decide what": `dave` holds no
+ * role himself and gets `hr` from the group `HR`. Checked against Keycloak
+ * 26.4.0 when it was added (his generated access token carried
+ * `realm_access.roles: [..., "hr"]`); this keeps the export from losing the
+ * group, its role, or his membership without anyone running Keycloak again.
+ */
+test('Auth — the demo realm has a group that hands out a role', async () => {
+  const { readFileSync } = await import('node:fs');
+  const realm = JSON.parse(readFileSync(new URL('../deploy/keycloak/sitemind-realm.json', import.meta.url), 'utf8')) as {
+    roles: { realm: { name: string }[] };
+    groups: { name: string; path: string; realmRoles: string[] }[];
+    users: { username: string; realmRoles?: string[]; groups?: string[] }[];
+  };
+  const hr = realm.groups.find((g) => g.name === 'HR');
+  assert(hr, 'the group HR is gone');
+  assert.deepEqual(hr.realmRoles, ['hr']);
+  assert(realm.roles.realm.some((r) => r.name === 'hr'));
+  const dave = realm.users.find((u) => u.username === 'dave');
+  assert(dave, 'the demo user dave is gone');
+  assert.deepEqual(dave.groups, [hr.path]);
+  assert(!dave.realmRoles?.includes('hr'), 'dave must get hr from the group, not directly');
+  // And the demo config gives that role a source.
+  const compose = JSON.parse(readFileSync(new URL('../deploy/sitemind.compose.json', import.meta.url), 'utf8')) as {
+    sources: { id: string; roles?: string[] }[];
+  };
+  assert(compose.sources.some((s) => s.roles?.includes('hr')));
+});

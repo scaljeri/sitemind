@@ -53,7 +53,7 @@ const startup = createApp(
   },
 );
 shutdown.starting(startup);
-const { app, machine, connectModels } = await startup;
+const { app, machine, connectModels, startHelp } = await startup;
 
 // A signal that came in during startup is closing the app right now; listening
 // on a closed instance would only throw, and the handler exits when it is done.
@@ -86,4 +86,7 @@ if (listening) {
   void connectModels().catch((err: Error) => {
     console.error(`\n  ⚠️  The connection to the model server failed: ${err.message}\n      The site stays reachable.\n`);
   });
+  // The shipped help, in the background and after listen; it retries on its
+  // own until the embedding model is there. `done` never rejects.
+  startHelp();
 }

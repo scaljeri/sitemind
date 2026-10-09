@@ -60,6 +60,23 @@ Uploading is **not** part of this. `POST /api/upload/<source>`,
 into any source and sees the full source list. That key belongs to the scripts
 that fill the index, not to people.
 
+## Groups or roles
+
+SiteMind reads **roles** from the access token (`rolesClaim`, by default
+`realm_access.roles`), never Keycloak groups by themselves. The recommended
+setup is *groups decide who, roles decide what*: assign the role to a group in
+Keycloak and the members inherit it, so `sources[].roles` only ever names roles.
+Client roles (`rolesClaim: "resource_access.sitemind.roles"`) and group names
+through a Group Membership mapper (`rolesClaim: "groups"`, Full group path off)
+work as well, without code changes.
+
+The step-by-step version of all three, with the admin-console clicks, lives in
+one place: [help/keycloak.md](../help/keycloak.md#roles-or-groups). That file
+is also the built-in help source the app indexes, so it is what a user who asks
+SiteMind itself gets to read; this section only points there, so the two cannot
+drift apart. The demo realm has an example: `dave` holds no role of his own and
+inherits `hr` from the group `HR`.
+
 ## Configuring Keycloak
 
 ```jsonc
@@ -237,6 +254,7 @@ Open http://localhost:4173 and log in:
 | alice | alice | `hr` | handbook, hr |
 | bob | bob | `engineering` | handbook, engineering |
 | carol | carol | — | handbook |
+| dave | dave | `hr`, inherited from the group `HR` | handbook, hr |
 | (anonymous) | | | handbook, plus the "log in to see more" hint |
 
 The Keycloak admin console is http://localhost:8080 (admin/admin). The realm

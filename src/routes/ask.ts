@@ -5,7 +5,7 @@ import { chatStream, preloadChat } from '../provider.js';
 import { AppError, emptyIndexHint, readLanguage, readQuestion, readSourceFilter } from '../request.js';
 import { clientAbort, openSse } from '../sse.js';
 import type { AppContext } from './context.js';
-import { effectiveFilter, visibleIds } from '../auth.js';
+import { effectiveFilter, visibleIds, withHelpSource } from '../auth.js';
 import { visibleFor } from './auth.js';
 
 /** The two question routes: `/api/search` (passages) and `/api/ask` (the answer). */
@@ -36,7 +36,8 @@ export function askRoutes(ctx: AppContext): FastifyPluginAsync {
   const sourceFilter = (req: FastifyRequest): Set<string> | null => {
     const visible = visibleFor(cfg, ctx.auth, req);
     const requested = readSourceFilter((req.query as { sources?: unknown }).sources, visibleIds(cfg.sources, visible));
-    return effectiveFilter(requested, visible);
+    // The help last: it is searched whatever was selected; see `withHelpSource`.
+    return withHelpSource(effectiveFilter(requested, visible), cfg.help);
   };
 
   /**

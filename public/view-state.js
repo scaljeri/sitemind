@@ -168,6 +168,12 @@ const DANGEROUS_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:', 'blob:']
  */
 export function safeSourceHref(url) {
   if (!url) return url;
+  // The built-in help's own address (see `HELP_URL_PREFIX` in `src/help.ts`):
+  // the server does not know its public origin, so the link is made here, on
+  // this origin, where `GET /help/:name` serves the page. Only a plain name
+  // and an optional fragment; anything else falls through to the check below.
+  const help = /^sitemind:help\/([a-z0-9][a-z0-9-]*)(#[^\s]*)?$/.exec(url);
+  if (help) return `/help/${help[1]}${help[2] ?? ''}`;
   let protocol;
   try {
     protocol = new URL(url).protocol;
@@ -175,6 +181,20 @@ export function safeSourceHref(url) {
     return '#';
   }
   return DANGEROUS_SCHEMES.has(protocol) ? '#' : url;
+}
+
+/**
+ * Does a citation row name its source? With more than one configured source,
+ * always: two sources can both have a "Getting started". With one, only for a
+ * citation from a source that is not in the picker — the built-in help —
+ * because otherwise its row looks like a page of the visitor's own site.
+ */
+export function showSourceOrigin(sourceId, configuredIds) {
+  // Before the config has arrived nothing can be compared; that stays as it
+  // was, without a label.
+  if (!configuredIds) return false;
+  if (configuredIds.length > 1) return true;
+  return Boolean(sourceId) && !configuredIds.includes(sourceId);
 }
 
 /** Some models wrap their HTML in ```html ... ``` anyway, despite the prompt. */

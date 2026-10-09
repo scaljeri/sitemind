@@ -5,7 +5,8 @@
 #     --source handbook deploy/demo/handbook.json   # likewise hr and engineering
 #
 # Then open http://localhost:4173 and log in as alice/alice (role hr),
-# bob/bob (role engineering) or carol/carol (no roles). Keycloak's admin
+# bob/bob (role engineering), carol/carol (no roles) or dave/dave (role hr
+# through the group HR). Keycloak's admin
 # console is http://localhost:8080 (admin/admin).
 #
 # Demo secrets only. Every value below that says "demo" must be replaced

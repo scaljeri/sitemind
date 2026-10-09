@@ -35,7 +35,7 @@ import type { SearchWorker } from './search-worker-client.js';
 import { search } from './search.js';
 import { describeError } from './request.js';
 import type { WorkQueue } from './work-queue.js';
-import { canSee, effectiveFilter, visibleIds } from './auth.js';
+import { canRead, canSee, effectiveFilter, visibleIds, withHelpSource } from './auth.js';
 
 /** Upper bound on `limit`; more passages than this fit usefully into no window at all. */
 const MAX_LIMIT = 25;
@@ -364,6 +364,10 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal, v
       // Nothing requested means everything the caller may see — never `null`
       // for a caller who cannot see every source.
       const filter = effectiveFilter(requested, visible);
+      // The built-in help is searched whatever was asked for. Only for the
+      // query: the empty-result explanation below reasons about the
+      // configured sources, which the help is not one of.
+      const searchFilter = withHelpSource(filter, cfg.help);
 
       const pageSize = Math.min(limit ?? cfg.search.topK, MAX_LIMIT);
       const from = offset ?? 0;
@@ -379,7 +383,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal, v
       const searchCfg = { ...cfg, search: { ...cfg.search, topK: depth } };
       let hits;
       try {
-        hits = await questions.run(() => search(question, searchCfg, searchWorker, filter, signal), signal);
+        hits = await questions.run(() => search(question, searchCfg, searchWorker, searchFilter, signal), signal);
       } catch (err) {
         // Through the same filter as the HTTP routes. A raw message names
         // paths, table names and sometimes a piece of a query, and this tool
@@ -491,7 +495,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal, v
       const found = store.pageWithChunks(pageId);
       // A page of a source the caller may not see is not there, with the very
       // same message: a different one would confirm that the id exists.
-      const page = found && canSee(visible, found.source) ? found : null;
+      const page = found && canRead(visible, found.source, cfg.help) ? found : null;
       if (!page) {
         return toolError(
           `No page with id ${pageId}. It may have been removed since your search; run sitemind_search_passages again.`,

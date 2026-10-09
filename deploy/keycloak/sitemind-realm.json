@@ -13,6 +13,9 @@
       { "name": "engineering", "description": "Sees the engineering source" }
     ]
   },
+  "groups": [
+    { "name": "HR", "path": "/HR", "realmRoles": ["hr"] }
+  ],
   "clients": [
     {
       "clientId": "sitemind",
@@ -116,6 +119,17 @@
       "lastName": "Demo",
       "credentials": [{ "type": "password", "value": "carol", "temporary": false }],
       "realmRoles": ["default-roles-sitemind"]
+    },
+    {
+      "username": "dave",
+      "enabled": true,
+      "email": "dave@example.test",
+      "emailVerified": true,
+      "firstName": "Dave",
+      "lastName": "Demo",
+      "credentials": [{ "type": "password", "value": "dave", "temporary": false }],
+      "realmRoles": ["default-roles-sitemind"],
+      "groups": ["/HR"]
     },
     {
       "username": "service-account-sitemind-service",

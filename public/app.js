@@ -1,7 +1,7 @@
 import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
 import {
   checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
-  parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
+  parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, showSourceOrigin, sourcePickLabel,
   stripCodeFence, accountView, loginHref, loginFailed, withoutLoginFlag,
 } from './view-state.js';
 import { patchChildren } from './dom-patch.js';
@@ -521,7 +521,8 @@ function renderCitations(citations) {
     // and then it is noise instead of answer. Two sources can both have a page
     // "Aan de slag", and then this is the only way to see where a source comes
     // from.
-    if (page.source && (state.config?.sources?.length ?? 0) > 1) {
+    // The built-in help is named even with one source; see `showSourceOrigin`.
+    if (page.source && showSourceOrigin(page.sourceId, state.config?.sources?.map((s) => s.id))) {
       a.append(
         Object.assign(document.createElement('span'), {
           className: 'source-origin',
