@@ -5,6 +5,7 @@ import type { SearchWorker } from '../search-worker-client.js';
 import type { WorkQueue } from '../work-queue.js';
 import type { ModelConnection } from '../connection.js';
 import { describeError, errorReply } from '../request.js';
+import type { AuthRuntime } from './auth.js';
 
 /** What `createApp` builds once and every route group shares. */
 export interface AppContext {
@@ -19,8 +20,10 @@ export interface AppContext {
   connection: ModelConnection;
   /** The write token; `null` means the upload routes do not exist. */
   accessToken: string | null;
-  /** The read token for `/mcp`; `null` means `/mcp` does not exist. */
+  /** The static read token for `/mcp`; see `mcpEnabled` for when `/mcp` exists. */
   mcpToken: string | null;
+  /** Who is asking and what they may see; see `routes/auth.ts`. */
+  auth: AuthRuntime;
   describe: (err: unknown) => ClientPayload;
   sendError: (reply: FastifyReply, err: unknown, fallback?: number) => FastifyReply;
 }

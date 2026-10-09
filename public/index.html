@@ -53,6 +53,14 @@
       <div class="topbar-status">
         <span class="pill" data-field="index-pill" hidden></span>
 
+        <!-- Login state. Hidden under auth provider "none": there is nothing
+             to log in to. The name is data from the token, not UI text. -->
+        <div class="account" data-field="account" role="group" aria-label="Account" data-i18n-attr="aria-label:auth.account" hidden>
+          <span class="account-name" data-field="account-name" hidden></span>
+          <a class="account-button" data-field="login" href="/auth/login" data-i18n="auth.login" hidden>Log in</a>
+          <button class="account-button" type="button" data-action="logout" data-i18n="auth.logout" hidden>Log out</button>
+        </div>
+
         <button
           class="iconbtn"
           type="button"
@@ -111,6 +119,8 @@
           <button class="search-submit" type="submit" aria-label="Search" data-i18n-attr="aria-label:search.button">→</button>
         </form>
         <p class="home-meta" data-field="home-meta"></p>
+        <p class="home-hint" data-field="login-failed" role="alert" data-i18n="auth.failed" hidden>Logging in failed. Please try again.</p>
+        <p class="home-hint" data-field="login-hint" data-i18n="auth.more" hidden>Log in to see more sources.</p>
         <ul class="sources-list" data-field="source-list"></ul>
       </section>
 

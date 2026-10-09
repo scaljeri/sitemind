@@ -15,6 +15,7 @@ import { machineRoutes } from './routes/machine.js';
 import { statusRoutes } from './routes/status.js';
 import { askRoutes } from './routes/ask.js';
 import { warmExtractPool } from './extract-pool.js';
+import { authRoutes, buildAuthRuntime, principalHook, type AuthEnv } from './routes/auth.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -53,7 +54,15 @@ export async function createApp(
    * that is the simplest setup as long as an ingress already routes on path.
    */
   machinePort: number | null = null,
+  /**
+   * The secrets of authentication, from the environment: the session
+   * secret, the Keycloak client secret and the roles of the static MCP
+   * token. Checked here, before the store opens, so a missing one stops the
+   * app instead of running it half-configured.
+   */
+  authEnv: AuthEnv = {},
 ) {
+  const auth = buildAuthRuntime(cfg, authEnv, mcpToken?.trim() || null);
   // Without a vector cache budget: this store does no `loadVectors`, that is
   // the work of the search worker. If it were here, it would look as if the app
   // reserves `vectorCacheMiB` twice — and that is exactly the miscalculation
@@ -118,9 +127,14 @@ export async function createApp(
     cfg, store, searchWorker, questions, answers, uploads, connection,
     accessToken: ACCESS_TOKEN,
     mcpToken: mcpToken?.trim() || null,
+    auth,
     ...errors,
   };
 
+  // Before the routes: it resolves who is asking for every route that
+  // returns source data, in `onRequest`.
+  await app.register(principalHook(auth));
+  await app.register(authRoutes(auth));
   await app.register(statusRoutes(ctx));
 
   /**

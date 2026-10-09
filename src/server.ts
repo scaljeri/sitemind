@@ -46,6 +46,11 @@ const startup = createApp(
   readEnv('ACCESS_TOKEN') ?? null,
   mcpToken,
   machinePort,
+  {
+    sessionSecret: readEnv('SESSION_SECRET'),
+    clientSecret: readEnv('KEYCLOAK_CLIENT_SECRET'),
+    mcpTokenRoles: readEnv('MCP_TOKEN_ROLES'),
+  },
 );
 shutdown.starting(startup);
 const { app, machine, connectModels } = await startup;
@@ -60,7 +65,7 @@ try {
 
     if (machine && !shutdown.requested) {
       await machine.listen({ port: machinePort!, host: cfg.server.host });
-      console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readEnv('ACCESS_TOKEN')), Boolean(mcpToken)));
+      console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readEnv('ACCESS_TOKEN')), Boolean(mcpToken) || cfg.auth.provider === 'keycloak'));
     }
     listening = !shutdown.requested;
   }
@@ -69,7 +74,8 @@ try {
   if (!shutdown.requested) throw err;
 }
 if (listening) {
-  if (mcpToken && !machine) console.log(`  MCP → POST /mcp on the same port`);
+  if ((mcpToken || cfg.auth.provider === 'keycloak') && !machine) console.log(`  MCP → POST /mcp on the same port`);
+  if (cfg.auth.provider === 'keycloak') console.log(`  Login → ${cfg.auth.keycloak!.issuer} (client ${cfg.auth.keycloak!.clientId})`);
   console.log('');
 
   // Not `await`: the server is already listening, and a rejection at this top

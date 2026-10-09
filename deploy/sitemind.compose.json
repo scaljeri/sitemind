@@ -1,0 +1,38 @@
+{
+  "title": "SiteMind demo",
+  "subtitle": "Log in as alice, bob or carol and see what changes",
+  "sources": [
+    {
+      "id": "handbook",
+      "title": "Employee handbook"
+    },
+    {
+      "id": "hr",
+      "title": "HR policies",
+      "roles": [
+        "hr"
+      ]
+    },
+    {
+      "id": "engineering",
+      "title": "Engineering runbooks",
+      "roles": [
+        "engineering"
+      ]
+    }
+  ],
+  "auth": {
+    "provider": "keycloak",
+    "keycloak": {
+      "issuer": "http://localhost:8080/realms/sitemind",
+      "backchannelUrl": "http://keycloak:8080/realms/sitemind",
+      "clientId": "sitemind",
+      "publicUrl": "http://localhost:4173"
+    }
+  },
+  "chat": {
+    "host": "http://host.docker.internal:11434",
+    "warmup": false
+  },
+  "embed": null
+}

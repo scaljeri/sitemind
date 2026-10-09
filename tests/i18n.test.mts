@@ -43,12 +43,16 @@ checkedTest('Translations', async (check) => {
     'stats.source', 'stats.updated', 'stats.uploaded', 'stats.undated',
     'stats.empty', 'stats.notinconfig', 'stats.failed', 'stats.never',
     'stats.hybrid', 'stats.keyword',
+    // Logging in: the header control, the hint for anonymous visitors, and the
+    // three error codes the auth routes send.
+    'auth.login', 'auth.logout', 'auth.account', 'auth.more', 'auth.failed',
+    'error.auth', 'error.authunavailable', 'error.csrf',
   ];
   // Words that in that language happen to be identical to the English. By name,
   // so that a real gap does stand out: "Question", "Source", "pages" and
   // "fragments" are simply French.
   const sameAsEnglish = ['stats.sources', 'stats.pages', 'source.aria', 'stats.hybrid', 'sources.label',
-    'answer.heading', 'answer.label', 'search.label', 'stats.source', 'index.pill'];
+    'answer.heading', 'answer.label', 'search.label', 'stats.source', 'index.pill', 'auth.account'];
   // The same for words that in that language happen to be identical to the
   // Dutch. That is not a forgotten translation.
   const sameAsDutch = ['sources.label', 'stats.hybrid'];

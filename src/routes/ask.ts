@@ -1,10 +1,12 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { search, buildCitations } from '../search.js';
 import { buildPrompt, emptyAnswer, parseMode } from '../answer.js';
 import { chatStream, preloadChat } from '../provider.js';
 import { AppError, emptyIndexHint, readLanguage, readQuestion, readSourceFilter } from '../request.js';
 import { clientAbort, openSse } from '../sse.js';
 import type { AppContext } from './context.js';
+import { effectiveFilter, visibleIds } from '../auth.js';
+import { visibleFor } from './auth.js';
 
 /** The two question routes: `/api/search` (passages) and `/api/ask` (the answer). */
 export function askRoutes(ctx: AppContext): FastifyPluginAsync {
@@ -25,8 +27,17 @@ export function askRoutes(ctx: AppContext): FastifyPluginAsync {
    * that does not (any longer) exist we drop instead of returning zero results
    * for it: sources come and go, shared links stay.
    */
-  const sourceFilter = (req: { query: unknown }): Set<string> | null =>
-    readSourceFilter((req.query as { sources?: unknown }).sources, cfg.sources.map((s) => s.id));
+  /**
+   * Read against the *visible* ids, so a source this visitor may not see is
+   * dropped exactly like one that does not exist; then narrowed to what they
+   * may see, so "everything" means everything visible. Both inside the search
+   * query, never after it.
+   */
+  const sourceFilter = (req: FastifyRequest): Set<string> | null => {
+    const visible = visibleFor(cfg, ctx.auth, req);
+    const requested = readSourceFilter((req.query as { sources?: unknown }).sources, visibleIds(cfg.sources, visible));
+    return effectiveFilter(requested, visible);
+  };
 
   /**
    * The language the answer has to be written in, from `?lang=`. An unknown
@@ -93,7 +104,16 @@ export function askRoutes(ctx: AppContext): FastifyPluginAsync {
             throw new AppError('', status.hint ? `${status.message} — ${status.hint}` : status.message);
           }
           // `stats()` counts every table just to answer "is there anything?".
-          if (!store.hasChunks()) {
+          // For a visitor who cannot see every source, "anything" means
+          // anything they may see — otherwise the answer to "is the index
+          // empty?" would differ by what is hidden. The per-source page
+          // counts of `stats()` are cached and cheap.
+          const visible = visibleFor(cfg, ctx.auth, req);
+          const empty = visible === null
+            ? !store.hasChunks()
+            : !store.stats().sources.some((s) => visible.has(s.id) && s.pages > 0);
+          const filter = sourceFilter(req);
+          if (empty) {
             // The extended version is for whoever runs the app and names the command;
             // that belongs in the log and not in the browser of a visitor.
             app.log.warn(explainEmptyIndex());
@@ -107,7 +127,7 @@ export function askRoutes(ctx: AppContext): FastifyPluginAsync {
           // Only the search holds a slot of the shared search queue; the answer
           // waits in `answers`. See there.
           const hits = await questions.run(
-            () => search(q, cfg, searchWorker, sourceFilter(req), abort.signal), abort.signal);
+            () => search(q, cfg, searchWorker, filter, abort.signal), abort.signal);
           if (!hits.length) {
             await stream.send('sources', []);
             await stream.send('token', { text: emptyAnswer(mode, lang) });

@@ -443,7 +443,24 @@ covered by the sources.
 | `POST /api/upload/:source` | Receive a single item or an array; Bearer token required |
 | `POST /api/upload/:source/check` | Compare fingerprints without uploading documents; Bearer token required |
 | `DELETE /api/upload/:source/:id` | Delete a single item explicitly; Bearer token required |
-| `POST /mcp` | MCP over Streamable HTTP; exists only with `SITEMIND_MCP_TOKEN` |
+| `POST /mcp` | MCP over Streamable HTTP; exists with `SITEMIND_MCP_TOKEN` or with auth provider `keycloak` |
+| `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | Browser login; only with auth provider `keycloak` |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for MCP clients; only with auth provider `keycloak` |
+
+## Login and per-source access
+
+A source can be limited to people with a role: `{ "id": "hr", "title": "HR",
+"roles": ["hr"] }`. A source without `roles` stays visible to everyone,
+anonymous visitors included; one with roles to whoever holds at least one of
+them. Who someone is comes from `auth.provider`: `none` (the default, nobody
+logs in — and then `roles` is a startup error), `keycloak` (OpenID Connect
+login in the browser, Bearer tokens for the API and MCP), or `builtin` (reserved,
+not implemented, refuses to start). An invisible source behaves exactly like one
+that does not exist, in the answer, the citations, search, statistics and every
+MCP tool. Uploads keep using `SITEMIND_ACCESS_TOKEN` and are not affected.
+
+`docker compose up --build` starts a local Keycloak with demo users alice (hr),
+bob (engineering) and carol (no roles). See [docs/AUTH.md](docs/AUTH.md).
 
 ## MCP
 

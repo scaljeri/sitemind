@@ -37,6 +37,67 @@ export interface Source {
    * longer crawls and therefore no longer "sees" a page title.
    */
   title: string;
+  /**
+   * Who may see this source: a user sees it when they hold at least one of
+   * these roles. Absent means everyone, anonymous visitors included. Never
+   * an empty array: "nobody" is not a useful source, and an empty list that
+   * silently meant "everyone" would be the most expensive typo in the file.
+   *
+   * Only meaningful with `auth.provider` other than `none`; with `none`,
+   * `loadConfig` refuses it, because "HR only" would otherwise be public.
+   */
+  roles?: string[];
+}
+
+/**
+ * How visitors prove who they are. See `docs/AUTH.md`.
+ *
+ * - `none`: nobody logs in; every source is public. Today's behaviour and the
+ *   default when `auth` is absent.
+ * - `keycloak`: OIDC against a Keycloak realm — a browser login with a
+ *   session cookie, and Bearer tokens for the API and MCP.
+ * - `builtin`: SiteMind's own user store. Not built yet, but selectable so
+ *   the name is reserved; choosing it fails at startup rather than running
+ *   open.
+ */
+export type AuthProvider = 'none' | 'keycloak' | 'builtin';
+
+export interface KeycloakConfig {
+  /** The realm's issuer, exactly as it appears in `iss`: `https://kc.example/realms/acme`. */
+  issuer: string;
+  /** The confidential client SiteMind logs browsers in with. */
+  clientId: string;
+  /**
+   * The audience an API or MCP token has to carry in `aud` when it was not
+   * issued to `clientId` itself. Empty means `clientId`.
+   */
+  audience: string;
+  /**
+   * Where the roles sit in the access token, as a dotted path:
+   * `realm_access.roles` (realm roles) or `resource_access.<client>.roles`.
+   */
+  rolesClaim: string;
+  /**
+   * SiteMind's own external base URL (`https://ask.example.com`). The
+   * redirect URI, the post-logout URI, the cookie's `Secure` flag and the MCP
+   * resource identifier all come from it, so it is required: deriving it
+   * from a `Host` header gets every one of those wrong behind a proxy.
+   */
+  publicUrl: string;
+  /**
+   * Where SiteMind itself reaches the realm, when that differs from the
+   * issuer the browser sees — in docker compose the browser uses
+   * `localhost:8080` and the container `keycloak:8080`. Empty means the
+   * issuer. The discovery document is fetched from here; its `issuer` must
+   * still equal `issuer`.
+   */
+  backchannelUrl: string;
+}
+
+export interface AuthConfig {
+  provider: AuthProvider;
+  /** Present exactly when `provider` is `keycloak`. */
+  keycloak: KeycloakConfig | null;
 }
 
 /** What every model endpoint has in common. */
@@ -187,6 +248,7 @@ export interface AppConfig {
   };
   answerLanguage: string;
   dbPath: string;
+  auth: AuthConfig;
 }
 
 /**
@@ -207,7 +269,7 @@ export function readEnv(name: string): string | undefined {
   return undefined;
 }
 
-const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } = {
+const DEFAULTS: Omit<AppConfig, 'sources' | 'embed' | 'auth'> & { embed: EmbedEndpoint } = {
   title: 'SiteMind',
   subtitle: 'Your site thinks along with you',
   chat: {
@@ -376,7 +438,7 @@ export function checkTypes<T extends object>(base: T, merged: T, where: string, 
  * away along with the crawling.
  */
 export function readSources(sourcesRaw: readonly unknown[]): Source[] {
-  const KNOWN_KEYS = ['id', 'title'];
+  const KNOWN_KEYS = ['id', 'title', 'roles'];
   const seenIds = new Map<string, number>();
   return sourcesRaw.map((entry, i): Source => {
     if (!isRecord(entry)) {
@@ -443,8 +505,132 @@ export function readSources(sourcesRaw: readonly unknown[]): Source[] {
       );
     }
 
-    return { id, title: obj.title.trim() };
+    const roles = readRoles(obj.roles, i);
+    return roles ? { id, title: obj.title.trim(), roles } : { id, title: obj.title.trim() };
   });
+}
+
+/**
+ * `sources[i].roles`: absent, or a non-empty list of non-empty names.
+ *
+ * An empty list is refused rather than read as "everyone": a source somebody
+ * meant to restrict and emptied by accident would otherwise go public without
+ * a word. Leave the key out to mean everyone.
+ */
+function readRoles(raw: unknown, i: number): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(
+      `sources[${i}].roles must be a non-empty list of role names (got: ${JSON.stringify(raw)}). ` +
+        'Leave the key out to make the source visible to everyone.',
+    );
+  }
+  const roles = raw.map((r) => (typeof r === 'string' ? r.trim() : ''));
+  const bad = raw.filter((_r, j) => !roles[j]);
+  if (bad.length) {
+    throw new Error(
+      `sources[${i}].roles may only hold non-empty text (got: ${JSON.stringify(raw)}).`,
+    );
+  }
+  return [...new Set(roles)];
+}
+
+const KEYCLOAK_DEFAULTS: KeycloakConfig = {
+  issuer: '',
+  clientId: '',
+  audience: '',
+  rolesClaim: 'realm_access.roles',
+  publicUrl: '',
+  backchannelUrl: '',
+};
+
+/** An absolute http(s) URL without a trailing slash, or an error naming `where`. */
+function readHttpUrl(value: string, where: string, source: string): string {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error(`${where} in ${source} must be an absolute http(s) URL (got: ${JSON.stringify(value)}).`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`${where} in ${source} must be an absolute http(s) URL (got: ${JSON.stringify(value)}).`);
+  }
+  if (url.search || url.hash) {
+    throw new Error(`${where} in ${source} must not carry a query string or a fragment (got: ${JSON.stringify(value)}).`);
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
+/**
+ * The `auth` section, plus the one rule that crosses into `sources[]`.
+ *
+ * Fails closed in both directions that matter: `builtin` is refused rather
+ * than run open, and a source with `roles` under provider `none` is refused
+ * rather than published — "HR only" must never quietly mean "everyone".
+ */
+export function readAuth(raw: unknown, sources: readonly Source[], source: string): AuthConfig {
+  if (raw !== undefined && !isRecord(raw)) {
+    throw new Error(`auth in ${source} must be an object (got: ${JSON.stringify(raw)}).`);
+  }
+  const obj = raw ?? {};
+  const unknown = Object.keys(obj).filter((k) => !['provider', 'keycloak'].includes(k));
+  if (unknown.length) {
+    throw new Error(
+      `Unknown key(s) ${unknown.map((k) => `"auth.${k}"`).join(', ')} in ${source}. Known are: provider, keycloak.`,
+    );
+  }
+  const provider = obj.provider ?? 'none';
+  if (provider !== 'none' && provider !== 'keycloak' && provider !== 'builtin') {
+    throw new Error(
+      `auth.provider in ${source} must be "none", "keycloak" or "builtin" (got: ${JSON.stringify(provider)}).`,
+    );
+  }
+  if (provider === 'builtin') {
+    throw new Error(
+      `auth.provider "builtin" in ${source} is not implemented yet; use "none" or "keycloak". ` +
+        'SiteMind refuses to start rather than run without the authentication you asked for.',
+    );
+  }
+  if (provider === 'none') {
+    const restricted = sources.filter((s) => s.roles);
+    if (restricted.length) {
+      throw new Error(
+        `Source(s) ${restricted.map((s) => `"${s.id}"`).join(', ')} in ${source} carry "roles", but auth.provider ` +
+          'is "none" — then nobody logs in, and the source would be visible to everyone. ' +
+          'Set auth.provider to "keycloak", or remove "roles".',
+      );
+    }
+    if (obj.keycloak !== undefined) {
+      throw new Error(
+        `auth.keycloak in ${source} does nothing while auth.provider is "none". ` +
+          'Set auth.provider to "keycloak", or remove the section.',
+      );
+    }
+    return { provider, keycloak: null };
+  }
+  if (obj.keycloak === undefined) {
+    throw new Error(
+      `auth.provider is "keycloak" in ${source}, but there is no auth.keycloak section ` +
+        '(issuer, clientId, publicUrl). See docs/AUTH.md.',
+    );
+  }
+  const kc = mergeSection(KEYCLOAK_DEFAULTS, obj.keycloak, 'auth.keycloak', source);
+  for (const key of ['issuer', 'clientId', 'publicUrl'] as const) {
+    if (!kc[key].trim()) throw new Error(`auth.keycloak.${key} in ${source} is required.`);
+  }
+  kc.issuer = readHttpUrl(kc.issuer, 'auth.keycloak.issuer', source);
+  kc.publicUrl = readHttpUrl(kc.publicUrl, 'auth.keycloak.publicUrl', source);
+  if (kc.backchannelUrl.trim()) kc.backchannelUrl = readHttpUrl(kc.backchannelUrl, 'auth.keycloak.backchannelUrl', source);
+  kc.clientId = kc.clientId.trim();
+  kc.audience = kc.audience.trim();
+  kc.rolesClaim = kc.rolesClaim.trim();
+  if (!kc.rolesClaim || kc.rolesClaim.split('.').some((part) => !part)) {
+    throw new Error(
+      `auth.keycloak.rolesClaim in ${source} must be a dotted path such as "realm_access.roles" ` +
+        `(got: ${JSON.stringify(kc.rolesClaim)}).`,
+    );
+  }
+  return { provider, keycloak: kc };
 }
 
 /**
@@ -542,7 +728,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   // path instead of on the volume. After the three name-specific checks above,
   // so that those keep their own, better message.
   const TOP_LEVEL = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
-    'search', 'server', 'answerLanguage', 'dbPath'];
+    'search', 'server', 'answerLanguage', 'dbPath', 'auth'];
   const unknownTop = Object.keys(raw).filter((k) => !TOP_LEVEL.includes(k));
   if (unknownTop.length) {
     throw new Error(
@@ -669,6 +855,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   }
 
   checkCrossFields(chunk, search, abs);
+  const auth = readAuth(raw.auth, sources, abs);
 
   return {
     title: readText(raw, 'title', DEFAULTS.title, abs),
@@ -683,6 +870,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     // The config value is checked even when the environment overrides it: the
     // mistake is still in the file, and it comes back the day the variable goes.
     dbPath: dbPathEnv?.trim() ?? readText(raw, 'dbPath', DEFAULTS.dbPath, abs, true),
+    auth,
   };
 }
 

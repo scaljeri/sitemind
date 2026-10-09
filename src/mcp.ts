@@ -35,6 +35,7 @@ import type { SearchWorker } from './search-worker-client.js';
 import { search } from './search.js';
 import { describeError } from './request.js';
 import type { WorkQueue } from './work-queue.js';
+import { canSee, effectiveFilter, visibleIds } from './auth.js';
 
 /** Upper bound on `limit`; more passages than this fit usefully into no window at all. */
 const MAX_LIMIT = 25;
@@ -68,6 +69,13 @@ export interface McpDeps {
    * queue is shared with the website's own questions.
    */
   signal?: AbortSignal;
+  /**
+   * The sources the caller may see; `null` (the default) is all. Every tool
+   * answers as if the others did not exist: an invisible id is an unknown id,
+   * an invisible page is a page that is not there, and the counts in an
+   * empty-result explanation add up to the visible sources alone.
+   */
+  visible?: Set<string> | null;
 }
 
 /** ISO or `null`. `null` means "the source said nothing", never "old". */
@@ -310,8 +318,10 @@ const LIST_OUTPUT = z.object({
   sources: z.array(z.object({ id: z.string(), title: z.string(), pages: z.number().int() })),
 });
 
-export function createMcpServer({ cfg, store, searchWorker, questions, signal }: McpDeps): McpServer {
+export function createMcpServer({ cfg, store, searchWorker, questions, signal, visible = null }: McpDeps): McpServer {
   const server = new McpServer({ name: 'sitemind', version: '1.0.0' });
+  /** `stats().sources`, narrowed to what the caller may see. */
+  const visibleStats = () => store.stats().sources.filter((s) => canSee(visible, s.id));
 
   server.registerTool(
     'sitemind_search_passages',
@@ -340,17 +350,20 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       // Reject unknown source ids by name, with the list included. Silently
       // ignoring them would give an empty result that cannot be told apart from
       // "there is nothing about this in the index".
-      let filter: Set<string> | null = null;
+      let requested: Set<string> | null = null;
       if (sources?.length) {
-        const known = new Set(cfg.sources.map((s) => s.id));
+        const known = new Set(visibleIds(cfg.sources, visible));
         const unknown = sources.filter((id) => !known.has(id));
         if (unknown.length) {
           return toolError(
             `Unknown source id(s): ${unknown.join(', ')}. Known ids: ${[...known].join(', ')}.`,
           );
         }
-        filter = new Set(sources);
+        requested = new Set(sources);
       }
+      // Nothing requested means everything the caller may see — never `null`
+      // for a caller who cannot see every source.
+      const filter = effectiveFilter(requested, visible);
 
       const pageSize = Math.min(limit ?? cfg.search.topK, MAX_LIMIT);
       const from = offset ?? 0;
@@ -433,12 +446,13 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       return `No passages at offset ${from}: this query yielded ${total} passage(s) in total, ` +
         `so the last usable offset is ${Math.max(0, total - 1)}.`;
     }
-    const stats = store.stats();
+    const sources = visibleStats();
+    const stats = { sources, pages: sources.reduce((n, s) => n + s.pages, 0) };
     if (stats.pages === 0) {
       return 'The index is empty: no source has any pages yet, so there is nothing to search. ' +
         'This is not a failed query — content has to be pushed to POST /api/upload/<source> first.';
     }
-    if (filter) {
+    if (filter && filter.size < sources.length) {
       const chosen = stats.sources.filter((s) => filter.has(s.id));
       const pages = chosen.reduce((n, s) => n + s.pages, 0);
       if (pages === 0) {
@@ -474,7 +488,10 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       annotations: READ_ONLY,
     },
     async ({ pageId, maxChars, offset }) => {
-      const page = store.pageWithChunks(pageId);
+      const found = store.pageWithChunks(pageId);
+      // A page of a source the caller may not see is not there, with the very
+      // same message: a different one would confirm that the id exists.
+      const page = found && canSee(visible, found.source) ? found : null;
       if (!page) {
         return toolError(
           `No page with id ${pageId}. It may have been removed since your search; run sitemind_search_passages again.`,
@@ -533,7 +550,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       // From `stats()`, which is cached. Deliberately not `detailedStats()`:
       // that is a scan over all chunks, and an agent only needs what it can
       // filter on.
-      const sources = store.stats().sources;
+      const sources = visibleStats();
       const text = sources.length
         ? sources.map((s) => `${s.id} — ${s.title} (${s.pages} pages)`).join('\n')
         : 'No sources are configured.';

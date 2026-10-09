@@ -1,0 +1,10 @@
+[
+  {
+    "id": "leave",
+    "url": "https://intranet.example.test/handbook/leave",
+    "title": "Requesting leave",
+    "format": "markdown",
+    "lastUpdated": "2026-09-01",
+    "body": "## Requesting leave {#request}\n\nRequest leave in the portal at least two weeks ahead. Your manager approves it.\n\n## Public holidays {#holidays}\n\nThe office is closed on public holidays; the list is on the intranet."
+  }
+]
