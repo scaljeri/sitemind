@@ -39,6 +39,12 @@ services:
     ports:
       - "${KEYCLOAK_PORT:-8080}:8080"
     volumes:
+      # Keycloak's own database (dev mode: an H2 file under data/h2). Without
+      # this, every user, password and role made in the admin console was
+      # gone as soon as the container was recreated. With it, the demo realm
+      # is imported once: --import-realm skips a realm that already exists,
+      # so later changes in the admin console survive `down` and `up`.
+      - keycloak-data:/opt/keycloak/data
       - ./deploy/keycloak/sitemind-realm.json:/opt/keycloak/data/import/sitemind-realm.json:ro
     # No curl in the image: bash's /dev/tcp against the management port.
     healthcheck:
@@ -81,5 +87,9 @@ services:
     profiles: ["embed"]
     build: ./embedding
 
+# Both survive `docker compose down`; `docker compose down -v` deletes them
+# (the index and every Keycloak change). A changed demo realm file is only
+# imported into an empty keycloak-data volume.
 volumes:
   sitemind-data:
+  keycloak-data:

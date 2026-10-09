@@ -245,6 +245,10 @@ exact commands), then open http://localhost:4173 and log in as one of the demo
 users: `alice` (role `hr`), `bob` (role `engineering`), `carol` (no roles) or
 `dave` (no role of his own, member of the group `HR`, so he inherits `hr` —
 variant 1 above). Their passwords are demo values listed in `docs/AUTH.md`.
+The index and Keycloak's own data are kept in Docker volumes, so users, roles
+and uploaded content survive `docker compose down`; `docker compose down -v`
+starts over from the demo realm.
+
 The Keycloak admin console is http://localhost:8080. If port 8080 is taken on
 your machine, start with `KEYCLOAK_PORT=18080 docker compose up --build`:
 Keycloak moves to that port and SiteMind's issuer follows it.
