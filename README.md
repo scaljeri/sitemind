@@ -39,9 +39,16 @@ Open **http://localhost:4173** and log in. Each user sees different content:
 
 The login server's admin console is http://localhost:8080 (`admin` / `admin`).
 
-**Answers need a chat model.** The demo looks for Ollama on your own machine
-(port 11434). Without it, login and search still work, but the answer says the
-model server is offline. See [OLLAMA.md](OLLAMA.md) to install it.
+**Answers need a chat model.** The demo uses Ollama on your own machine
+(port 11434) with `llama3.1:8b` (`ollama pull llama3.1:8b`). Another server or
+model: `CHAT_HOST=http://192.168.1.20:8000 CHAT_MODEL=my-model docker compose up`.
+Without one, login and search still work, but the answer says the model server
+is offline. See [OLLAMA.md](OLLAMA.md) to install Ollama.
+
+**Smarter search (optional).** By default the demo matches exact words. To also
+find passages that say the same thing in other words, add the search model:
+`SITEMIND_CONFIG=/app/deploy/sitemind.compose-embed.json docker compose --profile embed up --build`
+(the first build downloads about 9 GB).
 
 **Your data is kept.** `docker compose down` keeps uploaded content and users;
 `docker compose down -v` wipes everything and starts over from the demo.
