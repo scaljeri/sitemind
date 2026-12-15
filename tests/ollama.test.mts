@@ -34,6 +34,12 @@ interface Options {
   broken?: boolean;
   /** Sends the headers of `/api/chat` and then never finishes the body. */
   hangingBody?: boolean;
+  /** `/api/tags` without capabilities, like an older Ollama; `/api/show` has them. */
+  noTagCapabilities?: boolean;
+  /** The stream thinks and ends with this reason, without a word of answer. */
+  thinkingOnly?: 'stop' | 'length';
+  /** The stream sends an `{"error": …}` line instead of tokens. */
+  streamError?: boolean;
 }
 
 /** A server that behaves like Ollama: `/api/version` exists, `/v1` does not. */
@@ -49,15 +55,17 @@ function fakeOllama(options: Options = {}) {
     res.setHeader('content-type', 'application/json');
     if (url === '/api/version') return void res.end(JSON.stringify({ version: '0.5.7' }));
     if (url === '/api/tags') {
-      return void res.end(JSON.stringify({ models: [
-        { name: 'qwen2.5:7b', capabilities: ['thinking'] },
-        { name: 'bge-m3:latest', capabilities: [] },
-      ] }));
+      return void res.end(JSON.stringify({ models: options.noTagCapabilities
+        ? [{ name: 'qwen2.5:7b' }, { name: 'bge-m3:latest' }]
+        : [{ name: 'qwen2.5:7b', capabilities: ['thinking'] }, { name: 'bge-m3:latest', capabilities: [] }] }));
     }
     if (url.startsWith('/v1')) { res.statusCode = 404; return void res.end('{}'); }
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      if (url === '/api/show') {
+        return void res.end(JSON.stringify({ capabilities: ['completion', 'thinking'] }));
+      }
       if (url === '/api/chat') {
         const parsed = JSON.parse(body || '{}') as Record<string, unknown>;
         chats.push(parsed);
@@ -68,6 +76,15 @@ function fakeOllama(options: Options = {}) {
         if (options.hangingBody) {
           res.on('close', () => { if (!res.writableFinished) abandoned++; });
           return void res.write('{"message":{"content":"o');
+        }
+        if (parsed.stream && options.streamError) {
+          res.setHeader('content-type', 'application/x-ndjson');
+          return void res.end(`${JSON.stringify({ error: 'an error was encountered while running the model' })}\n`);
+        }
+        if (parsed.stream && options.thinkingOnly) {
+          res.setHeader('content-type', 'application/x-ndjson');
+          res.write(`${JSON.stringify({ message: { content: '', thinking: 'Let me weigh this' }, done: false })}\n`);
+          return void res.end(`${JSON.stringify({ message: { content: '' }, done: true, done_reason: options.thinkingOnly })}\n`);
         }
         if (parsed.stream) {
           res.setHeader('content-type', 'application/x-ndjson');
@@ -275,6 +292,49 @@ test('Ollama protocol', async (t) => {
         assert.equal(status.ok, false);
         assert.match(status.message, /qwen2\.5:32b/);
         assert.match(status.hint ?? '', /ollama pull/);
+      } finally { await close(server); }
+    });
+
+    await t.test('Reasoning without an answer is named, not a silent empty answer', async () => {
+      // `message.thinking` was ignored and `contentChars` never set, so a
+      // thinking-only `stop` ended as an empty answer and `length` as "ask a
+      // shorter question".
+      for (const [reason, pattern] of [['stop', /characters of reasoning/], ['length', /chat\.maxTokens/]] as const) {
+        const { server } = fakeOllama({ thinkingOnly: reason });
+        const port = await listen(server);
+        try {
+          const cfg = await configFor(`http://127.0.0.1:${port}`);
+          let text = '';
+          await assert.rejects(async () => {
+            for await (const token of chatStream(cfg, [{ role: 'user', content: 'hi' }])) text += token;
+          }, pattern, reason);
+          assert.equal(text, '');
+        } finally { await close(server); }
+      }
+    });
+
+    await t.test('Without capabilities in /api/tags, /api/show decides think: false', async () => {
+      // An older Ollama lists no capabilities in /api/tags; reading that as
+      // "cannot think" sent a thinking model no `think: false`.
+      const { server, chats, seen } = fakeOllama({ noTagCapabilities: true });
+      const port = await listen(server);
+      try {
+        const cfg = await configFor(`http://127.0.0.1:${port}`);
+        for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        assert.equal(chats.at(-1)!.think, false, JSON.stringify(chats.at(-1)));
+        assert.equal(seen.filter((u) => u === '/api/show').length, 1, seen.join(', '));
+      } finally { await close(server); }
+    });
+
+    await t.test('An error line in the stream is a server error, not a refused connection', async () => {
+      const { server } = fakeOllama({ streamError: true });
+      const port = await listen(server);
+      try {
+        const cfg = await configFor(`http://127.0.0.1:${port}`);
+        await assert.rejects(async () => {
+          for await (const _ of chatStream(cfg, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        }, (err: unknown) => err instanceof ModelError && err.status === 500 && !/ollama serve/.test(err.hint ?? ''));
       } finally { await close(server); }
     });
   } finally {

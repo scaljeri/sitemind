@@ -46,7 +46,19 @@ checkedTest('Upload script', async (check, t) => {
   let slots: number | undefined;
   let active = 0;
   let maxActive = 0;
+  const registrations: unknown[] = [];
   const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/upload') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const source = JSON.parse(body);
+        registrations.push(source);
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ source: { id: source.id, title: source.title } }));
+      });
+      return;
+    }
     if ((req.url ?? '').endsWith('/check')) {
       checkCalls++;
       if (checkBusy) {
@@ -132,6 +144,7 @@ checkedTest('Upload script', async (check, t) => {
         process.execPath,
         [SCRIPT, ...args],
         {
+          cwd: dir,
           env: { ...process.env, SITEMIND_URL: `http://127.0.0.1:${port}`, SITEMIND_ACCESS_TOKEN: 'x' },
           encoding: 'utf8',
         },
@@ -153,6 +166,7 @@ checkedTest('Upload script', async (check, t) => {
       process.execPath,
       [SCRIPT, ...args],
       {
+        cwd: dir,
         env: { ...process.env, SITEMIND_URL: `http://127.0.0.1:${port}`, SITEMIND_ACCESS_TOKEN: 'x' },
         encoding: 'utf8',
       },
@@ -513,6 +527,18 @@ checkedTest('Upload script', async (check, t) => {
       );
     }
     rmSync(fifoDir, { recursive: true, force: true });
+
+    // An unknown source names the way to register it, and --title registers it.
+    behavior = 'ok';
+    pages = 0;
+    received.length = 0;
+    const unknown = await run(['--source', 'wiki', dir, '--yes']);
+    check('an unknown source without --title names --title', unknown.code === 1 && /--title/.test(unknown.out)
+      && registrations.length === 0 && received.length === 0, unknown.out);
+    const registered = await run(['--source', 'wiki', '--title', 'Team wiki', dir, '--yes']);
+    check('--title registers the source and uploads into it', registered.code === 0
+      && JSON.stringify(registrations) === JSON.stringify([{ id: 'wiki', title: 'Team wiki' }]) && received.length > 0,
+    `${JSON.stringify(registrations)} · ${registered.out}`);
   } finally {
     await close(server);
     rmSync(dir, { recursive: true, force: true });

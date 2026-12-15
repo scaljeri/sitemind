@@ -1,499 +1,326 @@
 # SiteMind
 
-> Give your static site a mind.
+SiteMind indexes documents you upload and answers questions about them with
+citations. It does not crawl sources itself: you push content with the included
+scripts or HTTP API, and run the models locally (Ollama) or on an
+OpenAI-compatible server (vLLM, llama.cpp). Run it on your own machine or
+deploy it to Kubernetes. Login is optional; see
+[Optional Keycloak login](#optional-keycloak-login).
 
-SiteMind receives documents through an upload API, indexes them in SQLite and
-answers questions with citations. The app does not fetch websites or exports by
-itself. Your own exporter supplies the content — from Jira, Confluence, a static
-site or a collection of notes, for example.
+![SiteMind answering a question with numbered citations to the uploaded pages](docs/images/sitemind.png)
 
-```text
-exporter → upload → extraction → chunks → embeddings → SQLite
-question → question embedding → keywords + vectors → context → model → answer
+## Quick start
+
+### 1. Choose your model server
+
+SiteMind uses a chat model for answers and an embedding model for search.
+If you already run an OpenAI-compatible server (such as vLLM or llama.cpp),
+skip the downloads and set its URL and model names in `.env` in step 2.
+
+For a local setup with Ollama, start Ollama first (`ollama serve` if it is
+not already running), then download SiteMind's two default models:
+
+```bash
+ollama pull mistral-small:24b   # chat
+ollama pull bge-m3              # embeddings
 ```
 
-The models run on Ollama or on an OpenAI-compatible model server. Content is sent
-to the configured model endpoints; use local endpoints if the content has to stay
-on your own machine.
+For help choosing models, see [MODEL-CHOICE.md](MODEL-CHOICE.md).
 
-## Getting started
+### 2. Create `.env`
 
-Node 24 or newer is required.
+Requires Node.js 24 or newer:
+
+```bash
+node scripts/setup.js
+```
+
+This configures your model servers and generates `SITEMIND_ACCESS_TOKEN`
+(required for uploading content). You can also copy `.env.example` and edit it
+by hand.
+
+### 3. Start SiteMind
+
+**With Docker Compose** (Docker or Podman):
+
+```bash
+# Without login
+docker compose up --build
+
+# With local Keycloak login (sign in as alice / alice)
+docker compose -f compose.yaml -f compose.keycloak.yaml up --build
+```
+
+Using Podman? Run `./start.sh --build` to start the Keycloak stack (it also
+handles an internal `ca-bundle.pem` automatically). See
+[Docker Compose and Podman](#docker-compose-and-podman) for details.
+
+**With Node** (Node.js 24+ with built-in SQLite):
 
 ```bash
 npm ci
-ollama serve
-ollama pull bge-m3
-ollama pull mistral-small:24b
-```
-
-Put `SITEMIND_ACCESS_TOKEN` in your environment or in `.env` and start the app:
-
-```bash
 npm start
-# http://127.0.0.1:4173
 ```
 
-`npm start` is three processes (`npm` → `sh -c` → `node`), and a signal sent to
-npm's PID alone never reaches the app: SIGTERM or SIGHUP leaves it running as an
-orphan with its WAL open. A terminal's Ctrl+C signals the whole group and is fine.
-Under a supervisor that signals one PID (systemd with `KillMode=process`, a plain
-`kill <pid>`), run `node --import tsx src/server.ts` instead, as the Dockerfile
-does — not the bare `tsx` binary either, which does not pass SIGHUP on at all.
+Open **http://127.0.0.1:4173** (use this exact address, not `localhost`).
 
-Without a token the upload and delete routes do not exist. The search routes stay
-available. The server remains reachable while the model server is not ready yet,
-and it retries the connection. No crawl starts automatically.
+### 4. Add your first content
 
-The example config contains the source `astro-docs`. Create a JSON export and
-upload it:
+The index starts empty. Push a local folder of documents (Markdown, text, HTML,
+PDF, Word `.docx`) or crawl a website:
 
 ```bash
-node scripts/upload.js --source astro-docs ./export
+# Upload a local folder
+node scripts/upload-folder.js --source my-docs --title "My documents" ./documents
+
+# Or crawl a website
+node scripts/crawl.js --source my-site --title "My docs" https://docs.example.com/
 ```
 
-A file contains a single item or an array of items:
-
-```json
-{
-  "id": "plugins",
-  "url": "https://example.test/plugins",
-  "title": "Configuring plugins",
-  "lastUpdated": "2026-09-10T12:00:00Z",
-  "format": "markdown",
-  "body": "## Configuration\n\nAdd the plugin to the configuration and restart the application."
-}
-```
-
-See [docs/README.md](docs/README.md) for the item format and examples per source
-system, and [embedding/README.md](embedding/README.md) for the embedding
-endpoint.
-
-## Large imports
-
-By default the upload script sends at most **50 items per request**, with **four
-requests at a time** and a target limit of **1 MiB of JSON per batch**. It reads
-files and JSON arrays item by item and holds at most four active batches plus one
-upload buffer. A large array file does not have to fit in memory as a whole. A
-single item may contain at most 64 MiB of JSON input; larger items are rejected
-locally, after which the remaining items continue. The app's own limit may be
-lower.
-
-```bash
-node scripts/upload.js --source astro-docs ./export --batch-size 50 --concurrency 4
-```
-
-- `--batch-bytes`: upper bound for batches; a single larger item goes on its own.
-  The server reports its own limit when you sign in. On HTTP 413 the script
-  splits a batch further; an individual item that is too large is reported as a
-  failure.
-- `--timeout`: seconds of silence from the app before a request is given up on,
-  120 by default. The app streams each item's outcome and a keep-alive line every
-  15 seconds while it works, so a batch that embeds for an hour is fine; against
-  an older app without streaming it is the deadline of the whole request. Items
-  that have started when a client gives up are still committed by the app (in
-  groups of whatever finished within ~15 ms). After a timeout or a broken
-  connection the script asks the fingerprint check which items did land and
-  counts those as `new` or `updated` (or `recovered` when the app cannot say
-  which); a lost item whose connection broke is sent once more.
-- `--concurrency`: without this flag the app's number of embedding slots
-  (`server.embedConcurrency`) is the ceiling. More concurrent requests than slots
-  produce no extra throughput, only waiting time within the deadline.
-- Ctrl+C (and SIGTERM or SIGHUP) aborts the requests in flight, sends nothing new
-  and prints the summary so far: handled, in flight and not sent (exit code 130,
-  143 or 129). Running the same command again resumes: whatever is already
-  stored is skipped, and it verifies what was in flight.
-- Two items with a different `id` but the same `url` are both stored, as two
-  pages. The script counts them in the final line; check your export when it
-  does.
-- HTTP 429 and 5xx are retried within limits: a 429 up to eight times over about
-  four minutes, a 5xx or a refused connection three times. Each pause is the
-  longer of `Retry-After` and the backoff, at most 60 seconds, with a small
-  random spread.
-- On a repeat run the script first compares fingerprints and only sends changed
-  documents. `--no-check` turns that optimization off; `--force` skips both the
-  check and vector reuse. An empty source receives documents right away. An older
-  app without this capability receives ordinary uploads.
-- Progress is shown on fixed terminal lines: a bar with a percentage and
-  `(processed out of total)`, below it skipped/failed/updated/new and then
-  items/second and ETA. The final block shows requests, bytes, retries and server
-  times; concurrent work overlaps, so those times do not add up to the wall-clock
-  runtime.
-
-A visible counting phase first counts the number of items, including items inside
-JSON arrays. It streams at most four files at a time and releases every item after
-counting it. That costs an extra read pass, so the upload can show an exact total.
-Use an unchanged export during the run; if files do change, the counter is
-corrected. Streams and FIFOs are not read in advance: their total stays `?` until
-they have been read.
-
-Invalid regular JSON files are discovered while counting and rejected before the
-upload starts. If a file changes afterwards, or an error appears in a FIFO, then
-earlier items may already have been processed: a file is not a transaction.
-
-```text
-[#########---------------------------] 25% (5000 out of 20000)
-Skipped:   120   Failed:     3   Updated:    77   New:  4800
-8.2 items/s   ETA: ~1830s
-```
-
-The bar counts finished items, failures included. Rejected input counts under
-`Failed`; an unreadable or invalid JSON file counts as one failure. Individual
-item lines appear only with `--verbose`, above the progress. Failure details are
-also listed at the end. With redirected output you get periodic snapshots without
-terminal control codes; `--quiet` shows only the final result.
-
-The app bundles embedding input from several items, bounded by count and by bytes.
-On a small change, vectors of identical chunks stay usable within the same item
-and model. Title and heading context are part of that. Storage stays atomic per
-item, and concurrent changes to the same `(source, id)` keep being executed one
-after another. SQLite statements are reused.
-
-Existing databases automatically get an `input_hash` column. The first repeat
-import fills it in through ordinary uploads, preserving existing embeddings for
-unchanged content; later runs can send fingerprints only.
-
-Measure the upload pipeline with temporary data and a simulated model server:
-
-```bash
-npm run benchmark:upload -- 200
-```
-
-This compares the current code with one item per request and one concurrent
-request against the bulk defaults and a repeat import. The stub waits 25 ms per
-embedding request; every upload and check request gets an extra 20 ms of delay. A
-measurement with 200 single-chunk items gave 11.81 s serially, 0.41 s for the bulk
-import (8 embedding requests instead of 200), and 0.12 s on a repeat run. This
-shows pipeline overhead; the gain with a real model depends on hardware, text
-length and batch capacity. The benchmark never opens your own index.
-
-## Identity, updating and deleting
-
-**An item is identified by `(source, id)`.** That combination updates the same
-item on a following upload. A different source or ID is a different item, even
-when the URL is the same. URL is metadata and the destination of a citation; it
-does not determine which item gets overwritten.
-
-The app keeps a hash of content, title and format. Identical content is skipped.
-If only the URL or `lastUpdated` changes, the metadata is updated while the
-existing embeddings are kept. Different content or a different embedding model is
-indexed again. `--force` processes identical content as well. The API reports
-duplicate IDs within the same request; the upload script checks IDs across the
-whole import. Different IDs may share the same URL. Records without a content hash
-are processed once, even when the date is unchanged.
-
-An item left out of an upload is not deleted: the API cannot know whether you are
-offering a complete export or a single change. So delete a vanished item
-explicitly:
-
-```bash
-curl -X DELETE \
-  -H "Authorization: Bearer $SITEMIND_ACCESS_TOKEN" \
-  http://127.0.0.1:4173/api/upload/astro-docs/plugins
-```
-
-The response contains `status: "deleted"` or `"not_found"`. Repeating is safe; the
-other sources and items stay in place. URL-encode source and ID as a path segment.
-An upload without usable text reports `failed` and keeps the existing page.
-Deleting is done explicitly through DELETE.
-
-To prevent uncontrolled expansion, extraction accepts at most 256 columns, 10,000
-rows, 100,000 expanded cells (including the Markdown separator row) and 2 million
-characters per table. The whole document may contain at most 8 million extracted
-characters. Exceeding that reports `failed` with the reason; split the item up in
-that case. Other items in the batch are still processed.
-
-Removing a whole source from `sources[]` cleans up its content at the next server
-startup. So keep source IDs stable. A title may change.
-
-Existing databases with globally unique URLs are converted atomically when opened.
-Page IDs, chunks, embeddings and metadata are preserved. An even older database
-with the column `site` asks you to supply the content again under explicit source
-IDs.
+See [Adding content](#adding-content) for Jira imports, prepared JSON exports
+and the upload API.
 
 ## Configuration
 
-`sitemind.config.json` holds the configuration. You pick a different file with
-`SITEMIND_CONFIG=./other-config.json npm start`.
+Settings come from two files:
 
-```json
-{
-  "title": "SiteMind",
-  "subtitle": "Your site thinks along with you",
-  "sources": [{ "id": "astro-docs", "title": "Astro documentation" }],
-  "chat": {
-    "host": "http://127.0.0.1:11434",
-    "model": "mistral-small:24b",
-    "protocol": "auto",
-    "temperature": 0.2,
-    "numCtx": 8192,
-    "maxTokens": 1500,
-    "startupTimeoutMs": 30000,
-    "keepAlive": "10m",
-    "warmup": true,
-    "foldSystemPrompt": false,
-    "firstTokenTimeoutMs": 600000,
-    "preload": true
-  },
-  "embed": {
-    "host": "http://127.0.0.1:11434",
-    "model": "bge-m3",
-    "protocol": "auto",
-    "keepAlive": "10m"
-  },
-  "chunk": { "targetChars": 1400, "overlapChars": 200, "minChars": 120, "stripTopLevelChrome": true },
-  "search": {
-    "candidates": 60,
-    "topK": 8,
-    "minScore": 0,
-    "minVectorScore": 0.35,
-    "recencyBoost": 0.05,
-    "recencyHalfLifeDays": 365
-  },
-  "server": {
-    "port": 4173,
-    "host": "127.0.0.1",
-    "maxUploadBytes": 8388608,
-    "questionConcurrency": 2,
-    "uploadConcurrency": 4,
-    "uploadItemConcurrency": 24,
-    "embedConcurrency": 2,
-    "embedBatchSize": 32,
-    "embedBatchBytes": 131072,
-    "maxQueuedRequests": 16
-  },
-  "answerLanguage": "auto",
-  "dbPath": "data/index.db"
-}
-```
+- [`.env`](.env.example): tokens, model hosts, optional Keycloak settings and
+  per-host overrides.
+- [`sitemind.config.json`](sitemind.config.json): shared defaults for answers,
+  chunking, search and the server. No source or model endpoint needs to be
+  added to this file to use the import scripts.
 
-- `protocol`: `auto`, `ollama` or `openai`. An empty model name is discovered.
-- `embed: null`: uploading and searching without vectors, through FTS5 only.
-  Without FTS5 *and* without an embedding provider, searching is unavailable.
-- `numCtx`: context window. For an OpenAI-compatible server this has to match its
-  configured window. `maxTokens` is reserved in full before context selection. The
-  token estimate uses UTF-8 bytes and a safety margin; the exact tokenizer stays
-  model-dependent.
-- `minVectorScore`: cosine lower bound before RRF, from 0 to 1. The default of 0.35
-  is a starting value, not a certainty calibrated for every model. Keyword matches
-  remain valid in their own right. Tune the bound against your own evaluation
-  questions.
-- `minScore`: lower bound after RRF, before recency weighting; this is not a cosine
-  score. With equal weights the maximum is roughly 0.033 for two search methods.
-- `recencyBoost`: influence of age, from 0 to 1; 0 disables it. Items without a
-  date weigh in neutrally. Keep it small: it multiplies RRF scores that differ
-  by only a few percent per rank, so 0.15 already let a brand-new but unrelated
-  page climb about twenty places.
-- `maxUploadBytes`: upper bound for the whole HTTP upload request, 8 MiB by
-  default.
-- `firstTokenTimeoutMs`: how long an answer may take to its first token (model
-  load, queueing, prompt evaluation); 10 minutes by default. After the first token
-  a minute of silence ends the answer. A timeout while the model server still
-  answers does not put the app offline.
-- `preload`: Ollama only. Starts loading the chat model, with the same
-  `keepAlive` and `numCtx`, while the search for a question runs.
-- `questionConcurrency` and `uploadConcurrency`: maximum active work per category.
-  `questionConcurrency` bounds searches (site, `/api/search`, MCP) and, as a
-  separate queue, streaming answers: a long answer no longer blocks a search.
-  Changes to the same item are always serialized.
-- `uploadItemConcurrency`: maximum active items per upload request (24 by
-  default). With four active requests that means at most 96 items being
-  processed at once. Their embeddings still share `embedConcurrency` requests;
-  the rest is extraction and storage, which a fast embedder leaves as the
-  bottleneck.
-- `embedBatchSize` and `embedBatchBytes`: at most 32 texts and 128 KiB of UTF-8
-  text per document embedding request. A single larger text goes on its own; a
-  model that rejects a batch with 400/413/422 is retried with smaller batches.
-  On a slow embedder (a CPU) the app shrinks batches further, to about two
-  seconds of work each, so that a question during an upload waits for at most
-  one short batch; on a CPU that costs no throughput.
-- `embedConcurrency`: how many embedding requests the app sends to the embed
-  server at once, for questions and documents together. Set it to what the
-  server really computes in parallel. Document batches use every slot, except
-  for 30 seconds after a question: then they leave one free, so the follow-up
-  questions do not wait behind them. The first question after a quiet spell
-  waits for the first batch to finish, which the batch sizing keeps short. The
-  default of 2 suits a CPU Ollama, which computes one request at a time.
-  A GPU server that runs several requests in parallel (Ollama with
-  `OLLAMA_NUM_PARALLEL=4`, vLLM, TEI) indexes faster with `"embedConcurrency":
-  4`; more slots than the server computes in parallel give no extra throughput.
-  The embed deadline counts from the host's last answer to one of the app's
-  requests, so a request that waits behind another inside the server does not
-  time out on that wait.
-- `maxQueuedRequests`: maximum waiting requests per queue. A full queue yields
-  HTTP 429, or an error event on an SSE stream that is already open.
+Set personal model hosts and names in `.env`. Without overrides SiteMind uses
+`mistral-small:24b` and `bge-m3` on local Ollama. Protocol detection is automatic;
+existing `chat` and `embed` overrides (including `protocol`) remain supported.
+Set a model name to an empty string for model discovery, or `"embed": null` in
+JSON for keyword-only search.
 
-Environment variables: `SITEMIND_CHAT_HOST`, `SITEMIND_CHAT_MODEL`,
-`SITEMIND_EMBED_HOST`, `SITEMIND_EMBED_MODEL`, `SITEMIND_HOST`, `SITEMIND_PORT`,
-`SITEMIND_DB_PATH` (beats `dbPath` in the config),
-`SITEMIND_ACCESS_TOKEN`, `SITEMIND_MCP_TOKEN`, `SITEMIND_MCP_PORT`, `SITEMIND_VECTOR_CACHE_MIB` and
-`SITEMIND_CONFIG`. The specific host variables beat the fallback on
-`OLLAMA_HOST`. See also [.env.example](.env.example).
+By default sources are registered through the upload API and stored in the
+database. Existing `sources` declarations still work. If an existing index
+contains unregistered sources, omitting `sources` stops startup instead of
+deleting their pages: restore the previous declarations, including their roles.
+An explicit `sources` array still prunes removed declarations as before.
 
-## Answers and source selection
+Key environment variables (full list in [`.env.example`](.env.example)):
 
-`?q=…` shows a generated HTML page. `?q=…&refs=true` shows Markdown with
-citations. Both modes preserve `?sources=a,b` and `?lang=nl`. The interface speaks
-Dutch, English, German, French and Spanish. The chosen language also steers the
-answering model.
-
-The HTML is sanitized against an allowlist. The formatting vocabulary lives in
-[skills/page-render.md](skills/page-render.md), [public/page.css](public/page.css)
-and [public/sanitize.js](public/sanitize.js). Keep those three in step when you
-change something. The prompt text is re-read when the file's timestamp changes.
-
-A stream without a closing message, or one that hits a token limit, is reported as
-incomplete. Text already received stays readable; it is not presented as a
-successful answer. Closing a connection cancels waiting work and model requests.
-With shared question embeddings the model request stops as soon as the last
-interested visitor leaves.
-
-## Measuring performance and search quality
-
-For every passage the answering model gets the page title, section, source, URL and
-real modification date from `lastUpdated`. The upload date does not count as a
-change in content. Missing dates stay explicitly unknown. Recency already weighs
-into the search ranking through `recencyBoost` (0.05 by default) and
-`recencyHalfLifeDays` (365); these values were measured on a small corpus and are
-not a calibration for every dataset.
-
-Both answer modes get the same instructions for content and tone: answer the
-question directly, prefer more recent information when content is comparable, but
-take audience, version, status and effective date into account. Conflicts have to
-stay visible, with citations to both pages. A recent edit is not in itself proof
-that an old rule has lapsed.
-
-Identical passages within the same page and section do not take up an extra result
-slot. The source metadata counts in full toward the estimated context budget. Only
-passages actually handed to the model appear as sources. General style instructions
-steer toward a natural, human and businesslike tone. Titles and phrasing follow
-from the question and the content; there are no fixed titles or topic-bound answer
-formulas. The opening makes the topic and the answer clear. There is no minimum
-length that would require filler. These are model instructions; test the actual
-answers against your own questions and expected source pages as well. The
-regression tests guard ranking, metadata hand-off, deduplication and context
-budget, not free-form model output.
-
-SQLite retrieval and vector search run in a separate worker. Vectors are cached per
-page; an upload reloads only the changed page. The source filter is applied before
-loading. `search.vectorCacheMiB` bounds the cache; the shipped config sets 4096,
-and `SITEMIND_VECTOR_CACHE_MIB` overrides it per host. 0 turns caching off. The
-bound is a ceiling and not a reservation: the cache fills lazily, one page at a
-time, so a bound above what your index needs costs nothing. Full is full —
-nothing is evicted to make room, because a search scans the pages in a fixed
-order and LRU would throw away exactly the page that is due again shortly. Room
-comes free through revision invalidation. Pages with more than 8 MiB of vectors
-are read in bounded blocks. Cancellation is checked during loading as well. The
-cache reacts to changes made by another app process through durable change
-markers. Every cached page is scanned in full: a Cauchy-Schwarz bound in front of
-the cosine pruned 0% of blocks on real data and cost 18-21%, so it is gone.
-
-The raw vector matrices use `chunks × dimensions × 4` bytes; the cache bound also
-counts chunk-ID arrays. Temporary read buffers, metadata and SQLite fall outside
-that bound. Question embeddings have an LRU cache of at most 256 questions and
-five minutes; identical concurrent questions share that work. The browser redraws
-the growing text at most ten times per second.
-
-```bash
-npm run benchmark
-npm run benchmark -- 100000
-```
-
-The benchmark only ever creates temporary synthetic databases. It measures
-cold/warm vector searches, searching after an upload, and the delay of a timer on
-the main thread while the worker searches. Embedding and generation time are not
-included.
-
-For real search quality, create your own file with expected source URLs:
-
-```json
-[
-  { "question": "How do I configure plugins?", "expectedUrls": ["https://example.test/plugins"] },
-  { "question": "What does a flight to Mars cost?", "expectedUrls": [] }
-]
-```
-
-An empty list means there is no answer in the index. With `sources` you can pin the
-source selection per evaluation question. See
-[tests/fixtures/relevance.json](tests/fixtures/relevance.json) for an example;
-adapt the content and the expectations to your own index.
-
-```bash
-npm run evaluate -- ./questions.json http://127.0.0.1:4173
-```
-
-The evaluator reports recall within the configured top-K, correct rejection of
-unanswerable questions, and average retrieval time. Compare different
-`minVectorScore` values against the same questions, including paraphrases and
-exact codes. The score bound does not prove that every sentence the model writes is
-covered by the sources.
-
-## Endpoints
-
-| Endpoint | Function |
+| Variable | Purpose |
 | --- | --- |
-| `GET /api/config` | Public configuration and sources |
-| `GET /api/status` | Index size, model connection, search worker and store writer health; always 200 |
-| `GET /api/health` | Liveness: 503 once the search worker or the store writer has stopped for good |
-| `GET /api/stats` | Statistics per source |
-| `GET /api/search?q=…` | Retrieval with sources and rankings |
-| `GET /api/ask?q=…` | SSE: `mode`, `sources`, `token`, followed by `done` or `error` |
-| `POST /api/ollama/reconnect` | Check the model connection again |
-| `GET /api/upload` | Check the token and list the sources; Bearer token required |
-| `POST /api/upload/:source` | Receive a single item or an array; Bearer token required |
-| `POST /api/upload/:source/check` | Compare fingerprints without uploading documents; Bearer token required |
-| `DELETE /api/upload/:source/:id` | Delete a single item explicitly; Bearer token required |
-| `POST /mcp` | MCP over Streamable HTTP; exists only with `SITEMIND_MCP_TOKEN` |
+| `SITEMIND_ACCESS_TOKEN` | Enables upload and delete endpoints (`/api/upload/*`). Without it they are disabled. |
+| `SITEMIND_MCP_TOKEN` | Enables the read-only `/mcp` endpoint for AI clients ([docs/MCP.md](docs/MCP.md)). |
+| `SITEMIND_CHAT_HOST`, `SITEMIND_EMBED_HOST` | Model server URLs (override `sitemind.config.json`). |
+| `SITEMIND_CHAT_MODEL`, `SITEMIND_EMBED_MODEL` | Model names (override `sitemind.config.json`). |
+| `SITEMIND_DATA_DIR` | Host directory for SQLite storage in Docker Compose (default: named volume). |
+| `SITEMIND_DEBUG` | Set `true` to log per-step question timings (default `true` in Compose). |
 
-## MCP
+## Adding content
 
-The index can also be reached as a set of tools for an AI client:
-`sitemind_search_passages`, `sitemind_get_page` and `sitemind_list_sources`
-over the Model Context Protocol. Set
-`SITEMIND_MCP_TOKEN` and the route exists; with `SITEMIND_MCP_PORT`, `/mcp` and
-`/api/upload/*` move to a port of their own, so you can shield them separately.
-See [docs/MCP.md](docs/MCP.md).
+All import scripts read `SITEMIND_ACCESS_TOKEN` and `SITEMIND_URL` (default
+`http://127.0.0.1:4173`) from `.env`, register new sources automatically, skip
+unchanged items on reruns, and never delete items that disappeared at the
+source. Run any script with `--help` for all options.
 
-## Tests and files
+An item is identified by its `id` within the source; a SHA-256 hash of its
+content decides whether it changed. The same `id` with new content replaces the
+old version, and the same content under a new `id` is stored as a second item.
+The crawler and the folder uploader derive the `id` from the URL, so a moved
+page becomes a new item and the old one stays until you delete it. See
+[docs/README.md](docs/README.md#identity-and-updates-id-plus-a-content-hash).
 
-```bash
-npm run typecheck
-npm test
-```
+### Local documents
 
-The tests use temporary databases and local model stubs. No running Ollama model is
-needed. The HTTP integration tests also check upload decisions, metadata updates,
-deletions, migration preservation and incomplete answers.
-
-`src/server.ts` starts the process; `src/app.ts` builds the testable Fastify app.
-`src/ingest.ts` decides about reuse and updates. `src/store.ts` manages SQLite
-(opening and migrations in `src/store-schema.ts`, the vector cache in
-`src/vector-cache.ts`),
-`src/search-worker*` the worker and `src/search.ts` the ranking.
-
-## Docker and backups
+Requires `npm ci` (run from a local checkout, not inside the container image):
 
 ```bash
-docker build -t sitemind .
-docker run -p 4173:4173 -v sitemind-data:/data \
-  -e SITEMIND_CHAT_HOST=http://modelserver:11434 \
-  -e SITEMIND_EMBED_HOST=http://modelserver:11434 \
-  -e SITEMIND_ACCESS_TOKEN sitemind
+node scripts/upload-folder.js --source local-docs --title "Local documents" ./documents
 ```
 
-The container listens on `0.0.0.0` by default. Use a persistent volume for `/data`
-(the image sets `SITEMIND_DB_PATH=/data/index.db`); the index is not in the image.
-In Kubernetes that is one `volumeMount` on `/data` with `fsGroup: 10001`;
-`k8s/deployment.yaml` is a complete example (Secret, PVC, Deployment with
-`Recreate`, ClusterIP Service) with the reasoning included. The healthcheck and
-the livenessProbe use `GET /api/health`, which ignores the model server (a model
-outage does not cause a restart loop) and answers 503 only once the search worker
-or the store writer has stopped for good. A shutdown with an upload in flight may
-take up to 40 s; give `docker stop` `-t 45` (the manifest sets
-`terminationGracePeriodSeconds: 45`).
+Supports text, Markdown, HTML, searchable PDF and `.docx` (scanned PDFs need
+OCR first; old `.doc` files must be converted). Run without arguments for
+interactive prompts; settings are remembered in `.upload-folder.json` so reruns
+need only `--source local-docs`. Citations use `file://` links. See
+[docs/README.md](docs/README.md#uploading-a-folder-of-documents) for details.
 
-SQLite uses WAL. For a simple consistent backup: stop the app and then copy the
-whole data directory. Separate copies of a live database and its WAL files taken at
-different moments are not a consistent snapshot. For online backups, use SQLite's
-backup functionality. Keep a backup available before a database migration or a
-change of source IDs.
+### Website crawler
+
+Requires `npm ci`:
+
+```bash
+node scripts/crawl.js --source my-docs --title "My documentation" https://docs.example.com/
+```
+
+Crawls links on the same origin under the starting path (default limit: 500
+pages, override with `--max-pages`). Run without arguments for interactive
+prompts; settings are saved in `.crawl.json` so reruns need only `--source`.
+For a website that requires a Bearer token, set `CRAWL_TOKEN` in `.env`
+(without `Bearer `; sent only to the crawled origin). Does not render
+JavaScript or interpret `robots.txt`.
+
+### Jira Data Center / Server
+
+Add your Jira settings to `.env`:
+
+```dotenv
+JIRA_URL=https://jira.example.com
+JIRA_TOKEN=your-personal-access-token
+JIRA_PROJECT=PROJ
+```
+
+Then run:
+
+```bash
+node scripts/jira.js --project PROJ
+```
+
+Uploads each issue and its comments with deep-link anchors. Reruns use the
+last completed run for the same Jira instance, project, SiteMind address and
+source, with one hour of overlap. An empty source or an older checkpoint
+without endpoint information gets a full import. Use `--full` to request one.
+Behind an internal CA, pass `--ca ca-bundle.pem` or set `JIRA_CA_FILE` in `.env`. Jira Cloud is
+not supported. See [docs/JIRA.md](docs/JIRA.md).
+
+### Prepared JSON items and HTTP API
+
+```bash
+node scripts/upload.js --source my-docs --title "My docs" ./export
+```
+
+Uploads UTF-8 JSON files containing items with `id`, `url`, `title` and `body` (no
+`npm ci` needed — `scripts/upload.js` is standalone). See
+[docs/README.md](docs/README.md) for the item format.
+
+You can also manage sources directly via HTTP using `SITEMIND_ACCESS_TOKEN`:
+- `POST /api/upload` with `{ "id", "title", "url"? }` registers a source.
+- `DELETE /api/upload/<id>` removes an API-registered source and its pages.
+  (Sources defined in `sitemind.config.json` are removed by editing the config
+  and restarting.)
+
+## Docker Compose and Podman
+
+The Compose setup is for local testing and binds to `127.0.0.1`. In Compose,
+use container-reachable model addresses such as `host.docker.internal` (not
+`localhost`). `sitemind.config.json` is baked into the image, so changes there
+require `--build`.
+
+- **Without login:** `docker compose up --build`
+- **With Keycloak:** `docker compose -f compose.yaml -f compose.keycloak.yaml up --build`
+  Sign in at http://127.0.0.1:4173 as **alice / alice** (Keycloak admin at
+  http://127.0.0.1:8080 as **admin / admin**, realm `sitemind`). These are
+  public test credentials — never use them in production.
+- **Linux (Docker Engine):** add `-f compose.linux.yaml` for
+  `host.docker.internal` and ensure Ollama listens on an interface reachable
+  from containers.
+- **Host storage:** set `SITEMIND_DATA_DIR=./data` in `.env` (folder must be
+  writable by UID `10001`). Always stop the stack (`docker compose down`,
+  without `-v`) before switching modes or copying SQLite files (`index.db` plus
+  its `-wal`/`-shm` files).
+- **Internal HTTPS CA:** place your PEM bundle in `ca-bundle.pem` at the repo
+  root (ignored by Git):
+  - Docker (BuildKit): add `-f compose.ca.yaml` to your `docker compose`
+    command.
+  - Podman: run `./start.sh --build`, or build manually with
+    `podman build --secret id=npm_ca,src=ca-bundle.pem -t localhost/sitemind:local .`
+    and start with `podman compose ... up --no-build`.
+- **Slow first answer?** Compose enables `SITEMIND_DEBUG=true` so logs show
+  where time is spent (queue, embedding, index lookup, first token). A long
+  wait before the first token is usually Ollama loading the chat model.
+  `chat.firstTokenTimeoutMs` (default: 600,000 ms) includes waiting for response
+  headers; once tokens arrive, only silence times out, not the whole answer.
+  Set `SITEMIND_DEBUG=false` in `.env` to quiet the logs.
+
+## Optional Keycloak login
+
+Login is off by default. To enable it in your own environment, create a
+confidential OpenID Connect client in your Keycloak realm with **Standard Flow**
+enabled, set its redirect URI to `https://sitemind.example/auth/callback`, and
+add `https://sitemind.example/` to **Valid post logout redirect URIs**.
+
+Add these variables to `.env` (or your secret manager):
+
+```dotenv
+KEYCLOAK_ENABLED=true
+KEYCLOAK_ISSUER_URL=https://keycloak.example/realms/sitemind
+KEYCLOAK_CLIENT_ID=sitemind
+KEYCLOAK_CLIENT_SECRET=your-client-secret
+KEYCLOAK_REDIRECT_URI=https://sitemind.example/auth/callback
+SITEMIND_AUTH_SESSION_SECRET=at-least-32-random-bytes
+```
+
+Generate a session secret with:
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Notes:
+- `KEYCLOAK_ISSUER_URL` is the **realm** URL, not the Keycloak server root.
+- HTTPS is required outside localhost.
+- The UI and user APIs require login; `/api/health` stays open for probes, and
+  `/api/upload/*` and `/mcp` keep their separate bearer tokens.
+- **Role-based access (optional):** set `KEYCLOAK_REQUIRED_ROLES` to restrict
+  app entry to users holding one of those Keycloak roles (leave unset to allow
+  all signed-in users). Set `KEYCLOAK_SOURCE_ROLES` (e.g.
+  `jira:jira,hr:hr|admin`) or add `"roles": ["jira"]` to a source in
+  `sitemind.config.json` / `POST /api/upload` to restrict specific sources while
+  leaving all other sources open to every signed-in user. Search results and
+  index statistics (including chunk counts, model and last upload) reflect
+  only that user's current sources. See
+  [`.env.example`](.env.example) for details.
+- Signing out ends both the SiteMind session and the Keycloak session. Active
+  sessions are stored in `<dbPath>.sessions` so logout survives restarts.
+- Keep `.env` and real secrets out of Git.
+
+## Deploy to Kubernetes
+
+`k8s/deployment.yaml` defines a single-replica Deployment, PVC and internal
+ClusterIP Service:
+
+1. Build and push the image:
+
+   ```bash
+   docker build -t registry.example.org/sitemind:1.0.0 .
+   docker push registry.example.org/sitemind:1.0.0
+   ```
+
+2. Edit `k8s/deployment.yaml` for your image, model URLs, PVC storage class and
+   upload/MCP tokens (do not commit real tokens).
+3. *(Optional)* For Keycloak login, create the Secret from a private env file
+   containing the `KEYCLOAK_*` and `SITEMIND_AUTH_SESSION_SECRET` values:
+
+   ```bash
+   kubectl create secret generic sitemind-keycloak \
+     --from-env-file=/secure/path/sitemind-keycloak.env \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+4. Apply the manifest and expose Service `sitemind` (port `4173`) behind your
+   TLS Ingress:
+
+   ```bash
+   kubectl apply -f k8s/deployment.yaml
+   kubectl get pods,svc -l app=sitemind
+   ```
+
+   For a quick check without an Ingress: `kubectl port-forward svc/sitemind 4173:4173`.
+
+Keep **one replica** on a `ReadWriteOnce` volume (SQLite WAL). Readiness and
+liveness probes use `/api/health`. After updating a Secret, run
+`kubectl rollout restart deployment/sitemind`.
+
+## More documentation
+
+- [MODEL-CHOICE.md](MODEL-CHOICE.md) — Choosing chat and embedding models
+- [docs/README.md](docs/README.md) — Export formats, folder upload and upload API
+- [docs/JIRA.md](docs/JIRA.md) and [docs/CONFLUENCE.md](docs/CONFLUENCE.md) — Importing from Jira and Confluence
+- [docs/MCP.md](docs/MCP.md) — Connecting AI clients via MCP
+- [`.env.example`](.env.example) and [`sitemind.config.json`](sitemind.config.json) — Full configuration reference
+
+## License
+
+Copyright (C) 2026 Lucas Calje.
+
+SiteMind is licensed under the [GNU Affero General Public License v3.0](LICENSE)
+(`AGPL-3.0-only`). You may use, modify and redistribute it. If you distribute a
+modified version, or run one as a network service for others, you must make
+the source of your modifications available under the same license.
+Contributions back to this project are welcome.

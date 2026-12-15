@@ -2,7 +2,7 @@
  * Markup vocabulary for generated pages.
  *
  * This is the complete vocabulary the model has at its disposal; the
- * description of it lives in skills/page-render.md and goes along into the
+ * description of it lives in src/prompts/page-render.md and goes along into the
  * prompt. Every class you add here has to be written up there and in the
  * allowlist in public/sanitize.js as well — otherwise it gets filtered back out
  * during rendering.
@@ -230,7 +230,7 @@
  * only `h1, h2, h3, p`, so `ul`, `ol`, `pre` and `.quote` had nothing here that
  * weighed as much as their reset. Measured in a running page: `UL` 0px, `PRE`
  * 0px, `BLOCKQUOTE.quote` 0px, while `H2` and `.card` did get their 30px — and
- * the markup `skills/page-render.md` teaches the model hits that on every
+ * the markup `src/prompts/page-render.md` teaches the model hits that on every
  * generated page. So: every element type that resets its own margin needs a
  * line here, and this block really does have to be the last thing in the file.
  * `.quote` is (0,1,0) and loses to `.doc > * + blockquote` at (0,1,1), which is

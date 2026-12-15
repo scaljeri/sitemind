@@ -2,6 +2,8 @@ import { Worker } from 'node:worker_threads';
 import type { AppConfig } from './config.js';
 import type { Store } from './store.js';
 import { QueueFullError } from './work-queue.js';
+import type { SourceAccess } from './authz.js';
+import { ModelOutputError } from './model.js';
 
 type Candidates = ReturnType<Store['searchCandidates']>;
 type Passages = ReturnType<Store['searchPassages']>;
@@ -62,7 +64,8 @@ export class SearchWorker {
     this.worker.on('message', ({ id, value, error }) => {
       const call = this.pending.get(id);
       if (!call) return;
-      if (error) call.reject(Object.assign(new Error(error.message), { name: error.name }));
+      if (error) call.reject(error.name === 'ModelOutputError' ? new ModelOutputError(error.message)
+        : Object.assign(new Error(error.message), { name: error.name }));
       else call.resolve(value);
     });
     // A dead worker was permanently dead: `stopped` was set and never cleared,
@@ -142,20 +145,30 @@ export class SearchWorker {
   }
 
   searchPassages(question: string, vector: Float32Array | null, limit: number, model: string,
-    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal): Promise<Passages> {
-    return this.request('passages', { question, vector, limit, model, sources, refsFor }, signal);
+    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal, access?: SourceAccess): Promise<Passages> {
+    return this.request('passages', { question, vector, limit, model, sources, refsFor, access }, signal);
   }
 
   passageRefs(ids: number[], signal?: AbortSignal): Promise<Refs> {
     return this.request('refs', { ids }, signal);
   }
 
-  getChunks(ids: number[], signal?: AbortSignal): Promise<Chunks> {
-    return this.request('chunks', { ids }, signal);
+  getChunks(ids: number[], signal?: AbortSignal, access?: SourceAccess): Promise<Chunks> {
+    return this.request('chunks', { ids, access }, signal);
   }
 
+  /**
+   * Settles everything: what was pending is rejected, and what comes after
+   * is refused. Before, a pending question hung forever (the worker that
+   * would answer it is gone, and `exit` is ignored while closing), a new one
+   * was posted to a terminated worker, and `health()` still said ok.
+   */
   async close(): Promise<void> {
     this.closing = true;
+    const err = this.stopped ?? new Error('Search worker closed');
+    this.stopped = err;
+    for (const call of this.pending.values()) call.reject(err);
+    this.pending.clear();
     await this.worker.terminate();
   }
 }

@@ -26,13 +26,20 @@ import { createInterface } from 'node:readline/promises';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// `.env` is optional: everything can also come from a flag or the environment.
-// The `?.` only covers an old Node without this function — a missing file throws
-// ENOENT, and that must not take the script down.
-try {
-  process.loadEnvFile?.('.env');
-} catch {
-  /* no .env; then everything comes from the command line or the environment */
+/**
+ * `.env` is optional: everything can also come from a flag or the environment.
+ * The `?.` only covers an old Node without this function — a missing file throws
+ * ENOENT, and that must not take the script down.
+ *
+ * Called from `main()`, never on import: a test that imports this file would
+ * otherwise take the developer's `.env` (model hosts and all) into its process.
+ */
+export function loadDotEnv() {
+  try {
+    process.loadEnvFile?.('.env');
+  } catch {
+    /* no .env; then everything comes from the command line or the environment */
+  }
 }
 
 /** The formats the app understands; --format has to be one of these. */
@@ -44,6 +51,9 @@ const USAGE = `
 Usage: node scripts/upload.js [--source <id>] [path] [options]
 
   --source <id>    The source the items belong to.
+  --title <title>  Register --source with this title when the app does not
+                   know it yet (POST /api/upload). Without it an unknown
+                   source is an error, so a typo cannot create a source.
   --url <url>      Address of the app (default http://localhost:4173).
   --token <token>  Access token.
   --dry-run        Read and validate every item, send nothing. This is the
@@ -97,6 +107,7 @@ From .env or the environment: SITEMIND_URL, SITEMIND_ACCESS_TOKEN.
  * @property {boolean} check
  * @property {boolean} [help]
  * @property {string} [source]
+ * @property {string} [title]
  * @property {string} [url]
  * @property {string} [token]
  * @property {string} [format]
@@ -119,6 +130,10 @@ export function parseArgs(argv) {
       return value;
     };
     if (arg === '--source') args.source = next();
+    else if (arg === '--title') {
+      args.title = next().trim();
+      if (!args.title) throw new Error('--title expects a non-empty title.');
+    }
     else if (arg === '--url') args.url = next();
     else if (arg === '--token') args.token = next();
     else if (arg === '--dry-run') args.dryRun = true;
@@ -209,7 +224,7 @@ async function jsonFiles(dir, out, countable) {
   const entries = await readdir(dir, { withFileTypes: true });
   // Sorted by name so two runs process items in the same order.
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (entry.name.startsWith('.')) continue;
+    if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) await jsonFiles(path, out, countable);
     else if (entry.name.toLowerCase().endsWith('.json')) {
@@ -329,6 +344,9 @@ export async function* parseJsonItems(chunks, maxItemBytes = 64 * 1024 * 1024) {
 
 /** A regular file up to this size is read in one call instead of streamed. */
 const SMALL_FILE = 1024 * 1024;
+// Keep a BOM as input, as the JSON parser always did; never repair bad bytes
+// in an item ID or fingerprint. Each streaming reader needs its own decoder.
+const jsonDecoder = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** A regular file's identity: size, mtime to the nanosecond, inode. See `fileStamp`. */
 const stampOf = (info) => (info.isFile() ? `${info.size}:${info.mtimeNs}:${info.ino}` : null);
@@ -352,7 +370,7 @@ export function readSmallFile(file, limit = SMALL_FILE) {
   try {
     const info = fstatSync(fd, { bigint: true });
     if (!info.isFile() || info.size > BigInt(limit)) return { text: null, stamp: stampOf(info) };
-    return { text: readFileSync(fd, 'utf8'), stamp: stampOf(info) };
+    return { text: jsonDecoder().decode(readFileSync(fd)), stamp: stampOf(info) };
   } finally { closeSync(fd); }
 }
 
@@ -386,15 +404,16 @@ export async function* jsonItems(file, onStamp) {
   const { text, stamp } = readSmallFile(file);
   if (text !== null) { onStamp?.(stamp); yield* textItems(text); return; }
   onStamp?.(stamp ?? fileStamp(file));
-  const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  const stream = createReadStream(file, { highWaterMark: 64 * 1024 });
   const iterator = stream[Symbol.asyncIterator]();
   async function* chunks() {
+    const decoder = jsonDecoder();
     for (;;) {
       // destroy() alone cannot unblock a FIFO still waiting in open/read.
       // Stop waiting ourselves so main can print its summary and exit.
       const next = await abortable(iterator.next(), interrupt.signal);
-      if (next.done) return;
-      yield next.value;
+      if (next.done) { decoder.decode(); return; }
+      yield decoder.decode(next.value, { stream: true });
     }
   }
   try { yield* parseJsonItems(chunks()); } finally { stream.destroy(); }
@@ -740,6 +759,12 @@ export function describeNetworkError(err) {
   if (/bad port/i.test(String(cause?.message ?? ''))) {
     return `${err.message} (bad port: fetch refuses this port on principle; run the app on another port)`;
   }
+  // An internal CA: Node ignores the OS trust store unless asked, and the
+  // variable has to be set before Node starts, so .env is too late for it.
+  if (/^(SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE)$/.test(String(cause?.code))) {
+    return `${err.message} (${cause.code}: the server's certificate comes from a CA Node does not trust; ` +
+      'pass --ca <ca.pem> where the script has it, or run with NODE_USE_SYSTEM_CA=1 or NODE_EXTRA_CA_CERTS=<ca.pem>)';
+  }
   return `${err.message} (${reason})`;
 }
 /**
@@ -755,6 +780,96 @@ export function probeError(status) {
   }
   if (status < 200 || status > 299) return `HTTP ${status}`;
   return null;
+}
+
+/**
+ * One small JSON request to the upload API, with the upload's retry rules: a
+ * 429, a 5xx or a refused connection is tried again, and the interrupt ends
+ * the wait. The body is only parsed when the app says it is JSON — a proxy's
+ * HTML 502 used to surface as a SyntaxError about "<".
+ */
+async function requestJson(url, init, timeoutMs, what) {
+  for (let attempt = 0; ; attempt++) {
+    if (interrupted) throw new Error('interrupted');
+    let res;
+    try {
+      res = await fetch(url, { ...init, redirect: 'manual', signal: deadline(timeoutMs) });
+    } catch (err) {
+      if (interrupted) throw err;
+      const refused = err?.cause?.code === 'ECONNREFUSED';
+      if (refused && mayRetry(null, attempt)) { await sleep(retryDelay(null, attempt)); continue; }
+      throw new Error(`${what}: ${describeNetworkError(err)}`);
+    }
+    if (mayRetry(res.status, attempt)) {
+      await res.body?.cancel();
+      await sleep(retryDelay(res, attempt));
+      continue;
+    }
+    if (!/\bjson\b/i.test(res.headers.get('content-type') ?? '')) {
+      await res.body?.cancel();
+      return { res, body: null };
+    }
+    let body = null;
+    try { body = await res.json(); } catch { /* an unreadable body is treated as none */ }
+    return { res, body };
+  }
+}
+
+/**
+ * `GET /api/upload`: validates the token and returns `{ sources, upload }` in
+ * one call. Throws with the next step when the app cannot be used.
+ */
+export async function probeUpload({ base, token, timeoutMs = 30_000 }) {
+  const { res, body } = await requestJson(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` } },
+    timeoutMs, `Cannot reach ${base}`);
+  const problem = probeError(res.status);
+  if (problem) throw new Error(`Cannot upload to ${base}: ${problem}`);
+  if (!Array.isArray(body?.sources)) {
+    throw new Error(`Cannot upload to ${base}: the answer to GET /api/upload is not a source list ` +
+      `(${res.headers.get('content-type') ?? 'no content type'}). Is the address that of the app, not of a proxy page?`);
+  }
+  return { sources: body.sources, upload: body.upload };
+}
+
+/**
+ * `POST /api/upload`: registers a source the app does not know yet. Returns
+ * the registered `{ id, title }`.
+ */
+export async function registerSource({ base, token, source, title = source, url = undefined, timeoutMs = 30_000 }, log = console.log) {
+  const { res, body } = await requestJson(`${base}/api/upload`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ id: source, title, url }),
+  }, timeoutMs, `Cannot register source "${source}" on ${base}`);
+  if (!res.ok) {
+    const message = body?.message ?? body?.error;
+    throw new Error(`Cannot register source "${source}" (HTTP ${res.status}): ` +
+      (typeof message === 'string' && message ? message
+        : body ? 'Rebuild SiteMind with source registration support and retry.'
+        : 'the answer was not JSON; is a proxy in front of the app?'));
+  }
+  if (body?.source?.id !== source || typeof body.source.title !== 'string') {
+    throw new Error('Source registration returned an invalid response; no content was uploaded.');
+  }
+  log(`Source "${source}" registered: ${body.source.title}`);
+  return body.source;
+}
+
+/**
+ * Makes sure `source` exists, registering it when the app does not know it.
+ * Returns `{ base, sources, upload, pages }`: the source list and the upload
+ * capabilities the batching needs, and the page count of the source (0 for a
+ * new one), which decides whether a fingerprint pre-check can pay.
+ */
+export async function ensureSource({ base, source, title = source, url = undefined, token, timeoutMs = 30_000 }, log = console.log) {
+  if (!source?.trim()) throw new Error('Pass --source with a permanent source ID.');
+  if (!token?.trim()) throw new Error('Set SITEMIND_ACCESS_TOKEN in .env to the app upload token.');
+  base = normalizeBase(base);
+  const { sources, upload } = await probeUpload({ base, token, timeoutMs });
+  const known = sources.find((entry) => entry.id === source);
+  if (known) return { base, sources, upload, pages: Number.isInteger(known.pages) ? known.pages : undefined };
+  const registered = await registerSource({ base, token, source, title, url, timeoutMs }, log);
+  return { base, sources: [...sources, { ...registered, pages: 0 }], upload, pages: 0 };
 }
 
 /* ---------------- sending ---------------- */
@@ -789,9 +904,11 @@ let signalCode = 130;
 const SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 /**
  * Installed by `main()`, not on import: a test process that imports this file
- * would otherwise swallow the SIGTERM its runner sends it.
+ * would otherwise swallow the SIGTERM its runner sends it. crawl.js and
+ * upload-folder.js call it from their own `main()`; the state is this
+ * module's, so their uploads stop through the same controller.
  */
-function onSignals() {
+export function onSignals() {
   for (const [name, code] of Object.entries(SIGNALS)) {
     process.once(name, () => {
       if (interrupted) return;
@@ -799,6 +916,11 @@ function onSignals() {
       interrupt.abort(new Error('interrupted'));
     });
   }
+}
+
+/** Whether a signal stopped the run, and the exit code it asks for (128 + n). */
+export function interruption() {
+  return { interrupted, code: signalCode, signal: interrupt.signal };
 }
 
 /** A plain deadline, for the short calls: the probe and the fingerprint check. */
@@ -896,8 +1018,11 @@ export function parseLastUpdated(value) {
   const m = ISO_DATE.exec(value.trim());
   if (!m) return null;
   const [year, month, day, hour, minute, second] = m.slice(1, 7).map((v) => Number(v ?? 0));
+  // Same rules as the app's parseIsoDate: no year before 1000 (Date.UTC maps
+  // 0–99 onto the 1900s), and the fraction is truncated, not rounded.
+  if (year < 1000) return null;
   if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
-  const ms = Math.round(Number(`0.${m[7] ?? '0'}`) * 1000);
+  const ms = Math.floor(Number(`0.${m[7] ?? '0'}`) * 1000);
   const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
   if (new Date(utc).getUTCDate() !== day) return null;
   const zone = m[8];
@@ -1009,7 +1134,7 @@ export async function sendBatch(run, entries, onItem = () => {}) {
         }
         return rest({ reason: 'item is larger than the app accepts (HTTP 413). Split it, or raise server.maxUploadBytes (bodyLimit) in the app.' });
       }
-      return rest({ reason: errorText(res.status, answer.body) });
+      return rest({ reason: errorText(res.status, answer.body), httpStatus: res.status });
     }
     if (answer.streamed) {
       metrics.queueMs += summary?.timings?.queueMs ?? 0;
@@ -1180,6 +1305,100 @@ export class BatchUploader {
   }
 }
 
+/**
+ * The batching shared by this script, crawl.js and upload-folder.js: a
+ * `BatchUploader` whose batches go past the fingerprint check (when
+ * `checking`), are sent in upload-sized slices, and whose lost or timed-out
+ * items are recovered through `/check`. `record(entry, outcome)` hears every
+ * entry exactly once. An entry is `{ item, where?, bytes?, surveyed?, existed? }`.
+ *
+ * `state.unreachable` is set (and the uploader stopped) once `reachability`
+ * says the app is gone; `state.authFailed` holds the reason of a 401/403, and
+ * with `stopOnAuth` that stops the uploader too — every next batch would get
+ * the same answer.
+ */
+export function uploadPipeline({ run, canVerify, checking = false, surveyed = false, sourcePages, concurrency,
+  uploadSize, uploadBytes, checkSize = CHECK_BATCH, record, stopOnAuth = false }) {
+  const state = { unanswered: 0, unreachable: false, timedOutBatch: false, authFailed: null };
+
+  /**
+   * Items whose answer was lost — a timeout, a broken connection — asked about
+   * once the app answers again. Stored ones count as what they were; one that
+   * is not there and whose connection broke is sent once more. A timed-out
+   * one is not: the app may still be working on it, and the next run compares
+   * anyway. This ran for timeouts only, so an app restart turned every item
+   * it had stored into a failure.
+   */
+  const recover = async (slice, outcomes, complete) => {
+    const unsure = slice.map((entry, i) => [entry, i]).filter(([, i]) => outcomes[i].timedOut || outcomes[i].lost);
+    if (!unsure.length || interrupted || !canVerify) return outcomes;
+    const known = await checkBatch(run, unsure.map(([entry]) => entry));
+    if (!known) {
+      for (const [, i] of unsure) outcomes[i] = { ...outcomes[i], reason: `${outcomes[i].reason}; the app may have stored it, a rerun verifies` };
+      return outcomes;
+    }
+    const resend = [];
+    for (const [entry, i] of unsure) {
+      if (known.unchanged.has(entry.item.id)) {
+        outcomes[i] = { id: entry.item.id, status: recoveredStatus(entry.existed), recovered: true,
+          reason: `stored by the app before ${outcomes[i].timedOut ? 'the client timed out' : 'the connection broke'}; verified by fingerprint` };
+      } else if (outcomes[i].lost) resend.push([entry, i]);
+    }
+    if (resend.length && !interrupted) {
+      const again = await sendBatch(run, resend.map(([entry]) => entry), complete);
+      resend.forEach(([, i], j) => { outcomes[i] = again[j]; });
+    }
+    return outcomes;
+  };
+
+  const uploader = new BatchUploader({ concurrency,
+    // With the pre-check on, the buffer is a *check* batch: one request asks
+    // about up to 500 items, and only the changed ones go out, in upload-sized
+    // slices. Measured on a rerun of unchanged items: see CLAUDE.md.
+    // Once the survey has answered for every item, only changed items reach
+    // the uploader and they go out in upload batches straight away.
+    batchSize: checking && !surveyed ? checkSize : uploadSize,
+    batchBytes: checking && !surveyed ? CHECK_BYTES : uploadBytes,
+    flushMs: checking && !surveyed ? 300 : 25,
+  }, async (batch) => {
+    const open = new Set(batch);
+    const complete = (entry, outcome) => { if (open.delete(entry)) record(entry, outcome); };
+    try {
+      let needed = batch;
+      // A source that was empty when the run began held none of these ids.
+      if (sourcePages === 0) batch.forEach((e) => { e.existed = false; });
+      // Items the survey already found changed are not asked about again.
+      const unknown = checking ? batch.filter((e) => !e.surveyed) : [];
+      if (unknown.length) {
+        const known = await checkBatch(run, unknown);
+        if (known) {
+          unknown.forEach((e) => { e.existed = known.exists.get(e.item.id); });
+          needed = batch.filter((e) => e.surveyed || !known.unchanged.has(e.item.id));
+          unknown.filter((e) => known.unchanged.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
+        }
+      }
+      for (const slice of slices(needed, uploadSize, uploadBytes)) {
+        if (interrupted || uploader.stopped) {
+          slice.forEach((e) => complete(e, { status: 'failed', reason: 'not sent', notSent: true }));
+          continue;
+        }
+        const outcomes = await recover(slice, await sendBatch(run, slice, complete), complete);
+        if (slice.length > 1 && outcomes.some((o) => o.timedOut && o.status === 'failed')) state.timedOutBatch = true;
+        slice.forEach((e, i) => complete(e, outcomes[i]));
+        const denied = outcomes.find((o) => o.httpStatus === 401 || o.httpStatus === 403);
+        if (denied && !state.authFailed) {
+          state.authFailed = denied.reason;
+          if (stopOnAuth) uploader.stop();
+        }
+        const verdict = reachability(state.unanswered, outcomes);
+        state.unanswered = verdict.streak;
+        if (verdict.stop && !state.unreachable) { state.unreachable = true; uploader.stop(); }
+      }
+    } catch (error) { open.forEach((e) => complete(e, { status: 'failed', reason: error.message })); }
+  });
+  return { uploader, state };
+}
+
 /* ---------------- reporting ---------------- */
 
 /** One glyph per outcome, so a long run stays scannable. */
@@ -1313,6 +1532,7 @@ export function report(status, where, item, detail) {
 /* ---------------- main ---------------- */
 
 export async function main(argv = process.argv.slice(2)) {
+  loadDotEnv();
   const args = parseArgs(argv);
   if (args.help) { console.log(USAGE); return 0; }
   onSignals();
@@ -1334,18 +1554,10 @@ export async function main(argv = process.argv.slice(2)) {
 
   // Validates the token and returns the sources in one call. That way a wrong
   // token surfaces before you have filled everything in, instead of at item 1.
-  let sources, capabilities;
-  try {
-    const res = await fetch(`${base}/api/upload`, { headers: { authorization: `Bearer ${token}` }, signal: deadline(args.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
-    const fout = probeError(res.status);
-    if (fout) throw new Error(fout);
-    const info = await res.json();
-    sources = info.sources ?? [];
-    capabilities = info.upload;
-  } catch (err) {
-    throw new Error(`Cannot reach ${base}: ${describeNetworkError(err)}`);
+  let { sources, upload: capabilities } = await probeUpload({ base, token, timeoutMs: args.timeoutMs ?? DEFAULT_TIMEOUT_MS });
+  if (!sources.length && !(args.source && args.title)) {
+    throw new Error(`${base} has no sources yet. Register one with --source <id> --title <title>.`);
   }
-  if (!sources.length) throw new Error(`${base} has no sources configured.`);
 
   let source = args.source;
   if (!source) {
@@ -1362,9 +1574,17 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`  "${choice}" is none of the sources above.`);
     }
   } else if (!sources.some((s) => s.id === source)) {
-    throw new Error(
-      `"${source}" is not a source on ${base}. Known: ${sources.map((s) => s.id).join(', ')}.`,
-    );
+    const known = sources.length ? ` Known: ${sources.map((s) => s.id).join(', ')}.` : '';
+    if (!args.title) {
+      throw new Error(`"${source}" is not a source on ${base}.${known} ` +
+        'To register it, pass --title <title> as well (POST /api/upload).');
+    }
+    if (args.dryRun) console.log(`  --dry-run: "${source}" would be registered as "${args.title}".`);
+    else {
+      const registered = await registerSource({ base, token, source, title: args.title, timeoutMs: args.timeoutMs ?? DEFAULT_TIMEOUT_MS },
+        (line) => { if (!args.quiet) console.log(`  ${line}`); });
+      sources = [...sources, { ...registered, pages: 0 }];
+    }
   }
 
   // More requests than the app has embedding slots add no throughput: they
@@ -1455,11 +1675,6 @@ export async function main(argv = process.argv.slice(2)) {
   let recovered = 0;
   /** Items that stayed failed because the request timed out; they steer the hint below. */
   let timedOut = 0;
-  /** Whether a timed-out request carried more than one item: only then is a smaller batch a remedy. */
-  let timedOutBatch = false;
-  /** Batches in a row that got no response at all; see `reachability`. */
-  let unanswered = 0;
-  let unreachable = false;
 
   const handledCount = () => Object.values(counts).reduce((sum, n) => sum + n, 0);
   const tick = () => display.update(args.dryRun ? read + rejectedCount : handledCount(), totalItems, counts);
@@ -1478,84 +1693,18 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.verbose) display.log(report(status, where, item, outcome.reason));
   };
 
-  /**
-   * Items whose answer was lost — a timeout, a broken connection — asked about
-   * once the app answers again. Stored ones count as what they were; one that
-   * is not there and whose connection broke is sent once more. A timed-out
-   * one is not: the app may still be working on it, and the next run compares
-   * anyway. This ran for timeouts only, so an app restart turned every item
-   * it had stored into a failure.
-   */
-  const recover = async (slice, outcomes, complete) => {
-    const unsure = slice.map((entry, i) => [entry, i]).filter(([, i]) => outcomes[i].timedOut || outcomes[i].lost);
-    if (!unsure.length || interrupted || !canVerify) return outcomes;
-    const known = await checkBatch(run, unsure.map(([entry]) => entry));
-    if (!known) {
-      for (const [, i] of unsure) outcomes[i] = { ...outcomes[i], reason: `${outcomes[i].reason}; the app may have stored it, a rerun verifies` };
-      return outcomes;
-    }
-    const resend = [];
-    for (const [entry, i] of unsure) {
-      if (known.unchanged.has(entry.item.id)) {
-        outcomes[i] = { id: entry.item.id, status: recoveredStatus(entry.existed), recovered: true,
-          reason: `stored by the app before ${outcomes[i].timedOut ? 'the client timed out' : 'the connection broke'}; verified by fingerprint` };
-      } else if (outcomes[i].lost) resend.push([entry, i]);
-    }
-    if (resend.length && !interrupted) {
-      const again = await sendBatch(run, resend.map(([entry]) => entry), complete);
-      resend.forEach(([, i], j) => { outcomes[i] = again[j]; });
-    }
-    return outcomes;
-  };
-
-  const uploader = new BatchUploader({ ...args,
-    // With the pre-check on, the buffer is a *check* batch: one request asks
-    // about up to 500 items, and only the changed ones go out, in upload-sized
-    // slices. Measured on a rerun of unchanged items: see CLAUDE.md.
-    // Once the survey has answered for every item, only changed items reach
-    // the uploader and they go out in upload batches straight away.
-    batchSize: checking && !surveyed ? checkSize : uploadSize,
-    batchBytes: checking && !surveyed ? CHECK_BYTES : uploadBytes,
-    flushMs: checking && !surveyed ? 300 : 25,
-  }, async (batch) => {
-    const open = new Set(batch);
-    const complete = (entry, outcome) => { if (open.delete(entry)) record(entry, outcome); };
-    try {
-      let needed = batch;
-      // A source that was empty when the run began held none of these ids.
-      if (sourcePages === 0) batch.forEach((e) => { e.existed = false; });
-      // Items the survey already found changed are not asked about again.
-      const unknown = checking ? batch.filter((e) => !e.surveyed) : [];
-      if (unknown.length) {
-        const known = await checkBatch(run, unknown);
-        if (known) {
-          unknown.forEach((e) => { e.existed = known.exists.get(e.item.id); });
-          needed = batch.filter((e) => e.surveyed || !known.unchanged.has(e.item.id));
-          unknown.filter((e) => known.unchanged.has(e.item.id)).forEach((e) => complete(e, { status: 'skipped', reason: 'unchanged: fingerprint matched' }));
-        }
-      }
-      for (const slice of slices(needed, uploadSize, uploadBytes)) {
-        if (interrupted || uploader.stopped) {
-          slice.forEach((e) => complete(e, { status: 'failed', reason: 'not sent', notSent: true }));
-          continue;
-        }
-        const outcomes = await recover(slice, await sendBatch(run, slice, complete), complete);
-        if (slice.length > 1 && outcomes.some((o) => o.timedOut && o.status === 'failed')) timedOutBatch = true;
-        slice.forEach((e, i) => complete(e, outcomes[i]));
-        const verdict = reachability(unanswered, outcomes);
-        unanswered = verdict.streak;
-        if (verdict.stop && !unreachable) { unreachable = true; uploader.stop(); }
-      }
-    } catch (error) { open.forEach((e) => complete(e, { status: 'failed', reason: error.message })); }
+  const { uploader, state } = uploadPipeline({
+    run, canVerify, checking, surveyed, sourcePages, concurrency: args.concurrency,
+    uploadSize, uploadBytes, checkSize, record,
   });
   for (const file of files) {
-    if (interrupted || unreachable) break;
+    if (interrupted || state.unreachable) break;
     let actual = 0;
     const plan = survey?.plans.get(file);
     const action = plan ? fileAction(plan, fileStamp(file)) : 'read';
     const entries = action === 'skip' ? replayFile(file, abs, seen, plan) : readOneFile(file, abs, seen, fileErrors.get(file));
     for await (const entry of entries) {
-      if (interrupted || unreachable) break;
+      if (interrupted || state.unreachable) break;
       actual++;
       if (entry.reason) {
         rejectedCount++; counts.failed++;
@@ -1580,13 +1729,14 @@ export async function main(argv = process.argv.slice(2)) {
       tick();
     }
     survey?.discard(file);
-    if (interrupted || unreachable) break;
+    if (interrupted || state.unreachable) break;
     if (totalItems !== null) totalItems += actual - sizes.get(file);
     sizes.set(file, actual);
     if (totalItems === null && sizes.size === files.length) totalItems = [...sizes.values()].reduce((sum, n) => sum + n, 0);
     tick();
   }
   await uploader.finish();
+  const { unreachable, timedOutBatch } = state;
   tick();
   display.finish();
 

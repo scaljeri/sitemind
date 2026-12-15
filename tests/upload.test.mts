@@ -326,10 +326,32 @@ test('lastUpdated: the uploader and the app read every date the same way', async
     '2026-09-01T10:00:00Z', '2026-09-01T10:00:00z', '2026-09-01T10:00:00+02:00', '2026-09-01T10:00:00+0200',
     '2026-09-01T10:00:00+02', '2026-09-01T10:00:00-05:30', ' 2026-09-01T10:00:00Z ',
     '2026-02-31', '2026-13-01', '2026-09-01T24:00', '2026-09-01T10:00:00+24:00', '1', '12345', 'Sep 7',
-    '+275000-01-01', '', 'not a date',
+    '+275000-01-01', '', 'not a date', '2026-01-30T23:59:59.9996Z', '0026-09-07', '0999-12-31',
   ];
   for (const text of cases) {
     assert.equal(parseLastUpdated(text), parseIsoDate(text.trim()), JSON.stringify(text));
   }
   assert.equal(parseLastUpdated(1_780_000_000_000), 1_780_000_000_000);
+});
+
+test('readItems: dates and urls at the edges', () => {
+  const now = Date.UTC(2026, 10, 27);
+  const read = (extra: Record<string, unknown>) =>
+    readItems({ id: 'x', url: 'https://x.test/p', body: 'text', ...extra }, now);
+
+  // A fraction rounded up to 1000 ms rolled the day over and failed the
+  // calendar check: a valid date was refused.
+  const late = read({ lastUpdated: '2026-01-30T23:59:59.9996Z' });
+  assert.equal(late.errors.length, 0, JSON.stringify(late.errors));
+  assert.equal(late.items[0]!.lastUpdated, Date.UTC(2026, 0, 30, 23, 59, 59, 999));
+
+  // Date.UTC maps years 0–99 onto 1900–1999: "0026" became 1926.
+  const early = read({ lastUpdated: '0026-09-07' });
+  assert.equal(early.items.length, 0);
+  assert.match(early.errors[0]!.reason, /not a readable date/);
+
+  // `new URL()` trims; the stored url has to be the same string, or every
+  // deep link carries the whitespace. A scheme of its own stays as written.
+  assert.equal(read({ url: '  https://x.test/p \n' }).items[0]!.url, 'https://x.test/p');
+  assert.equal(read({ url: ' obsidian://open?vault=V&file=a b ' }).items[0]!.url, 'obsidian://open?vault=V&file=a b');
 });

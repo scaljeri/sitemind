@@ -9,12 +9,14 @@ import { SearchWorker } from './search-worker-client.js';
 import { WorkQueue } from './work-queue.js';
 import type { FastifyPluginAsync } from 'fastify';
 import { ModelConnection } from './connection.js';
-import { ftsWarning, instanceOptions, SECURITY_HEADERS } from './request.js';
+import { ftsWarning, instanceOptions, logLevelFromEnv, SECURITY_HEADERS } from './request.js';
 import { errorHelpers, type AppContext } from './routes/context.js';
 import { machineRoutes } from './routes/machine.js';
 import { statusRoutes } from './routes/status.js';
 import { askRoutes } from './routes/ask.js';
 import { warmExtractPool } from './extract-pool.js';
+import { registerAuthentication } from './auth.js';
+import type { AuthConfig } from './auth-config.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -53,7 +55,24 @@ export async function createApp(
    * that is the simplest setup as long as an ingress already routes on path.
    */
   machinePort: number | null = null,
+  auth: AuthConfig | null = null,
 ) {
+  const cleanup: (() => void | Promise<unknown>)[] = [];
+  try {
+    return await buildApp(cfg, accessToken, mcpToken, machinePort, auth, cleanup);
+  } catch (err) {
+    // A rejected startup never reaches the server's normal shutdown path.
+    for (const close of cleanup.reverse()) {
+      try { await close(); } catch (failure) { console.warn('Startup cleanup failed:', failure); }
+    }
+    throw err;
+  }
+}
+
+async function buildApp(cfg: AppConfig, accessToken: string | null, mcpToken: string | null,
+  machinePort: number | null, auth: AuthConfig | null, cleanup: (() => void | Promise<unknown>)[]) {
+  // First, before the store opens: a bad SITEMIND_DEBUG must not leave it open.
+  const logLevel = logLevelFromEnv(process.env);
   // Without a vector cache budget: this store does no `loadVectors`, that is
   // the work of the search worker. If it were here, it would look as if the app
   // reserves `vectorCacheMiB` twice — and that is exactly the miscalculation
@@ -62,19 +81,17 @@ export async function createApp(
   // their own; see `store-writer.ts`. The startup writes below still go
   // through this connection, before that thread starts.
   const store = new Store(cfg.dbPath, accessToken ? { writer: 'thread' } : {});
-  // An app that accepts uploads boots its extraction workers now, not in the
-  // first second of the first upload; see `ExtractPool.warm`.
-  if (accessToken) warmExtractPool();
+  cleanup.push(() => store.close());
   // Again on every startup, before the first request: a title you adjust in the
   // config should take effect immediately.
   store.setSources(cfg.sources);
   // Changed chunk settings or extractor: clear the hashes so pages re-chunk.
   store.applyIndexFingerprint(indexFingerprint(cfg.chunk));
 
-  // Sources that have disappeared from the config are removed here. This is the
+  // Sources removed from config, unless API-registered, are pruned here. This is the
   // only place that wipes a whole source, so it says *what* is gone — a count
   // alone is indistinguishable from a source you just removed yourself.
-  for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)))) {
+  for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)), cfg.sourcesOmitted)) {
     console.warn(
       `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
     );
@@ -94,6 +111,7 @@ export async function createApp(
    */
   const ACCESS_TOKEN = accessToken?.trim() || null;
   const searchWorker = new SearchWorker(cfg);
+  cleanup.push(() => searchWorker.close());
   const questions = new WorkQueue(cfg.server.questionConcurrency, cfg.server.maxQueuedRequests);
   /**
    * The streaming answers, apart from `questions`. That queue is the shared
@@ -107,8 +125,10 @@ export async function createApp(
 
   // The same options and the same headers for both instances; see
   // `instanceOptions` for what went wrong when the machine port had a copy.
-  const app = Fastify(instanceOptions(process.env.SITEMIND_LOG_LEVEL));
+  const app = Fastify(instanceOptions(logLevel));
+  cleanup.push(() => app.close());
   await app.register(securityHeaders);
+  await registerAuthentication(app, auth, `${cfg.dbPath}.sessions`);
 
   await app.register(fastifyStatic, { root: join(here, '..', 'public') });
 
@@ -116,6 +136,8 @@ export async function createApp(
   const connection = new ModelConnection(cfg, store, Boolean(ACCESS_TOKEN), { describe: errors.describe });
   const ctx: AppContext = {
     cfg, store, searchWorker, questions, answers, uploads, connection,
+    authEnabled: auth !== null,
+    sourceRoles: auth?.sourceRoles ?? {},
     accessToken: ACCESS_TOKEN,
     mcpToken: mcpToken?.trim() || null,
     ...errors,
@@ -128,18 +150,21 @@ export async function createApp(
    * the store and the search worker in-process: no second SQLite connection, no
    * second worker, no network hop.
    */
-  const machine = machinePort === null ? null : Fastify(instanceOptions(process.env.SITEMIND_LOG_LEVEL));
+  const machine = machinePort === null ? null : Fastify(instanceOptions(logLevel));
+  if (machine) cleanup.push(() => machine.close());
   if (machine) await machine.register(securityHeaders);
   await (machine ?? app).register(machineRoutes(ctx));
 
   await app.register(askRoutes(ctx));
 
+  warnIfNoFts(store.hasFts);
+  // The extraction pool belongs to the process, not this app. Warm it only
+  // once all of this app's fallible registrations have succeeded.
+  if (ACCESS_TOKEN) warmExtractPool();
   app.addHook('onClose', async () => {
     connection.close();
-    await searchWorker.close();
-    store.close();
+    try { await searchWorker.close(); } finally { store.close(); }
   });
-  warnIfNoFts(store.hasFts);
   return {
     app, machine, machinePort,
     connectModels: (opts?: { quiet?: boolean }) => connection.connect(opts),

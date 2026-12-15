@@ -54,6 +54,12 @@ export interface Shutdown {
   starting(startup: Promise<Started>): void;
   /** The signal handler. */
   onSignal(): void;
+  /**
+   * Startup failed after `createApp` (a port in use): close what it opened
+   * and exit 1. Throwing at the top level instead left the store, the writer
+   * and the search worker open, so `index.db-wal` stayed behind.
+   */
+  fail(err: Error): void;
   /** Has a signal come in? Startup must then not start listening any more. */
   readonly requested: boolean;
 }
@@ -95,6 +101,13 @@ export function createShutdown(
     await started.app.close();
   }
 
+  function stop(code: number): void {
+    void close().then(() => exit(code), (err: Error) => {
+      report(`  ⚠️  Shutting down failed: ${err.message}`);
+      exit(1);
+    });
+  }
+
   return {
     starting(p) { startup = p; },
     get requested() { return requested; },
@@ -111,10 +124,15 @@ export function createShutdown(
       }
       requested = true;
       firstAt = now();
-      void close().then(() => exit(0), (err: Error) => {
-        report(`  ⚠️  Shutting down failed: ${err.message}`);
-        exit(1);
-      });
+      stop(0);
+    },
+    fail(err) {
+      report(`  ⚠️  ${err.message}`);
+      // A signal is already closing everything and exits when it is done.
+      if (requested) return;
+      requested = true;
+      firstAt = now();
+      stop(1);
     },
   };
 }

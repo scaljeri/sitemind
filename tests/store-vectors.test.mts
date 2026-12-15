@@ -21,7 +21,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../src/config.js';
 import { search } from '../src/search.js';
 import { Store, topKFromBlocks, type VectorBlock } from '../src/store.js';
-import { ArenaBlock, createArena } from '../src/vector-kernel.js';
+import { ArenaBlock, VectorArena, createArena } from '../src/vector-kernel.js';
+import { VectorCache } from '../src/vector-cache.js';
 import { assertSameTopK } from './helpers.mjs';
 
 /** sfc32: a PRNG that does not repeat itself (see CLAUDE.md on the LCG). */
@@ -105,6 +106,16 @@ test('Vector search — wasm kernel, arena, cache', async (t) => {
         grow() { throw new TypeError('not a memory problem'); },
       } });
       assert.throws(() => arena.alloc(32 * 1024 * 1024), TypeError);
+    });
+
+    await t.test('VectorArena: a request beyond 32 bits is refused, not wrapped into a tiny slot', () => {
+      // `(bytes + 15) & ~15` runs in int32: 2^32 + 8 became 16 bytes, and the
+      // caller then wrote its whole matrix past that slot.
+      const arena = createArena(64 * 1024 * 1024)!;
+      assert.equal(arena.alloc(2 ** 32 + 8), null);
+      assert.equal(arena.alloc(2 ** 31 + 8), null);
+      assert.equal(arena.alloc(0), null);
+      assert.equal(arena.alloc(-16), null);
     });
 
     await t.test('VectorArena: a block survives memory.grow and compaction', () => {
@@ -281,6 +292,101 @@ test('Vector search — wasm kernel, arena, cache', async (t) => {
         assert.equal(fetches, 2);
         assert.deepEqual(hits.map((h) => h.text), ['text of one part 0']);
       } finally { store.close(); }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The review of 2026-10-01: the cache scored its own blocks through a copy,
+ * a page reloaded beside dead slots stayed a plain array for good, and a NaN
+ * score held a top-K place.
+ */
+test('Vector search — scoring in place, starved arena, NaN', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-vector-review-'));
+  const rnd = prng(1001);
+  const vector = (dim: number) => Float32Array.from({ length: dim }, rnd);
+  const addPage = (store: Store, id: string, vectors: Float32Array[]) => {
+    const url = `https://example.test/a/${id}`;
+    store.upsertPage(
+      { url, source: 'a', title: `Page ${id}`, description: '', language: null, embedModel: 'stub', externalId: id },
+      vectors.map((_, ordinal) => ({ url, anchorUrl: `${url}#${ordinal}`, pageTitle: `Page ${id}`, heading: `H${ordinal}`, ordinal,
+        text: `text of ${id} part ${ordinal}` })),
+      vectors,
+    );
+  };
+  /** Counts the arena's two scoring paths while `fn` runs. */
+  const scoring = (fn: () => void) => {
+    const proto = VectorArena.prototype;
+    const { scoreAt, scoreCopy } = proto;
+    const count = { inPlace: 0, copied: 0 };
+    proto.scoreCopy = function (...args) { count.copied++; return scoreCopy.apply(this, args); };
+    proto.scoreAt = function (...args) { count.inPlace++; return scoreAt.apply(this, args); };
+    try { fn(); } finally { proto.scoreAt = scoreAt; proto.scoreCopy = scoreCopy; }
+    // `scoreCopy` ends in `scoreAt`; only what was not a copy was in place.
+    return { inPlace: count.inPlace - count.copied, copied: count.copied };
+  };
+  try {
+    await t.test('a warm cache is scored where it lies, without a copy per block', (t) => {
+      if (!createArena(0)) return t.skip('no WebAssembly SIMD in this Node build');
+      const store = new Store(join(dir, 'warm.db'));
+      try {
+        for (let p = 0; p < 20; p++) addPage(store, `p${p}`, [vector(64), vector(64)]);
+        const query = vector(64);
+        store.vectorSearch(query, 5, 'stub');
+        const warm = scoring(() => store.vectorSearch(query, 5, 'stub'));
+        assert.equal(warm.copied, 0, 'every cached block was copied before scoring');
+        assert(warm.inPlace >= 20, `scored in place: ${warm.inPlace}`);
+      } finally { store.close(); }
+    });
+
+    await t.test('a page reloaded while dead slots fill the arena lands in it after compaction', (t) => {
+      if (!createArena(0)) return t.skip('no WebAssembly SIMD in this Node build');
+      // 64 floats a page: 256 matrix bytes in the arena, 264 against the
+      // budget. Ten pages fill it exactly; one replaced page frees 10 %,
+      // below the 25 % at which compaction runs by itself.
+      const store = new Store(join(dir, 'starved.db'), { vectorCacheBytes: 2640 });
+      try {
+        for (let p = 0; p < 10; p++) addPage(store, `p${p}`, [vector(64)]);
+        const query = vector(64);
+        store.vectorSearch(query, 3, 'stub');
+        assert.equal(store.vectorCacheStats().pages, 10);
+        addPage(store, 'p4', [vector(64)]);
+        for (let i = 0; i < 3; i++) store.vectorSearch(query, 3, 'stub');
+        const settled = scoring(() => store.vectorSearch(query, 3, 'stub'));
+        assert.equal(settled.copied, 0, 'the reloaded page stayed a plain array, copied on every search');
+        assert.equal(store.vectorCacheStats().pages, 10);
+        assert.equal(store.vectorCacheStats().arenaLiveBytes, 10 * 256);
+      } finally { store.close(); }
+    });
+
+    await t.test('loadVectors reads the revision before data_version, so both describe one snapshot', () => {
+      const store = new Store(join(dir, 'order.db'));
+      try {
+        addPage(store, 'o1', [vector(4)]);
+        const reads: string[] = [];
+        const cache = new VectorCache(1 << 20, {
+          prepare: (sql) => store['prepare'](sql),
+          dataVersion: () => { reads.push('data_version'); return store['dataVersion'](); },
+          getMeta: (key) => { reads.push(key); return store.getMeta(key); },
+        });
+        [...cache.loadVectors('stub', null, () => false)];
+        assert.deepEqual(reads.slice(0, 2), ['vectorRevision', 'data_version'],
+          'a commit between the two stored an old data_version beside a new revision: a needless full reset');
+      } finally { store.close(); }
+    });
+
+    await t.test('topKFromBlocks: a NaN score never takes a place', () => {
+      const nan = Float32Array.from([Number.NaN, 0]);
+      const blocks: VectorBlock[] = [
+        { matrix: nan, dim: 2, ids: Float64Array.from([1]) },
+        { matrix: Float32Array.from([0.5, 0, 0.2, 0]), dim: 2, ids: Float64Array.from([2, 3]) },
+      ];
+      for (const arena of [null, undefined]) {
+        assert.deepEqual(topKFromBlocks(Float32Array.from([1, 0]), blocks, 1, undefined, arena).map((h) => h.id), [2]);
+        assert.deepEqual(topKFromBlocks(Float32Array.from([1, 0]), blocks, 5, undefined, arena).map((h) => h.id), [2, 3]);
+      }
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

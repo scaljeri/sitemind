@@ -319,8 +319,13 @@ export function parseIsoDate(text: string): number | null {
   if (!m) return null;
   const [year, month, day, hour, minute, second] = m.slice(1, 7).map((v) => Number(v ?? 0)) as
     [number, number, number, number, number, number];
+  // Date.UTC maps years 0–99 onto 1900–1999, so "0026-09-07" became 1926; no
+  // export means a year before 1000.
+  if (year < 1000) return null;
   if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
-  const ms = Math.round(Number(`0.${m[7] ?? '0'}`) * 1000);
+  // Truncated, not rounded: .9996 rounded to 1000 ms, which rolled 23:59:59
+  // over into the next day and failed the calendar-day check below.
+  const ms = Math.floor(Number(`0.${m[7] ?? '0'}`) * 1000);
   const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
   // Date.UTC rolls 31 February over into March; the calendar day has to survive.
   if (new Date(utc).getUTCDate() !== day) return null;
@@ -483,7 +488,10 @@ export function readItem(value: unknown, index: number, now = Date.now()): Uploa
   }
 
   return {
-    url: obj.url,
+    // `new URL()` above trims, the stored value did not: a url with a stray
+    // newline gave deep links with the whitespace in them. Not `url.href`,
+    // which would rewrite a scheme of the source's own (obsidian://).
+    url: obj.url.trim(),
     body: obj.body,
     format,
     detectedFormat: guessed,

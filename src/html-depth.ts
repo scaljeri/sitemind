@@ -40,12 +40,39 @@
  * counted more than 3.0 times as deep, and on every document the suite
  * extracts it counted no deeper at all; no realistic document gets near the
  * trigger without nesting that deep for real.
+ *
+ * Depth is not parse5's only cost that the upload decides. Its list of active
+ * formatting elements is rebuilt ("reconstructed") inside every block that
+ * follows one that closed them: `<p><b id=0>…<b id=899>a</p>` and then six
+ * hundred `<p>x</p>` made parse5 create 540,000 `<b>`s — 13.9 KB of body,
+ * 2.7 s and 1.3 GB — at a depth of 900, below the trigger. Its "Noah's Ark"
+ * keeps at most three entries with the same tag and attributes, so unique
+ * attributes defeat it, and even without them fourteen formatting tags times
+ * three is a factor of forty-two per paragraph. So the model keeps that list
+ * as well (`Formatting`) and counts what parse5 would reconstruct. Past a
+ * budget that grows with the number of start tags (`reconstructionBudget`),
+ * an entry that would be reconstructed once more has its start tag — and the
+ * end tag that closes it — taken out of the document instead, text kept in
+ * place. A formatting tag carries no line break, so the extracted text stays
+ * the same; what is lost is the formatting element itself (a link's URL, the
+ * `<code>` around a link, a class or `aria-hidden` on it). Below the budget
+ * the document is returned untouched.
  */
 
 /** Past this many open elements the document is treated as pathological. */
 export const TRIGGER_DEPTH = 1000;
 /** How deep a flattened document still nests. parse5's cost per tag grows with it. */
 export const KEEP_DEPTH = 128;
+
+/**
+ * How many formatting elements parse5 may reconstruct before the model takes
+ * any out: a fixed floor plus two per start tag, so a long page with one
+ * `<b>` left open in every paragraph never comes near it, and parse5 builds
+ * at most about three times the elements the document spells out.
+ */
+export function reconstructionBudget(startTags: number): number {
+  return 50_000 + 2 * startTags;
+}
 
 type Ns = 'h' | 's' | 'm';
 
@@ -86,6 +113,19 @@ const BREAKOUT = new Set(['b', 'big', 'blockquote', 'body', 'br', 'center', 'cod
 /** Removed elements that separate lines leave a line break; see the top of the file. */
 const BLOCKISH = new Set([...CLOSES_P, ...TABLE_PARTS, 'table', 'li', 'dd', 'dt', 'br', 'option', 'optgroup', 'select',
   'template', 'svg', 'math', 'button', 'object', 'applet', 'marquee', 'frameset']);
+
+/**
+ * Start tags before which parse5 does not reconstruct the active formatting
+ * elements: blocks (but `xmp`), table parts, head and raw-text elements. The
+ * rest — inline elements, formatting, void inline ones, `select`, `svg` —
+ * reconstruct first, and so does text.
+ */
+const NO_RECONSTRUCT = new Set([...CLOSES_P, 'table', 'caption', 'col', 'colgroup', 'tbody', 'td', 'tfoot', 'th',
+  'thead', 'tr', 'html', 'body', 'head', 'frameset', 'frame', 'textarea', 'iframe', 'noembed', 'noframes', 'noscript',
+  'title', 'script', 'style', 'meta', 'link', 'base', 'basefont', 'bgsound', 'template', 'plaintext']);
+NO_RECONSTRUCT.delete('xmp');
+/** Whitespace-only text there is inserted in place, not after a reconstruction. */
+const TABLE_CONTEXT = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr']);
 
 /** Start tags after which a `<frameset>` no longer replaces the body. */
 const FRAMESET_SPOILERS = new Set(['applet', 'area', 'br', 'embed', 'img', 'keygen', 'wbr', 'input', 'hr', 'li', 'dd',
@@ -262,6 +302,149 @@ class Model {
   topHtml(): number { return this.topKind('html'); }
   topSpecial(kind: 'special' | 'specialLi' | 'specialDd' = 'special'): number { return this.topKind(kind); }
   topMarker(): number { return this.topKind('marker'); }
+
+  /** No scope boundary above position `at`, so what sits there is in scope. */
+  inScopeAt(at: number): boolean { return at >= this.topKind('scope'); }
+}
+
+/**
+ * An entry of parse5's list of active formatting elements. `anchor` decides
+ * whether it is open: a formatting element the model pushed is its own anchor;
+ * one parse5 would reconstruct or clone does not exist in the model (the depth
+ * count stays what it was), so it is anchored to the element that was on top
+ * when it was made, and closes when that one does. `origin` is the start tag
+ * it came from, which is what goes when it is dropped.
+ */
+interface Afe { origin: number; name: string; key: string; anchor: Entry | null; at: number; marker: boolean; gone: boolean }
+
+/**
+ * parse5's list of active formatting elements, as far as its cost goes; see
+ * the top of the file. Entries are deleted lazily (`gone`) and the list is
+ * compacted when they are the majority, so every operation stays amortised
+ * constant except a reconstruction, which costs what parse5's does.
+ */
+class Formatting {
+  private list: Afe[] = [];
+  private readonly segments: { marker: Afe | null; byKey: Map<string, Afe[]>; byName: Map<string, Afe[]> }[] =
+    [{ marker: null, byKey: new Map(), byName: new Map() }];
+  private goneCount = 0;
+  private cost = 0;
+  /** Start tags to take out: their entries would have been reconstructed past the budget. */
+  readonly dropAt = new Set<number>();
+
+  constructor(private readonly model: Model, private readonly budget: number) {}
+
+  private isOpen(e: Afe): boolean {
+    const a = e.anchor;
+    return a === null || (this.model.entries[e.at] === a && a.alive);
+  }
+
+  private forget(e: Afe): void {
+    if (e.gone) return;
+    e.gone = true;
+    this.goneCount++;
+  }
+
+  /** A marker whose element has closed takes everything after it along. */
+  private settle(): void {
+    for (;;) {
+      const segment = this.segments[this.segments.length - 1]!;
+      if (!segment.marker || this.isOpen(segment.marker)) return;
+      for (;;) {
+        const e = this.list.pop()!;
+        if (e.gone) this.goneCount--;
+        if (e === segment.marker) break;
+      }
+      this.segments.pop();
+    }
+  }
+
+  private segment() {
+    this.settle();
+    return this.segments[this.segments.length - 1]!;
+  }
+
+  marker(entry: Entry, at: number): void {
+    this.settle();
+    const marker: Afe = { origin: -1, name: '', key: '', anchor: entry, at, marker: true, gone: false };
+    this.list.push(marker);
+    this.segments.push({ marker, byKey: new Map(), byName: new Map() });
+  }
+
+  /** A formatting element was pushed; parse5's Noah's Ark keeps three alike. */
+  add(origin: number, name: string, key: string, entry: Entry, at: number): void {
+    const segment = this.segment();
+    let alike = segment.byKey.get(key);
+    if (!alike) segment.byKey.set(key, (alike = []));
+    for (let k = alike.length - 1; k >= 0; k--) if (alike[k]!.gone) alike.splice(k, 1);
+    if (alike.length >= 3) this.forget(alike.shift()!);
+    const e: Afe = { origin, name, key, anchor: entry, at, marker: false, gone: false };
+    alike.push(e);
+    let named = segment.byName.get(name);
+    if (!named) segment.byName.set(name, (named = []));
+    named.push(e);
+    this.list.push(e);
+  }
+
+  /** The last entry with this tag name after the last marker. */
+  private lastNamed(name: string): Afe | undefined {
+    const named = this.segment().byName.get(name);
+    while (named?.length && named[named.length - 1]!.gone) named.pop();
+    return named?.[named.length - 1];
+  }
+
+  /** `<a>` and `<nobr>` close an earlier one first, and it leaves the list. */
+  drop(name: string): void {
+    const e = this.lastNamed(name);
+    if (e) this.forget(e);
+  }
+
+  /**
+   * An end tag ran the adoption agency. With a furthest block, parse5 keeps a
+   * clone in the list, inside that block; otherwise the entry leaves.
+   */
+  closed(name: string, block: number | false): void {
+    const e = this.lastNamed(name);
+    if (!e) return;
+    // Open but behind a scope boundary (`<b><table></b>`): parse5 ignores the
+    // end tag, and the entry is reconstructed after the table as before.
+    if (this.isOpen(e) && !this.model.inScopeAt(e.at)) return;
+    if (block !== false) { e.anchor = this.model.entries[block] ?? null; e.at = block; }
+    else this.forget(e);
+  }
+
+  /** What parse5 does before text and inline start tags. */
+  reconstruct(): void {
+    this.settle();
+    const pending: Afe[] = [];
+    for (let j = this.list.length - 1; j >= 0; j--) {
+      const e = this.list[j]!;
+      if (e.gone) continue;
+      if (e.marker || this.isOpen(e)) break;
+      // Taken out of the middle of the stack (the adoption agency): parse5
+      // takes it out of this list as well.
+      if (e.anchor && !e.anchor.alive) { this.forget(e); continue; }
+      pending.push(e);
+    }
+    if (pending.length) {
+      const at = this.model.entries.length - 1;
+      const anchor = this.model.entries[at] ?? null;
+      for (let k = pending.length - 1; k >= 0; k--) {
+        const e = pending[k]!;
+        if (++this.cost > this.budget) {
+          this.dropAt.add(e.origin);
+          this.forget(e);
+        } else {
+          e.anchor = anchor;
+          e.at = at;
+        }
+      }
+    }
+    if (this.goneCount > 32 && this.goneCount * 2 > this.list.length) {
+      this.list = this.list.filter((e) => !e.gone);
+      this.goneCount = 0;
+    }
+  }
 }
 
 const isAlpha = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
@@ -270,7 +453,11 @@ const isSpace = (c: number) => c === 32 || c === 9 || c === 10 || c === 12 || c 
 /** ASCII-only lowercase, so that positions in the copy match the original. */
 const lowerAscii = (s: string) => s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 
-interface Tag { end: boolean; name: string; start: number; stop: number; selfClosing: boolean; fontBreaks: boolean }
+interface Tag {
+  end: boolean; name: string; start: number; stop: number; selfClosing: boolean; fontBreaks: boolean;
+  /** Name and attributes as parse5's Noah's Ark compares them; only when asked for. */
+  key?: string;
+}
 
 /**
  * Reads the tag at `lt` (which holds a `<` followed by a letter, or `</` and a
@@ -278,7 +465,7 @@ interface Tag { end: boolean; name: string; start: number; stop: number; selfClo
  * it, and nothing after it is markup. Attribute values are skipped with their
  * quotes, because a quoted `>` does not end a tag.
  */
-function readTag(html: string, lower: string, lt: number, end: boolean): Tag | null {
+function readTag(html: string, lower: string, lt: number, end: boolean, keyed = false): Tag | null {
   let j = lt + (end ? 2 : 1);
   const nameStart = j;
   while (j < html.length) {
@@ -289,11 +476,16 @@ function readTag(html: string, lower: string, lt: number, end: boolean): Tag | n
   const name = lower.slice(nameStart, j);
   let selfClosing = false;
   let fontBreaks = false;
+  // A duplicate attribute is dropped by the tokenizer; the first one counts.
+  const attrs = keyed && !end && FORMATTING.has(name) ? new Map<string, string>() : null;
   for (;;) {
     while (j < html.length && isSpace(html.charCodeAt(j))) j++;
     if (j >= html.length) return null;
     const c = html.charCodeAt(j);
-    if (c === 62) return { end, name, start: lt, stop: j + 1, selfClosing, fontBreaks };
+    if (c === 62) {
+      const key = attrs ? `${name} ${[...attrs].map(([k, v]) => `${k}=${v}`).sort().join('\0')}` : undefined;
+      return { end, name, start: lt, stop: j + 1, selfClosing, fontBreaks, key };
+    }
     if (c === 47) {
       j++;
       if (html.charCodeAt(j) === 62) { selfClosing = true; continue; }
@@ -312,21 +504,24 @@ function readTag(html: string, lower: string, lt: number, end: boolean): Tag | n
     const attr = lower.slice(attrStart, j);
     if (attr === 'color' || attr === 'face' || attr === 'size') fontBreaks = true;
     while (j < html.length && isSpace(html.charCodeAt(j))) j++;
-    if (html.charCodeAt(j) !== 61) continue;
+    if (html.charCodeAt(j) !== 61) { if (attrs && !attrs.has(attr)) attrs.set(attr, ''); continue; }
     j++;
     while (j < html.length && isSpace(html.charCodeAt(j))) j++;
     if (j >= html.length) return null;
     const q = html.charCodeAt(j);
+    const valueStart = j;
     if (q === 34 || q === 39) {
       const close = html.indexOf(q === 34 ? '"' : "'", j + 1);
       if (close < 0) return null;
       j = close + 1;
+      if (attrs && !attrs.has(attr)) attrs.set(attr, html.slice(valueStart + 1, close));
     } else {
       while (j < html.length) {
         const d = html.charCodeAt(j);
         if (isSpace(d) || d === 62) break;
         j++;
       }
+      if (attrs && !attrs.has(attr)) attrs.set(attr, html.slice(valueStart, j));
     }
   }
 }
@@ -359,17 +554,25 @@ function rawTextEnd(lower: string, find: (n: string, f: number) => number, name:
   }
 }
 
-interface Scan { maxDepth: number; html: string }
+interface Scan { maxDepth: number; html: string; dropAt: Set<number> | null }
 
 /**
  * Walks the tags of `html` through the model. With `keep` finite it also
  * removes what would open at or below `keep`, and returns the rewritten
- * string; with `stopAt` it gives up as soon as the depth reaches that.
+ * string; with `stopAt` it gives up as soon as the depth reaches that. With
+ * a `budget` it keeps the list of active formatting elements and returns the
+ * start tags (by offset) that would be reconstructed past it; with `dropAt`
+ * it takes exactly those start tags out.
  */
-function scan(html: string, keep: number, stopAt: number): Scan {
+function scan(html: string, keep: number, stopAt: number, budget: number | null = null,
+  dropAt: Set<number> | null = null): Scan {
   const lower = lowerAscii(html);
   const find = finder(lower);
   const model = new Model();
+  const formatting = budget === null ? null : new Formatting(model, budget);
+  const result = (maxDepth: number, html: string): Scan => ({ maxDepth, html, dropAt: formatting?.dropAt ?? null });
+  /** The first start of the adoption agency's furthest block, or -1 without one. */
+  let furthest = -1;
   let maxDepth = 0;
   const out: string[] = [];
   let copied = 0;
@@ -439,6 +642,7 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       const between: number[] = [];
       let block = model.nextAlive(from);
       while (!isSpecial(model.entries[block]!)) { between.push(block); block = model.nextAlive(block); }
+      if (round === 0) furthest = block;
       between.forEach((m, index) => {
         const e = model.entries[m]!;
         const nearBlock = between.length - index <= 3;
@@ -459,6 +663,17 @@ function scan(html: string, keep: number, stopAt: number): Scan {
     const template = model.topOf('template');
     const context = template > table ? (model.entries[template]!.tabular ? template : -1) : table;
     return context >= 0 && context < model.topOf('select');
+  };
+
+  /**
+   * Text reconstructs, but not in foreign content or a select, and not when
+   * it is only whitespace straight inside a table, which stays where it is.
+   */
+  const reconstructForText = (from: number, to: number) => {
+    if (model.frameset || model.inForeign() || selectOpen()) return;
+    const c = model.current();
+    if (c && c.ns === 'h' && TABLE_CONTEXT.has(c.name) && !/[^\t\n\f\r ]/.test(html.slice(from, to))) return;
+    formatting!.reconstruct();
   };
 
   const anyOtherEnd = (name: string) => {
@@ -512,7 +727,12 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       if (name === 'optgroup' && model.isCurrent('optgroup')) model.pop();
       return;
     }
-    if (FORMATTING.has(name)) { if (!closeFormatting(name)) anyOtherEnd(name); return; }
+    if (FORMATTING.has(name)) {
+      furthest = -1;
+      if (!closeFormatting(name)) anyOtherEnd(name);
+      formatting?.closed(name, furthest >= 0 ? furthest : false);
+      return;
+    }
     anyOtherEnd(name);
   };
 
@@ -548,7 +768,10 @@ function scan(html: string, keep: number, stopAt: number): Scan {
         return null;
       } else if (name !== 'script' && name !== 'template') return null;
     }
-    if (name === 'svg' || name === 'math') return tag.selfClosing ? null : name === 'svg' ? 's' : 'm';
+    if (name === 'svg' || name === 'math') {
+      formatting?.reconstruct();
+      return tag.selfClosing ? null : name === 'svg' ? 's' : 'm';
+    }
     if (name === 'html' || name === 'body' || name === 'head' || name === 'frameset') return null;
     if (TABLE_PARTS.has(name)) {
       // A template is a table context of its own once its content is tabular:
@@ -590,9 +813,14 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       }
       if (name === 'form') model.formOpen = true;
     }
+    if (name === 'a') { closeFormatting('a'); formatting?.drop('a'); }
+    if (!NO_RECONSTRUCT.has(name)) formatting?.reconstruct();
     if (VOID.has(name)) return null;
-    if (name === 'a') closeFormatting('a');
-    if (name === 'nobr' && model.inScope('nobr') >= 0) closeFormatting('nobr');
+    if (name === 'nobr' && model.inScope('nobr') >= 0) {
+      closeFormatting('nobr');
+      formatting?.drop('nobr');
+      formatting?.reconstruct();
+    }
     if (name === 'button') { const at = model.inScope('button'); if (at >= 0) model.popTo(at); }
     if (name === 'option' || name === 'optgroup') {
       if (model.isCurrent('option')) model.pop();
@@ -610,6 +838,7 @@ function scan(html: string, keep: number, stopAt: number): Scan {
     const lt = lower.indexOf('<', i);
     if (lt < 0) break;
     if (model.framesetOk && lt > i && /[^\t\n\f\r ]/.test(html.slice(i, lt))) model.framesetOk = false;
+    if (formatting && lt > i) reconstructForText(i, lt);
     const c1 = lower.charCodeAt(lt + 1);
     if (c1 === 33 /* ! */) {
       if (lower.startsWith('<!--', lt)) {
@@ -652,7 +881,7 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       i = lt + 1;
       continue;
     }
-    const tag = readTag(html, lower, lt, isEnd);
+    const tag = readTag(html, lower, lt, isEnd, formatting !== null);
     if (!tag) break;
     i = tag.stop;
     const name = tag.name;
@@ -674,6 +903,8 @@ function scan(html: string, keep: number, stopAt: number): Scan {
     }
 
     forgetStale();
+    // Nothing waits for its end tag: parse5 ignores one it has no element for.
+    if (dropAt?.has(tag.start)) { cut(tag, ''); continue; }
     // The rows and cells of a removed table go with it. Left in, they found
     // the nearest table that was kept and became thousands of its rows.
     if (TABLE_PARTS.has(name) && removedByName.get('table')?.length) {
@@ -692,8 +923,13 @@ function scan(html: string, keep: number, stopAt: number): Scan {
         drop(tag, name, true);
       } else {
         model.push(name, ns);
+        if (formatting && ns === 'h') {
+          const at = model.entries.length - 1;
+          if (FORMATTING.has(name)) formatting.add(tag.start, name, tag.key!, model.entries[at]!, at);
+          else if (MARKERS.has(name)) formatting.marker(model.entries[at]!, at);
+        }
         if (model.depth > maxDepth) maxDepth = model.depth;
-        if (maxDepth >= stopAt) return { maxDepth, html };
+        if (maxDepth >= stopAt) return result(maxDepth, html);
       }
     }
     if (raw) {
@@ -702,21 +938,20 @@ function scan(html: string, keep: number, stopAt: number): Scan {
       i = close;
     }
   }
-  if (!out.length) return { maxDepth, html };
+  if (!out.length) return result(maxDepth, html);
   out.push(html.slice(copied));
-  return { maxDepth, html: out.join('') };
+  return result(maxDepth, out.join(''));
 }
 
-/**
- * Fewer than `limit` places where a start tag could begin: then no stack can
- * reach `limit`, and most items (a ticket, a short page) skip the model.
- */
-function startTagsBelow(html: string, limit: number): boolean {
-  let count = 0;
+/** Places where a start tag could begin, and where any tag could. */
+function tagCounts(html: string): { starts: number; all: number } {
+  let starts = 0;
+  let all = 0;
   for (let at = html.indexOf('<'); at >= 0; at = html.indexOf('<', at + 1)) {
-    if (isAlpha(html.charCodeAt(at + 1)) && ++count >= limit) return false;
+    all++;
+    if (isAlpha(html.charCodeAt(at + 1))) starts++;
   }
-  return true;
+  return { starts, all };
 }
 
 /** How deep the model says `html` nests; exported for the tests. */
@@ -730,8 +965,17 @@ export function modelDepth(html: string): number {
  * taken out. See the top of this file.
  */
 export function flattenDeepNesting(html: string, trigger = TRIGGER_DEPTH, keep = KEEP_DEPTH): string {
-  // Every level needs a start tag of at least three characters.
-  if (html.length < trigger * 3 || startTagsBelow(html, trigger)) return html;
-  if (scan(html, Infinity, trigger).maxDepth < trigger) return html;
-  return scan(html, keep, Infinity).html;
+  const { starts, all } = tagCounts(html);
+  // Every level needs a start tag of at least three characters. Fewer start
+  // tags than that, and most items (a ticket, a short page) skip the model.
+  const mayNest = html.length >= trigger * 3 && starts >= trigger;
+  // Every formatting element is a start tag, and a reconstruction happens
+  // before a start tag or a run of text — of which there is one per tag at most.
+  const budget = reconstructionBudget(starts);
+  const mayReconstruct = starts * (starts + all + 1) > budget;
+  if (!mayNest && !mayReconstruct) return html;
+  const first = scan(html, Infinity, mayReconstruct ? Infinity : trigger, mayReconstruct ? budget : null);
+  const deep = mayNest && first.maxDepth >= trigger;
+  if (!deep && !first.dropAt?.size) return html;
+  return scan(html, deep ? keep : Infinity, Infinity, null, first.dropAt).html;
 }

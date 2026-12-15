@@ -2,12 +2,14 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ingestItem, withItemLock } from '../ingest.js';
 import { readItems, type UploadError } from '../upload.js';
 import { resolveEmbedModel } from '../provider.js';
-import { errorReply, mayHeartbeat, uploadRoute, uploadSummary } from '../request.js';
+import { AppError, errorReply, mayHeartbeat, uploadRoute, uploadSummary } from '../request.js';
 import { clientAbort } from '../sse.js';
 import { UPLOAD_DRAIN_MS, drainWithin } from '../shutdown.js';
 import { QueueFullError } from '../work-queue.js';
+import { ModelError } from '../model.js';
 import { normalizeItemId } from '../item-id.js';
 import type { AppContext } from './context.js';
+import { readSourceRegistration } from '../source.js';
 
 /** The media type a client asks for to get the streamed upload outcome. */
 export const NDJSON = 'application/x-ndjson';
@@ -60,16 +62,61 @@ export function retryAfterSeconds(queued: number, slots: number, averageMs: numb
   return Math.min(120, Math.max(1, seconds));
 }
 
-/** The running average duration of upload requests, for `Retry-After`. */
-export function busyEstimator(queued: number, slots: number) {
+/**
+ * The running average duration of upload requests, for `Retry-After`.
+ *
+ * `queued` is read per estimate: passed as a number it was the configured
+ * capacity, so every `Retry-After` assumed a full queue — also the 429 of the
+ * admission counter while the queue was empty.
+ */
+export function busyEstimator(queued: () => number, slots: number) {
   let average: number | null = null;
   return {
     /** A request that did work finished after `ms`. */
     observe(ms: number) { average = average === null ? ms : average * 0.8 + ms * 0.2; },
-    retryAfter: () => retryAfterSeconds(queued, slots, average),
+    retryAfter: () => retryAfterSeconds(queued(), slots, average),
   };
 }
 export type BusyEstimator = ReturnType<typeof busyEstimator>;
+
+/**
+ * The admission counter's bytes are released once *every* holder let go.
+ *
+ * The socket is one holder. It used to be the only one, but a client that
+ * hangs up does not stop the items it started (see the POST route): they ran
+ * on with the parsed body in memory while its bytes were already free for the
+ * next request. The upload route holds the bytes until its job settles too.
+ */
+export function sharedRelease(release: () => void) {
+  let holders = 0;
+  let released = false;
+  return {
+    /** One more holder; returns its release, which only counts once. */
+    hold(): () => void {
+      if (released) return () => {};
+      holders++;
+      let dropped = false;
+      return () => {
+        if (dropped) return;
+        dropped = true;
+        if (--holders === 0) { released = true; release(); }
+      };
+    },
+  };
+}
+export type Admission = ReturnType<typeof sharedRelease>;
+
+/** Per raw request: the admission the `onRequest` hook in `machineRoutes` charged. */
+const admissions = new WeakMap<object, Admission>();
+
+export function recordAdmission(raw: object, admission: Admission): void {
+  admissions.set(raw, admission);
+}
+
+/** Keeps the request's admitted bytes charged until the returned release is called. */
+export function holdAdmission(raw: object): () => void {
+  return admissions.get(raw)?.hold() ?? (() => {});
+}
 
 /**
  * Whether the queue turned the request away at once.
@@ -96,7 +143,7 @@ export function registerUploadRoutes(
   scope: FastifyInstance,
   ctx: AppContext,
   withBody: { bodyLimit: number },
-  busy: BusyEstimator = busyEstimator(ctx.cfg.server.maxQueuedRequests, ctx.cfg.server.uploadConcurrency),
+  busy: BusyEstimator = busyEstimator(() => ctx.uploads.queued, ctx.cfg.server.uploadConcurrency),
 ): void {
   const { cfg, store, uploads, connection, describe, sendError } = ctx;
 
@@ -107,6 +154,17 @@ export function registerUploadRoutes(
   const shutdown = new AbortController();
   /** Upload work that is still running, so shutdown can wait for it. */
   const running = new Set<Promise<unknown>>();
+  type SourceWrites = { deleting: boolean; jobs: Set<Promise<unknown>> };
+  const writes = new Map<string, SourceWrites>();
+  const admitted = new WeakMap<object, SourceWrites>();
+  const conflict = (reply: FastifyReply) => reply.code(409).send({
+    error: 'The source is being removed or changed while the request was arriving. Check the source and retry.',
+  });
+  const trackWrite = <T>(state: SourceWrites, job: Promise<T>) => {
+    state.jobs.add(job);
+    void job.finally(() => state.jobs.delete(job)).catch(() => {});
+    return job;
+  };
   /**
    * `preClose` and not `onClose`: it runs before the sockets are force-closed
    * and before the store's `onClose` hook. Items that outlive their client
@@ -140,17 +198,45 @@ export function registerUploadRoutes(
   /**
    * The source once, not per route: the check was written out three times,
    * each with its own `req as never` cast.
+   *
+   * In `onRequest`, after the token hook of `machineRoutes` (registered
+   * first) and before the body: the route params are known once routed, and
+   * deciding in `preHandler` let a push to a mistyped source buffer and parse
+   * up to `maxUploadBytes` only to be told 404. A full queue is refused here
+   * for the same reason; the handlers check again, because the body takes
+   * time to arrive.
    */
-  scope.addHook('preHandler', async (req, reply) => {
+  scope.addHook('onRequest', async (req, reply) => {
     if (!uploadRoute(req)) return;
     const { source } = (req.params ?? {}) as { source?: string };
-    if (source !== undefined && !cfg.sources.some((s) => s.id === source)) {
+    if (source !== undefined && !store.sources().some((s) => s.id === source)) {
       // With the known ids included: "unknown source" alone makes you hunt for
       // a typo without showing what you can choose from.
       return reply.code(404).send({
-        error: `Unknown source "${source}". Add it to sources[] in the config.`,
-        sources: cfg.sources.map((s) => s.id),
+        error: `Unknown source "${source}". Register it with POST /api/upload first.`,
+        sources: store.sources().map((s) => s.id),
       });
+    }
+    if (req.method === 'POST' && uploads.full) return sendUploadError(reply, new QueueFullError());
+    if (source !== undefined) {
+      if (writes.get(source)?.deleting) return conflict(reply);
+      // Read-only fingerprint checks do not need a write-tracking entry.
+      if (req.routeOptions?.url !== '/api/upload/:source/check') {
+        const state = writes.get(source) ?? { deleting: false, jobs: new Set<Promise<unknown>>() };
+        writes.set(source, state);
+        admitted.set(req, state);
+      }
+    }
+  });
+
+  scope.post('/api/upload', async (req, reply) => {
+    try {
+      const source = readSourceRegistration(req.body);
+      if (writes.get(source.id)?.deleting) return conflict(reply);
+      const result = await track(uploads.run(() => store.registerSourceAsync(source), shutdown.signal));
+      return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      return error instanceof AppError ? sendError(reply, error, 400) : sendUploadError(reply, error);
     }
   });
 
@@ -174,6 +260,7 @@ export function registerUploadRoutes(
 
   scope.post('/api/upload/:source/check', withBody, async (req, reply) => {
     const { source } = req.params as { source: string };
+    if (writes.get(source)?.deleting) return conflict(reply);
     if (!Array.isArray(req.body) || req.body.length > 1000) return reply.code(400).send({ error: 'Expected at most 1000 fingerprints.' });
     const checks = req.body as { id: string; url: string; hash: string; lastUpdated: number | null }[];
     if (checks.some((c) => !c || typeof c.id !== 'string' || !c.id.trim() || typeof c.url !== 'string' ||
@@ -181,26 +268,35 @@ export function registerUploadRoutes(
       (c.lastUpdated !== null && (typeof c.lastUpdated !== 'number' || !Number.isFinite(c.lastUpdated))))) {
       return reply.code(400).send({ error: 'Invalid fingerprint.' });
     }
-    const model = await resolveEmbedModel(cfg);
     const abort = clientAbort(req, reply);
     try {
+      // Inside the try: a model server that cannot be resolved reached
+      // Fastify's default handler as a bare 500. An explicit name needs no
+      // resolving at all — the fingerprint only compares it.
+      const model = cfg.embed?.model ? cfg.embed.model : await resolveEmbedModel(cfg);
       // Through the same queue as the uploads themselves. This route does up
       // to a thousand blocking `pageState()` lookups on the main thread, and
       // it is the path the uploader takes right after a batch times out — so
       // several of them can arrive at once and stall the event loop, which the
       // client reads as another timeout.
-      return await uploads.run(async () => ({ results: checks.map((c) => {
-        // Looked up by the id the upload stored it under; answered with the id
-        // as the client sent it, so the client can match the answer.
-        const known = store.pageState({ source, externalId: normalizeItemId(c.id) });
-        // `exists` lets a client that lost the upload's answer still say
-        // whether a stored item was new or an update.
-        return { id: c.id, exists: Boolean(known), needed: !known || known.hash === null || known.inputHash !== c.hash ||
-          known.embedModel !== model || known.url !== c.url || known.sourceUpdated !== c.lastUpdated };
-      }) }), abort.signal);
+      const checked = await uploads.run(async () => {
+        if (writes.get(source)?.deleting || !store.sources().some((s) => s.id === source)) return null;
+        const normalized = checks.map((c) => normalizeItemId(c.id));
+        const states = store.pageStates(source, normalized);
+        return { results: checks.map((c, i) => {
+          // Looked up by the id the upload stored it under; answered with the id
+          // as the client sent it, so the client can match the answer.
+          const known = states.get(normalized[i]!);
+          // `exists` lets a client that lost the upload's answer still say
+          // whether a stored item was new or an update.
+          return { id: c.id, exists: Boolean(known), needed: !known || known.hash === null || known.inputHash !== c.hash ||
+            known.embedModel !== model || known.url !== c.url.trim() || known.sourceUpdated !== c.lastUpdated };
+        }) };
+      }, abort.signal);
+      return checked ?? conflict(reply);
     } catch (err) {
       if (abort.signal.aborted) { reply.hijack(); return; }
-      return sendUploadError(reply, err);
+      return err instanceof ModelError ? sendError(reply, err, 502) : sendUploadError(reply, err);
     }
   });
 
@@ -224,8 +320,13 @@ export function registerUploadRoutes(
    */
   scope.post('/api/upload/:source', withBody, async (req, reply) => {
     const { source } = req.params as { source: string };
+    const state = writes.get(source);
+    if (!state || state !== admitted.get(req) || state.deleting) return conflict(reply);
     const force = (req.query as { force?: string }).force === '1';
     if (Array.isArray(req.body) && req.body.length > 1000) return reply.code(413).send({ error: 'At most 1000 items per request.' });
+    // Validating a thousand items is work of its own; not for a request the
+    // queue is about to turn away. `rejectedAtOnce` still covers the race.
+    if (uploads.full) return sendUploadError(reply, new QueueFullError());
     const { items, errors: failures } = readItems(req.body);
     // `new` and `updated` are separate from each other because the answer to
     // "what happened to my upload?" otherwise halves: on a repeated run you
@@ -253,7 +354,9 @@ export function registerUploadRoutes(
     const started = performance.now();
     let processingStarted = started;
     const generation = connection.generation;
-    const job = track(uploads.run(async () => {
+    // The admitted bytes stay charged while started items still hold the body.
+    const releaseAdmission = holdAdmission(req.raw);
+    const job = trackWrite(state, track(uploads.run(async () => {
       processingStarted = performance.now();
       let next = 0;
       // No worker rejects: every item ends in an outcome, so the queue slot is
@@ -271,16 +374,19 @@ export function registerUploadRoutes(
               finished({ url: item.url, id: item.id, status: 'failed', reason: 'the app shut down before this item was stored' });
               continue;
             }
-            connection.noteFailure(err, generation);
+            connection.noteFailure(err, generation, 'embed');
             finished({ url: item.url, id: item.id, status: 'failed', reason: describe(err).message });
           }
         }
       }));
       busy.observe(performance.now() - processingStarted);
-    }, stop.signal));
+    }, stop.signal)));
     // Not chained onto `job`: every extra hop hides a queue's instant
     // rejection from `rejectedAtOnce` for one more tick.
-    void job.finally(() => shutdown.signal.removeEventListener('abort', onShutdown)).catch(() => {});
+    void job.finally(() => {
+      shutdown.signal.removeEventListener('abort', onShutdown);
+      releaseAdmission();
+    }).catch(() => {});
 
     if (!streaming) {
       try { await job; } catch (err) {
@@ -320,14 +426,48 @@ export function registerUploadRoutes(
     }
   });
 
+  /**
+   * Unregisters an API source and removes everything stored under it. A source
+   * from `sources[]` is refused: the config would declare it again at the next
+   * start, so the way to remove it is to take it out of the config file.
+   */
+  scope.delete('/api/upload/:source', async (req, reply) => {
+    const { source } = req.params as { source: string };
+    if (store.isDeclaredSource(source)) {
+      return reply.code(409).send({
+        error: `Source "${source}" is declared in the config file. Remove it from sources[] there; the next start deletes its pages.`,
+      });
+    }
+    const state = writes.get(source);
+    if (!state || state !== admitted.get(req) || state.deleting) return conflict(reply);
+    state.deleting = true;
+    try {
+      // Earlier writes are already in the FIFO queue. No later write can enter,
+      // including a slow request body admitted under the old registration.
+      const { pages } = await track(uploads.run(async () => {
+        await Promise.allSettled(state.jobs);
+        shutdown.signal.throwIfAborted();
+        return store.unregisterSourceAsync(source);
+      }, shutdown.signal));
+      writes.delete(source);
+      return { source, status: 'deleted', pages };
+    } catch (err) {
+      return sendUploadError(reply, err);
+    } finally {
+      state.deleting = false;
+    }
+  });
+
   scope.delete('/api/upload/:source/:id', async (req, reply) => {
     const { source } = req.params as { source: string };
     // Trimmed like the upload does, or `" pad "` could never be deleted.
     const id = normalizeItemId((req.params as { id: string }).id);
     const abort = clientAbort(req, reply);
+    const state = writes.get(source);
+    if (!state || state !== admitted.get(req) || state.deleting) return conflict(reply);
     try {
-      return await uploads.run(() => withItemLock(store, source, id, async () => ({ id, source,
-        status: await store.removePageAsync({ source, externalId: id }) ? 'deleted' : 'not_found' }), abort.signal), abort.signal);
+      return await trackWrite(state, uploads.run(() => withItemLock(store, source, id, async () => ({ id, source,
+        status: await store.removePageAsync({ source, externalId: id }) ? 'deleted' : 'not_found' }), abort.signal), abort.signal));
     } catch (err) {
       if (abort.signal.aborted) { reply.hijack(); return; }
       return sendUploadError(reply, err);

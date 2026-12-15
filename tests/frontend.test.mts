@@ -69,7 +69,7 @@ async function inChrome(chrome: string, html: string, search = ''): Promise<Reco
 }
 
 /**
- * The vocabulary from `skills/page-render.md`, one of each, as direct children
+ * The vocabulary from `src/prompts/page-render.md`, one of each, as direct children
  * of `.doc` — because that is the only place the spacing block reaches.
  */
 const DOC_MARKUP = `<div class="doc">
@@ -378,8 +378,9 @@ test('Frontend — view state, app.js and the page in Chrome', async (t) => {
     // href. A missing url comes from nowhere and is handed back untouched.
     assert.equal(safeSourceHref('/relative/path'), '#');
     assert.equal(safeSourceHref('not a url'), '#');
-    assert.equal(safeSourceHref(undefined), undefined);
-    assert.equal(safeSourceHref(''), '');
+    // No url, no href: `a.href = undefined` made a link to "undefined".
+    assert.equal(safeSourceHref(undefined), null);
+    assert.equal(safeSourceHref(''), null);
   });
 
   /* ================= app.js, read as text ================= */
@@ -395,7 +396,7 @@ test('Frontend — view state, app.js and the page in Chrome', async (t) => {
     // three pages is three rows — and the status said "assembled from 8
     // sources" above them.
     const block = source.slice(source.indexOf('const common = {'), source.indexOf('const refs = finishState'));
-    assert.match(block, /citationCount:\s*groupByPage\(state\.citations\)\.length/, block);
+    assert.match(block, /citationCount:\s*groupByPage\(listed\)\.length/, block);
   });
 
   await t.test('the tab title is built in one place, and after the config too', () => {
@@ -474,7 +475,9 @@ test('Frontend — view state, app.js and the page in Chrome', async (t) => {
     }
   });
 
-  const app = await inChrome(chrome, appFixture()) as {
+  // `lang=en` because the expected texts are English: without it the browser's
+  // own language wins, and on a Dutch machine these tests failed in Dutch.
+  const app = await inChrome(chrome, appFixture(), '?lang=en') as {
     error?: string;
     sheet: { focusInDialog: boolean; headerInert: boolean; mainInert: boolean; backgroundTabbable: number };
     sheetClosed: { hidden: boolean; focusBackOnOpener: boolean; headerInert: boolean };
@@ -582,6 +585,104 @@ test('Frontend — view state, app.js and the page in Chrome', async (t) => {
   });
 });
 
+function citationFixture(mode: 'page' | 'refs'): string {
+  let html = readFileSync(asset('index.html'), 'utf8');
+  for (const name of ['style.css', 'page.css', 'app.js']) {
+    html = html.replace(`"/${name}"`, `"file://${asset(name)}"`);
+  }
+  const first = mode === 'page'
+    ? '<article class="doc"><h1>Plugins</h1><p>First <a class="ref" href="#source-4">4</a>.</p><pre><code>[8]</code></pre>'
+    : '## Plugins\n\nFirst [4].\n\nCode `[8]`.\n\n';
+  const last = mode === 'page'
+    ? '<p>Again <a class="ref" href="#source-3">3</a>. New <a class="ref" href="#source-7">7</a>. Back <a href="#source-5">5</a>.</p></article>'
+    : 'Again [3]. New [7]. Back [5].\n\n```\n[6]\n```\n';
+  const citations = Array.from({ length: 8 }, (_, index) => {
+    const n = index + 1;
+    const pageId = n <= 5 ? 10 : n;
+    return { n, pageId, url: `https://docs.test/${pageId}#section-${n}`,
+      pageUrl: `https://docs.test/${pageId}`, title: `Page ${pageId}` };
+  });
+  return `${html}<pre id="out"></pre>
+<script>
+window.fetch = async () => new Response('{}', { headers: { 'content-type': 'application/json' } });
+window.EventSource = class {
+  constructor() { this.handlers = {}; window.testStream = this; }
+  addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); }
+  emit(type, data) { for (const fn of this.handlers[type] ?? []) fn({ data: JSON.stringify(data) }); }
+  close() {}
+};
+Object.defineProperty(navigator, 'clipboard', {
+  value: { writeText: async (text) => { window.copiedAnswer = text; } },
+});
+</script>
+<script type="module">
+const out = {};
+try {
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  for (let i = 0; i < 50 && !window.testStream; i++) await sleep(20);
+  const stream = window.testStream;
+  const mode = ${JSON.stringify(mode)};
+  const root = document.querySelector('[data-field="' + (mode === 'page' ? 'page' : 'answer') + '"]');
+  stream.emit('mode', { mode });
+  stream.emit('sources', ${JSON.stringify(citations)});
+  stream.emit('token', { text: ${JSON.stringify(first)} });
+  await sleep(200);
+  out.during = [...root.querySelectorAll('a')].map(a => a.textContent);
+  out.sourcesDuring = document.querySelectorAll('a.source').length;
+  stream.emit('token', { text: ${JSON.stringify(last)} });
+  stream.emit('done', {});
+  const refs = [...root.querySelectorAll('a')];
+  out.numbers = refs.map(a => a.textContent);
+  out.targets = refs.map(a => a.getAttribute('href'));
+  out.labels = refs.map(a => a.getAttribute('aria-label'));
+  out.rows = [...document.querySelectorAll('a.source')].map(a => ({
+    id: a.id, number: a.querySelector('.source-n').textContent, url: a.href,
+  }));
+  out.code = [...root.querySelectorAll('code')].map(code => code.textContent);
+  if (mode === 'refs') {
+    document.querySelector('[data-action="copy"]').click();
+    await sleep(0);
+    out.copied = window.copiedAnswer;
+  }
+  refs[2].click();
+  out.highlighted = document.querySelector('.source.highlighted')?.id;
+  out.status = document.querySelector('[data-field="' + (mode === 'page' ? 'page-status' : 'answer-status') + '"]').textContent;
+} catch (error) { out.error = String(error.stack || error); }
+document.getElementById('out').textContent = JSON.stringify(out);
+</script>`;
+}
+
+test('Citation numbering follows first appearance in both answer modes', async (t) => {
+  const chrome = findChrome();
+  if (!chrome) return t.skip('no Chrome found (set CHROME_PATH)');
+  for (const mode of ['page', 'refs'] as const) {
+    await t.test(mode, async () => {
+      const result = await inChrome(chrome, citationFixture(mode), `?q=plugins&lang=en&mode=${mode}`);
+      assert.equal(result.error, undefined, String(result.error));
+      assert.deepEqual(result.during, ['1']);
+      assert.equal(result.sourcesDuring, 0, 'the source list must not move underneath a growing answer');
+      assert.deepEqual(result.numbers, ['1', '1', '2', '1']);
+      assert.deepEqual(result.targets, ['#source-1', '#source-1', '#source-2', '#source-1']);
+      assert.deepEqual(result.rows, [
+        { id: 'source-1', number: '1', url: 'https://docs.test/10' },
+        { id: 'source-2', number: '2', url: 'https://docs.test/7' },
+      ]);
+      assert.deepEqual(result.labels, ['Source 1', 'Source 1', 'Source 2', 'Source 1']);
+      assert.equal(result.highlighted, 'source-2');
+      assert.match(String(result.status), /2/);
+      assert.deepEqual(result.code, mode === 'page' ? ['[8]'] : ['[8]', '[6]']);
+      if (mode === 'refs') {
+        // The Markdown as written, with the numbers on screen in their brackets;
+        // `innerText` glued a bare "1" to the word before it.
+        assert.match(String(result.copied), /^## Plugins\n\nFirst \[1\]\./);
+        assert.match(String(result.copied), /Again \[1\]\. New \[2\]\. Back \[1\]\./);
+        assert.match(String(result.copied), /`\[8\]`/);
+        assert.match(String(result.copied), /```\n\[6\]\n```/);
+      }
+    });
+  }
+});
+
 /* ---------------- 12. citation list per page ---------------- */
 
 /**
@@ -674,4 +775,243 @@ checkedTest('Citation list per page', async (check) => {
     !/^[\s\S]{0,300}a\.append\(\s*Object\.assign\(document\.createElement\('span'\), \{ className: 'source-anchor'/.test(placement),
     placement.slice(0, 200),
   );
+});
+
+/* ---------------- source changes under an answer ---------------- */
+
+/**
+ * The real page with three sources, a stubbed `EventSource` that records every
+ * stream it is asked for, and the picker driven like a visitor would: a tick
+ * while an answer streams, the "search again" button, two quick ticks under a
+ * finished answer, and a tick followed by Escape.
+ */
+function sourceAppFixture(probe: string): string {
+  let html = readFileSync(asset('index.html'), 'utf8');
+  for (const name of ['style.css', 'page.css', 'app.js']) {
+    html = html.replace(`"/${name}"`, `"file://${asset(name)}"`);
+  }
+  const config = {
+    title: 'SiteMind', subtitle: '', chatModel: 'm',
+    sources: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }],
+  };
+  return `${html}<pre id="out"></pre>
+<script>
+const CONFIG = ${JSON.stringify(config)};
+window.fetch = async (url) => {
+  if (url === '/api/ollama/reconnect' || url === '/api/stats') return new Response(null, { status: 500 });
+  return Response.json(url === '/api/config' ? CONFIG
+    : { index: { pages: 10, chunks: 20 }, ollama: { ok: false, host: 'stub' } });
+};
+window.streams = [];
+window.EventSource = class {
+  constructor(url) { this.url = url; this.closed = false; this.handlers = {}; window.streams.push(this); }
+  addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); }
+  emit(type, data) { for (const fn of this.handlers[type] ?? []) fn({ data: JSON.stringify(data) }); }
+  close() { this.closed = true; }
+};
+</script>
+<script type="module">
+const out = {};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const $ = (sel) => document.querySelector(sel);
+try {
+  for (let i = 0; i < 100 && $('[data-field="sourcepick"]').hidden; i++) await sleep(20);
+  ${probe}
+} catch (error) { out.error = String(error.stack || error); }
+document.getElementById('out').textContent = JSON.stringify(out);
+</script>`;
+}
+
+function sourceChangeFixture(): string {
+  return sourceAppFixture(`
+const CITES = [{ n: 1, pageId: 1, url: 'https://docs.test/a', title: 'Page A' }];
+const tick = (id) => {
+  const input = $('input[data-source="' + id + '"]');
+  input.focus();
+  input.checked = !input.checked;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+};
+const notice = () => !$('[data-panel="page"] [data-field="cancelled"]').hidden;
+  let s = window.streams.at(-1);
+  s.emit('mode', { mode: 'page' });
+  s.emit('sources', CITES);
+  s.emit('token', { text: '<p>Partial <a href="#source-1">1</a></p>' });
+  await sleep(150);
+
+  // 1. A tick while the answer streams stops it, visibly.
+  $('[data-action="sourcepick"]').click();
+  tick('b');
+  out.rightAfterTick = { closed: s.closed, streams: window.streams.length };
+  await sleep(900);
+  out.cancelled = {
+    closed: s.closed, streams: window.streams.length, busy: document.body.dataset.busy,
+    ariaBusy: $('[data-field="page"]').getAttribute('aria-busy'),
+    notice: notice(), noticeText: $('[data-panel="page"] [data-field="cancelled"]').textContent.replace(/\\s+/g, ' ').trim(),
+    foot: !$('[data-field="page-foot"]').hidden, rows: document.querySelectorAll('a.source').length,
+    refsLink: $('[data-field="refs-link"]').getAttribute('href'),
+  };
+
+  // 2. "Search again" asks with the new selection.
+  $('[data-panel="page"] [data-action="reask"]').click();
+  await sleep(50);
+  s = window.streams.at(-1);
+  out.reasked = { streams: window.streams.length, url: s.url, notice: notice() };
+  s.emit('mode', { mode: 'page' });
+  s.emit('sources', CITES);
+  s.emit('token', { text: '<p>Done <a href="#source-1">1</a> and <a href="#source-9">9</a>.</p>' });
+  s.emit('done', {});
+  await sleep(50);
+  out.finished = {
+    foot: !$('[data-field="page-foot"]').hidden,
+    unmatched: document.querySelectorAll('[data-field="page"] a[href="#source-9"]').length,
+    text: $('[data-field="page"]').textContent,
+  };
+
+  // 3. Two quick ticks under a finished answer: one new answer, not a stop.
+  const before = window.streams.length;
+  $('[data-action="sourcepick"]').click();
+  tick('c');
+  await sleep(100);
+  tick('b');
+  await sleep(900);
+  s = window.streams.at(-1);
+  out.twoTicks = { added: window.streams.length - before, closed: s.closed, url: s.url, notice: notice(),
+    busy: document.body.dataset.busy, focused: document.activeElement.dataset.source };
+
+  // 4. Escape closes the menu and acts at once.
+  s.emit('mode', { mode: 'page' });
+  s.emit('sources', CITES);
+  s.emit('token', { text: '<p>Third.</p>' });
+  s.emit('done', {});
+  const third = window.streams.length;
+  // The menu is still open from step 3; open it only if it is not.
+  if ($('[data-field="sourcepick-menu"]')?.hidden ?? true) $('[data-action="sourcepick"]').click();
+  const menuOpen = $('[data-action="sourcepick"]').getAttribute('aria-expanded') === 'true';
+  tick('c');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  out.escape = { menuOpen, added: window.streams.length - third, url: window.streams.at(-1).url };
+`);
+}
+
+test('Source changes under an answer', async (t) => {
+  const chrome = findChrome();
+  if (!chrome) return t.skip('no Chrome found (set CHROME_PATH)');
+  const r = await inChrome(chrome, sourceChangeFixture(), '?q=plugins&lang=en') as Record<string, Record<string, unknown>> & { error?: string };
+  assert.equal(r.error, undefined, String(r.error));
+
+  await t.test('a tick while streaming stops the answer with a visible notice, not a finished look', () => {
+    assert.equal(r.rightAfterTick!['closed'], false, 'the change waits for the selection to settle');
+    assert.equal(r.cancelled!['closed'], true);
+    assert.equal(r.cancelled!['streams'], 1, 'and does not start a new answer');
+    assert.equal(r.cancelled!['notice'], true);
+    assert.match(String(r.cancelled!['noticeText']), /sources changed.*Search again/);
+    assert.equal(r.cancelled!['foot'], false, 'no source footer under a cut-off answer');
+    assert.equal(r.cancelled!['rows'], 0);
+    assert.equal(r.cancelled!['busy'], 'false');
+    assert.equal(r.cancelled!['ariaBusy'], 'false');
+    assert.match(String(r.cancelled!['refsLink']), /sources=a%2Cc/, 'the mode link carries the new selection');
+  });
+
+  await t.test('"search again" asks with the new selection and clears the notice', () => {
+    assert.equal(r.reasked!['streams'], 2);
+    assert.match(String(r.reasked!['url']), /sources=a%2Cc/);
+    assert.equal(r.reasked!['notice'], false);
+    assert.equal(r.finished!['foot'], true);
+  });
+
+  await t.test('a citation with no passage behind it is plain text', () => {
+    assert.equal(r.finished!['unmatched'], 0);
+    assert.match(String(r.finished!['text']), /and 9\./);
+  });
+
+  await t.test('two quick ticks under a finished answer ask again once, and nothing is cancelled', () => {
+    assert.equal(r.twoTicks!['added'], 1);
+    assert.equal(r.twoTicks!['closed'], false);
+    assert.equal(r.twoTicks!['notice'], false);
+    assert.equal(r.twoTicks!['busy'], 'true');
+    assert.match(String(r.twoTicks!['url']), /sources=a%2Cb/);
+  });
+
+  await t.test('closing the menu applies the change at once', () => {
+    assert.equal(r.escape!['menuOpen'], true);
+    assert.equal(r.escape!['added'], 1);
+    assert.doesNotMatch(String(r.escape!['url']), /sources=/, 'everything selected is no filter');
+  });
+
+  await t.test('refreshing an answer leaves focus on the last toggled source', () => {
+    assert.equal(r.twoTicks!['focused'], 'b');
+  });
+});
+
+test('Navigation, reconnect and narrow source menus in Chrome', async (t) => {
+  const chrome = findChrome();
+  if (!chrome) return t.skip('no Chrome found (set CHROME_PATH)');
+  const r = await inChrome(chrome, sourceAppFixture(`
+if (window === top) {
+  const menu = $('#sourcepick-menu');
+  const action = (name) => $('[data-action="' + name + '"]');
+  const submit = (q) => {
+    const form = $('[data-form="hero"]');
+    form.elements.q.value = q;
+    form.requestSubmit();
+  };
+  const traverse = async (delta) => {
+    const popped = new Promise((resolve) => window.addEventListener('popstate', resolve, { once: true }));
+    history.go(delta);
+    await popped;
+  };
+
+  action('reconnect').click();
+  while (action('reconnect').disabled) await sleep(5);
+  out.reconnect = [...document.querySelectorAll('[role="alert"]')]
+    .filter((el) => el.getClientRects().length).map((el) => el.textContent);
+
+  submit('first');
+  action('sourcepick').click();
+  menu.querySelector('[data-source="*"]').click();
+  action('sourcepick').click();
+  action('stats').click();
+  await traverse(-1);
+  out.back = [location.hash, $('[data-field="stats"]').hidden, $('main').inert];
+  out.checked = [...menu.querySelectorAll(':checked')].map((el) => el.dataset.source);
+  await traverse(1);
+  out.forward = [location.hash, $('[data-field="stats"]').hidden, $('main').inert,
+    $('[role="dialog"]').contains(document.activeElement)];
+  await traverse(-1);
+  submit('second');
+  out.sources = new URL(window.streams.at(-1).url, location.href).searchParams.get('sources');
+
+  // Headless Chrome clamps its outer window to 500px. An iframe gives the real
+  // site a mobile viewport even on a desktop-only test runner.
+  out.clipped = [];
+  for (const width of [320, 390]) for (const q of ['', 'test']) {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'border:0;width:' + width + 'px;height:568px';
+    frame.src = location.pathname + '?lang=en&q=' + q;
+    const loaded = new Promise((resolve) => frame.onload = resolve);
+    document.body.append(frame);
+    await loaded;
+    const doc = frame.contentDocument;
+    while (doc.querySelector('[data-field="sourcepick"]').hidden) await sleep(5);
+    const pick = doc.querySelector('[data-action="sourcepick"]');
+    pick.click();
+    const rect = doc.querySelector('#sourcepick-menu').getBoundingClientRect();
+    if (!rect.width || rect.left < 0 || rect.right > width) out.clipped.push([width, q, rect.left, rect.right]);
+    frame.remove();
+  }
+}`), '?lang=en&sources=a');
+  assert.equal(r.error, undefined, String(r.error));
+  await t.test('Back restores the checked sources and the next request filter', () => {
+    assert.deepEqual({ checked: r.checked, sources: r.sources }, { checked: ['a'], sources: 'a' });
+  });
+  await t.test('Back and Forward synchronize the statistics dialog, its focus and the background', () => {
+    assert.deepEqual(r.back, ['', true, false]);
+    assert.deepEqual(r.forward, ['#stats', false, true, true]);
+  });
+  await t.test('a failed home reconnect exposes a visible error announcement', () => {
+    assert.deepEqual(r.reconnect, ['The server is not responding yet; reload the page in a moment.']);
+  });
+  await t.test('the whole source menu fits both mobile views', () => {
+    assert.deepEqual(r.clipped, []);
+  });
 });

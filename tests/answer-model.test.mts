@@ -18,6 +18,12 @@ import { createApp } from '../src/app.js';
 import { chatStream } from '../src/provider.js';
 import { ModelError } from '../src/model.js';
 import { close, listen } from './helpers.mjs';
+import net from 'node:net';
+import { once } from 'node:events';
+import Fastify from 'fastify';
+import { askRoutes } from '../src/routes/ask.js';
+import { instanceOptions } from '../src/request.js';
+import type { AppContext } from '../src/routes/context.js';
 
 type ChatMode = 'gate' | 'burst' | 'stall';
 
@@ -167,10 +173,14 @@ test('Answer path — queues, first token, preload, SSE frames', async (t) => {
       const before = fake.state.preloads;
       const answer = await app.inject('/api/ask?q=plugins&refs=true');
       assert.match(answer.body, /event: done/);
+      // The preload is fire-and-forget on a connection of its own, so it races
+      // the answer stream: asserting right after the answer failed on Node 26.
+      await until(() => fake.state.preloads - before >= 1);
       assert.equal(fake.state.preloads - before, 1);
       cfg.chat.preload = false;
       try {
         await app.inject('/api/ask?q=plugins&refs=true');
+        await delay(100);
         assert.equal(fake.state.preloads - before, 1);
       } finally { cfg.chat.preload = true; }
     });
@@ -194,6 +204,77 @@ test('Answer path — queues, first token, preload, SSE frames', async (t) => {
         await delay(300);
         assert.equal((await app.inject('/api/status')).json().ollama.ok, true);
       } finally { fake.state.mode = 'burst'; }
+    });
+
+    await t.test('A reader that stops reading is a gone client, not an unexpected error', async () => {
+      // After the SSE write timeout `openSse` destroys the socket, but `close`
+      // (and with it the abort signal) fires a tick later: the catch in
+      // `/api/ask` saw a live signal and logged the AbortError at error level
+      // as "unexpected", and reported it to the connection as a failure.
+      const failures: unknown[] = [];
+      const described: unknown[] = [];
+      let answered!: () => void;
+      const done = new Promise<void>((resolve) => { answered = resolve; });
+      const hit = { id: 1, pageId: 1, url: 'https://x.test/p', anchorUrl: 'https://x.test/p', pageTitle: 'P',
+        heading: '', text: 'Plugins are configured in the settings.', source: 'a', sourceTitle: 'A',
+        sourceUpdated: null, score: 1, from: { keyword: 1, vector: null } };
+      const ctx = {
+        cfg: { ...cfg, chat: { ...cfg.chat, preload: false } },
+        store: { sources: () => [{ id: 'a', title: 'A' }], hasChunks: () => true, countPages: () => 1 },
+        questions: { run: async () => [hit] },
+        answers: { run: async (fn: () => Promise<void>) => { try { await fn(); } finally { setImmediate(answered); } } },
+        connection: { generation: 0, status: { ok: true }, noteProgress() {}, noteFailure: (err: unknown) => failures.push(err) },
+        describe: (err: unknown) => { described.push(err); return { message: 'x' }; },
+        sendError: () => { throw new Error('not used'); },
+        accessToken: null,
+      } as unknown as AppContext;
+      const options = instanceOptions('debug');
+      let logs = '';
+      const own = Fastify({ ...options, logger: { ...options.logger, stream: { write(line: string) { logs += line; } } } });
+      await own.register(askRoutes(ctx, { sseWriteTimeoutMs: 200 }));
+      const address = new URL(await own.listen({ port: 0, host: '127.0.0.1' }));
+      fake.state.burstTokens = 400_000;
+      const socket = net.connect(Number(address.port), '127.0.0.1');
+      try {
+        await once(socket, 'connect');
+        socket.write('GET /api/ask?q=private-ticket-description&refs=true HTTP/1.1\r\nhost: x\r\n\r\n');
+        socket.pause();
+        await within(done, 20_000, 'the answer');
+        await delay(50);
+        assert.deepEqual(described, [], 'logged as an unexpected error');
+        assert.deepEqual(failures, [], 'reported to the connection as a failure');
+        assert.match(logs, /ask: received/);
+        assert.doesNotMatch(logs, /private-ticket-description/);
+      } finally {
+        fake.state.burstTokens = 50;
+        socket.destroy();
+        await own.close();
+      }
+    });
+
+    await t.test('ask: failed debug log omits raw error messages and stacks', async () => {
+      const ctx = {
+        cfg: { ...cfg, chat: { ...cfg.chat, preload: false } },
+        store: { sources: () => [{ id: 'a', title: 'A' }], hasChunks: () => true, countPages: () => 1 },
+        questions: { run: async () => { throw new Error('secret-upstream-detail'); } },
+        answers: { run: async (fn: () => Promise<void>) => fn() },
+        connection: { generation: 0, status: { ok: true }, noteProgress() {}, noteFailure() {} },
+        describe: () => ({ message: 'Something went wrong internally.', code: 'error.internal' }),
+        sendError: () => { throw new Error('not used'); },
+        accessToken: null,
+      } as unknown as AppContext;
+      const options = instanceOptions('debug');
+      let logs = '';
+      const own = Fastify({ ...options, logger: { ...options.logger, stream: { write(line: string) { logs += line; } } } });
+      await own.register(askRoutes(ctx));
+      try {
+        const res = await own.inject('/api/ask?q=plugins&refs=true');
+        assert.match(res.body, /event: error/);
+        assert.match(logs, /ask: failed/);
+        assert.match(logs, /"errorName":"Error"/);
+        assert.match(logs, /"code":"error\.internal"/);
+        assert.doesNotMatch(logs, /secret-upstream-detail/);
+      } finally { await own.close(); }
     });
 
     await t.test('Tokens from one read of the model stream leave as one SSE frame, in order', async () => {

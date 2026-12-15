@@ -54,6 +54,22 @@ export async function detectServer(host: string): Promise<{ protocol: Protocol; 
     protocolCache.set(host, 'ollama');
     return { protocol: 'ollama', version };
   } catch (err) {
+    // Only an *answer* that is not Ollama's lets us go on to `/v1/models`:
+    // a 4xx, or a 200 without a version. Ollama serves `/v1/models` as well,
+    // so after a timeout or a refused connection (a busy or starting Ollama)
+    // that path said "openai", and the guess was cached for the life of the
+    // process. A 5xx is an Ollama — or a gateway in front of one — in
+    // trouble, not proof that this is something else. Nothing is cached
+    // here; `waitForServer` asks again.
+    if (!answeredAsNotOllama(err)) {
+      throw new ModelError(
+        `No model server answered at ${host}: /api/version: ${(err as Error).message} ` +
+          '(/v1/models is only tried once /api/version gives an answer).',
+        unreachableHint(null),
+        null,
+        err instanceof ModelError && err.timedOut,
+      );
+    }
     reasons.push(`/api/version: ${(err as Error).message}`);
   }
   try {
@@ -69,6 +85,12 @@ export async function detectServer(host: string): Promise<{ protocol: Protocol; 
     `No recognizable model server is listening at ${host}. Tried — ${reasons.join(' | ')}`,
     unreachableHint(null),
   );
+}
+
+/** Did `/api/version` give an HTTP answer that says "this is not Ollama"? */
+function answeredAsNotOllama(err: unknown): boolean {
+  if (err instanceof ModelOutputError) return true;
+  return err instanceof ModelError && err.status !== null && err.status >= 400 && err.status < 500;
 }
 
 /**
@@ -229,6 +251,15 @@ async function waitForServer(
   chosen: Protocol | 'auto',
   onRetry?: (attempt: number, waitedMs: number) => void,
 ): Promise<{ protocol: Protocol; version: string | null }> {
+  // A protocol set in the config is not detected: against an Ollama with
+  // `"protocol": "openai"` detection said "ollama" (it serves both), the log
+  // said "Connected to Ollama" while every request went to `/v1`, and every
+  // attempt cost an `/api/version` for nothing. Only its own endpoint is asked.
+  const askOnce = chosen === 'auto'
+    ? () => detectServer(host)
+    : chosen === 'ollama'
+      ? async () => ({ protocol: 'ollama' as const, version: await ollama.version(host) })
+      : async () => { await openai.listModels(host); return { protocol: 'openai' as const, version: null }; };
   const deadline = Date.now() + timeoutMs;
   const started = Date.now();
   let attempt = 0;
@@ -237,7 +268,7 @@ async function waitForServer(
   while (Date.now() <= deadline) {
     attempt += 1;
     try {
-      return await detectServer(host);
+      return await askOnce();
     } catch (err) {
       last = err as ModelError;
       if (Date.now() >= deadline) break;
@@ -287,7 +318,13 @@ async function resolveEndpoint(
   // so there is no silent fallback to `false`.
   if (purpose === 'chat' && protocol === 'ollama') {
     const found = findModel(models, endpoint.model);
-    thinkingPerEndpoint.set(endpoint as ChatEndpoint, found?.capabilities.includes('thinking') ?? false);
+    // An `/api/tags` without capabilities (older Ollama) is "unknown", not
+    // "cannot think": `/api/show` knows. Once per endpoint, like the rest of
+    // this function; a failure fails the resolve, so it is retried rather
+    // than silently remembered as `false`.
+    const capabilities = found?.capabilities
+      ?? (found ? await ollama.showCapabilities(endpoint.host, found.name) : []);
+    thinkingPerEndpoint.set(endpoint as ChatEndpoint, capabilities.includes('thinking'));
   }
   // Once per endpoint. Without this, every question and every embed batch costs
   // two extra requests to the model server to establish something that does not
@@ -447,6 +484,9 @@ const thinkingOffPerEndpoint = new WeakMap<ChatEndpoint, boolean>();
 
 export function looksLikeKwargsError(err: unknown): boolean {
   if (!(err instanceof ModelError) || (err.status !== 400 && err.status !== 422)) return false;
+  // The server's own words only: an HTTP error from `open()` always carries
+  // `detail`, while the message also carries the host.
+  const said = err.detail ?? err.message;
   // The field has to be named. A bare "unrecognized" or "not permitted" also
   // matched "unrecognized model" or a refused `max_tokens`: the question was
   // asked twice for nothing, and the endpoint lost `thinkingOff` for good
@@ -454,14 +494,26 @@ export function looksLikeKwargsError(err: unknown): boolean {
   // argument supplied: chat_template_kwargs") and vLLM's pydantic
   // (`extra_forbidden`, "Extra inputs are not permitted", with the field in
   // `loc`) both name it.
-  if (!/chat_template_kwargs|enable_thinking/i.test(err.message)) return false;
+  if (!/chat_template_kwargs|enable_thinking/i.test(said)) return false;
   return /unrecognized|unknown|unexpected|unsupported|not (supported|permitted|allowed)|extra[ _](inputs|fields|forbidden)|invalid/i
-    .test(err.message);
+    .test(said);
 }
 
+/**
+ * Does this 400 say the template refuses a system role? Matched against the
+ * server's own words (`detail`), never the message: that starts with the host,
+ * and `/system/` against `http://ai-system:8000/…` folded the system prompt for
+ * good on any 400 — a too-large `max_tokens`, a bad model name — and asked
+ * again for nothing. "system" also has to sit next to role or template
+ * wording: "System role not supported" (Gemma), "system message is not
+ * allowed", "roles must alternate" without "system" stays unfolded.
+ */
 export function looksLikeSystemRoleError(err: unknown): boolean {
   if (!(err instanceof ModelError) || err.status !== 400) return false;
-  return /system/i.test(err.message);
+  // An HTTP error from `open()` always carries `detail`; the message adds the host.
+  const said = err.detail ?? err.message;
+  return /\bsystem\b\W{0,3}(?:\w+\W{1,3}){0,3}?(?:role|message|prompt|turn|template)s?\b|\b(?:role|template)s?\b\W{1,3}(?:\w+\W{1,3}){0,3}?["'`]?system\b/i
+    .test(said);
 }
 
 export async function* chatStream(
@@ -565,18 +617,27 @@ export function preloadChat(cfg: AppConfig): Promise<void> {
 }
 
 /**
- * Does the chat server answer at all right now? A cheap GET, for deciding
- * whether a timed-out answer means an outage or only a slow model.
+ * Does the chat (or embed) server answer at all right now? A cheap GET, for
+ * deciding whether a timed-out request means an outage or only a slow model.
+ * Per kind of call: a timed-out embed request asked the *chat* host, so an
+ * embed host on another machine that hung never put the app offline while
+ * chat was healthy. Never rejects.
  */
-export async function chatServerAnswers(cfg: AppConfig): Promise<boolean> {
-  const ep = cfg.chat;
+export async function serverAnswers(cfg: AppConfig, kind: 'chat' | 'embed' = 'chat'): Promise<boolean> {
+  const ep = kind === 'embed' && cfg.embed ? cfg.embed : cfg.chat;
   try {
     if (ep.protocol === 'openai') await openai.listModels(ep.host);
-    else await ollama.version(ep.host);
+    else if (ep.protocol === 'ollama') await ollama.version(ep.host);
+    else await detectServer(ep.host);
     return true;
   } catch {
     return false;
   }
+}
+
+/** `serverAnswers` for the chat host. */
+export function chatServerAnswers(cfg: AppConfig): Promise<boolean> {
+  return serverAnswers(cfg, 'chat');
 }
 
 /* ---------------- startup ---------------- */

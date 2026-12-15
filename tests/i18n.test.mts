@@ -24,13 +24,13 @@ checkedTest('Translations', async (check) => {
   // fallback to English does catch a gap, but then there is an English sentence
   // in a Spanish interface and nobody sees that it is a mistake.
   const keys = [
-    'search.placeholder', 'search.label', 'search.button', 'language.label', 'sources.label',
+    'search.placeholder', 'search.label', 'search.button', 'auth.logout', 'language.label', 'sources.label',
     'sources.all', 'sources.count', 'answer.heading', 'answer.working',
     'answer.label', 'page.working', 'used', 'used.foot', 'sources.refs',
     'copy', 'copy.done', 'copy.failed', 'aspage', 'offline.title',
     'offline.model', 'reconnect', 'reconnect.working',
     'index.empty', 'index.ready', 'index.keyword', 'server.quiet',
-    'stream.interrupted', 'stream.failed', 'stream.lost', 'source.aria', 'answer.done',
+    'stream.interrupted', 'stream.failed', 'stream.lost', 'stream.cancelled', 'search.again', 'source.aria', 'answer.done',
     'answer.none', 'page.done', 'page.none', 'index.pill',
     // The server sends English with a code; the UI translates these four. A gap
     // here means a visitor gets an English error line under an interface in

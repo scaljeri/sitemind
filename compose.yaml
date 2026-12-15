@@ -1,0 +1,40 @@
+services:
+  sitemind:
+    image: localhost/sitemind:local
+    build:
+      context: .
+    environment:
+      # Login against your own Keycloak: set these in .env. compose.keycloak.yaml
+      # overrides them with the bundled test Keycloak.
+      KEYCLOAK_ENABLED:
+      KEYCLOAK_ISSUER_URL: "${KEYCLOAK_ISSUER_URL:-}"
+      KEYCLOAK_CLIENT_ID: "${KEYCLOAK_CLIENT_ID:-}"
+      KEYCLOAK_CLIENT_SECRET: "${KEYCLOAK_CLIENT_SECRET:-}"
+      KEYCLOAK_REDIRECT_URI: "${KEYCLOAK_REDIRECT_URI:-}"
+      KEYCLOAK_REQUIRED_ROLES: "${KEYCLOAK_REQUIRED_ROLES:-}"
+      KEYCLOAK_SOURCE_ROLES: "${KEYCLOAK_SOURCE_ROLES:-}"
+      SITEMIND_AUTH_SESSION_SECRET: "${SITEMIND_AUTH_SESSION_SECRET:-}"
+      SITEMIND_CHAT_HOST: "${SITEMIND_CHAT_HOST:-http://host.docker.internal:11434}"
+      SITEMIND_EMBED_HOST: "${SITEMIND_EMBED_HOST:-http://host.docker.internal:11434}"
+      # Passed only when set in the shell or .env: a default here would
+      # override the models in sitemind.config.json, and an empty value
+      # means "discover the model".
+      SITEMIND_CHAT_MODEL:
+      SITEMIND_EMBED_MODEL:
+      SITEMIND_ACCESS_TOKEN: "${SITEMIND_ACCESS_TOKEN:-}"
+      SITEMIND_MCP_TOKEN: "${SITEMIND_MCP_TOKEN:-}"
+      SITEMIND_DB_PATH: /data/index.db
+      # Debug logging: each question logs its steps with timings (search,
+      # prompt, waiting for the model, first token). On by default here so a
+      # question that seems to hang shows where it is; set SITEMIND_DEBUG=false
+      # in .env to quiet it. SITEMIND_LOG_LEVEL, when set, wins.
+      SITEMIND_DEBUG: "${SITEMIND_DEBUG:-true}"
+      SITEMIND_LOG_LEVEL:
+    ports:
+      - "127.0.0.1:4173:4173"
+    volumes:
+      - "${SITEMIND_DATA_DIR-sitemind-data}:/data"
+    stop_grace_period: 45s
+
+volumes:
+  sitemind-data:

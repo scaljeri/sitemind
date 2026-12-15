@@ -12,13 +12,14 @@ import assert from 'node:assert/strict';
 import {
   AppError, MAX_QUESTION_CHARS, QuestionTooLong, announcedBytes, bearerToken, describeError,
   ftsWarning, authorized, ageLabel, readSourceFilter, readPort, readLanguage, readQuestion,
-  emptyIndexHint, machineBanner, mayAdmit, sseComment, sseFrame, countsAsOutage, tokenMatches,
+  emptyIndexHint, machineBanner, displayUrl, mayAdmit, sseComment, sseFrame, countsAsOutage, tokenMatches,
   outageVerdict, outageAfterCheck, RECENT_PROGRESS_MS, tokenCoalescer,
-  errorReply, machineGuard, instanceOptions, SECURITY_HEADERS, livenessVerdict,
+  errorReply, machineGuard, instanceOptions, logLevelFromEnv, SECURITY_HEADERS, livenessVerdict,
 } from '../src/request.js';
 import { ExtractionError } from '../src/extract.js';
 import { QueueFullError } from '../src/work-queue.js';
-import { IncompleteAnswerError, ModelError, ModelOutputError } from '../src/model.js';
+import { IncompleteAnswerError, LocalModelError, ModelError, ModelOutputError } from '../src/model.js';
+import { retryDelayMs } from '../src/embed-batcher.js';
 import { ContextBudgetError } from '../src/answer.js';
 import { StoreWriterError, storageFailureReason } from '../src/storage-error.js';
 import { CHECKPOINT_CLOSE_MS, CLOSE_BUDGET_MS, UPLOAD_DRAIN_MS, WRITER_CLOSE_MS } from '../src/shutdown.js';
@@ -199,7 +200,7 @@ test('Unit — src/request.ts', async (t) => {
   await t.test('describeError: unknown errors leak nothing to the browser', () => {
     // The text of a TypeError or of SQLite names paths, table names and
     // sometimes a piece of a query. You do not hand that to the internet.
-    for (const err of [new TypeError('cannot read x of undefined at /Users/luca/dev/ai-site/src/store.ts:812'),
+    for (const err of [new TypeError('cannot read x of undefined at /srv/app/src/store.ts:812'),
       new Error('SQLITE_CONSTRAINT: UNIQUE constraint failed: pages.external_id'), 'loose string', null]) {
       const out = describeError(err);
       assert.equal(out.intern, true);
@@ -302,6 +303,15 @@ test('Unit — src/request.ts', async (t) => {
     assert.equal(mismatch instanceof ModelError, true);
     assert.equal(countsAsOutage(mismatch, 1, 1, true), false);
     assert.equal(outageVerdict(mismatch, 1, 1, true, null), 'none');
+  });
+
+  await t.test('countsAsOutage: an embedding answer lost to a crashed worker is retried, not an outage', () => {
+    // The server answered; the extraction worker that parsed its bytes died.
+    // Status null made it look like a refused connection.
+    const lost = new LocalModelError('The embedding response was lost before it was parsed (worker stopped).');
+    assert.equal(countsAsOutage(lost, 1, 1, true), false);
+    assert.equal(outageVerdict(lost, 1, 1, true, null), 'none');
+    assert.equal(retryDelayMs(lost, 0, false), 1000);
   });
 
   await t.test('countsAsOutage: an error from an older connection no longer counts', () => {
@@ -514,6 +524,19 @@ test('Unit — src/request.ts', async (t) => {
     assert.equal(SECURITY_HEADERS['x-content-type-options'], 'nosniff');
   });
 
+  await t.test('logLevelFromEnv: SITEMIND_DEBUG turns on debug, an explicit level wins, a typo is an error', () => {
+    assert.equal(logLevelFromEnv({}), undefined);
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: 'true' }), 'debug');
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: ' TRUE ' }), 'debug');
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: '1' }), 'debug');
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: 'false', SITEMIND_LOG_LEVEL: 'info' }), 'info');
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: 'true', SITEMIND_LOG_LEVEL: 'trace' }), 'trace');
+    // Compose passes an unset variable through as empty.
+    assert.equal(logLevelFromEnv({ SITEMIND_DEBUG: '', SITEMIND_LOG_LEVEL: '' }), undefined);
+    // "yes" quietly doing nothing is the very silence the flag is for.
+    assert.throws(() => logLevelFromEnv({ SITEMIND_DEBUG: 'yes' }), /SITEMIND_DEBUG must be true or false/);
+  });
+
   await t.test('instanceOptions: close() outlasts the upload drain plus the writer and checkpoint close, no "Plugin did not start in time"', () => {
     // Fastify's default pluginTimeout of 10 s is also the deadline of close():
     // a shutdown with an item stuck in the writer's commit failed with
@@ -526,11 +549,18 @@ test('Unit — src/request.ts', async (t) => {
   });
 
   await t.test('machineBanner: says which routes live on that port', () => {
-    assert.match(machineBanner('0.0.0.0', 8000, true, true), /\(\/api\/upload, \/mcp\) → http:\/\/0\.0\.0\.0:8000/);
+    assert.match(machineBanner('0.0.0.0', 8000, true, true), /\(\/api\/upload, \/mcp\) → http:\/\/localhost:8000/);
     assert.match(machineBanner('0.0.0.0', 8000, true, false), /\(\/api\/upload\)/);
     assert.match(machineBanner('0.0.0.0', 8000, false, true), /\(\/mcp\)/);
     // Forgetting both tokens gives a listener without a single route; that
     // belongs on screen and should not stay silent.
     assert.match(machineBanner('0.0.0.0', 8000, false, false), /empty: no SITEMIND_ACCESS_TOKEN/);
+  });
+
+  await t.test('displayUrl: a wildcard bind address is printed as a URL a browser opens', () => {
+    assert.equal(displayUrl('0.0.0.0', 4173), 'http://localhost:4173');
+    assert.equal(displayUrl('::', 4173), 'http://localhost:4173');
+    assert.equal(displayUrl('127.0.0.1', 4173), 'http://127.0.0.1:4173');
+    assert.equal(displayUrl('::1', 4173), 'http://[::1]:4173');
   });
 });

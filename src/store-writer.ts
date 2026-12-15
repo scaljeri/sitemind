@@ -31,6 +31,7 @@ import type { GroupCommitOptions } from './group-commit.js';
 import { EmbedDimensionConflict, type PageKey, type Store } from './store.js';
 import { StoreWriterError } from './storage-error.js';
 import { WRITER_CLOSE_MS } from './shutdown.js';
+import type { RegisteredSource, SourceRegistration } from './source.js';
 
 export type UpsertPage = Parameters<Store['upsertPage']>[0];
 
@@ -218,6 +219,14 @@ export class StoreWriter {
 
   removePage(key: PageKey): Promise<boolean> {
     return this.call('remove', { key });
+  }
+
+  registerSource(source: RegisteredSource): Promise<SourceRegistration> {
+    return this.call('source', source);
+  }
+
+  unregisterSource(id: string): Promise<{ removed: boolean; pages: number }> {
+    return this.call('unregister', { id });
   }
 
   /** The writer store's group commits and checkpoints, through the thread; for tests. */

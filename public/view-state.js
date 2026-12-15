@@ -110,14 +110,61 @@ export function pickLanguage({ fromUrl, stored, browserLanguages }, { isLanguage
  * one manual are one row in the list underneath, and the status used to say
  * "assembled from 8 sources" above three rows.
  */
-export function finishState({ complete, failed = false, hasText, citationCount, mode }) {
+export function finishState({ complete, failed = false, cancelled = false, hasText, citationCount, mode }) {
   const base = mode === 'page' ? 'page' : 'answer';
-  const stopped = failed ? 'stream.failed' : 'stream.interrupted';
+  const stopped = cancelled ? 'stream.cancelled' : failed ? 'stream.failed' : 'stream.interrupted';
+  // An answer cut off by a source change is not an answer: no copy button and
+  // no source footer as if it were finished, but a visible notice with a way to
+  // ask again. That notice used to live only in the screen-reader status, so in
+  // page mode with nothing streamed yet a sighted visitor saw a blank page.
   return {
     statusKey: !complete ? stopped : hasText ? `${base}.done` : `${base}.none`,
     n: citationCount,
-    showActions: hasText,
-    showFoot: hasText && citationCount > 0,
+    showActions: hasText && !cancelled,
+    showFoot: hasText && !cancelled && citationCount > 0,
+    showSources: !cancelled,
+    showCancelled: cancelled,
+  };
+}
+
+/**
+ * How long the source picker waits for the next tick before it acts.
+ *
+ * Acting on every tick was the bug: under a finished answer the first tick
+ * asked again, and the second one found that new answer running and cut it
+ * off — two boxes ticked, and the visitor was left with "stopped" instead of
+ * an answer for their selection.
+ */
+export const SOURCE_SETTLE_MS = 600;
+
+/**
+ * Coalesces source-picker changes into one action: after `delayMs` without a
+ * further change, or at once when the menu closes (`flush`). The timer
+ * functions come in so a test can drive it without waiting.
+ */
+export function sourceChangeSettler({ apply, delayMs = SOURCE_SETTLE_MS, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  let timer = null;
+  const fire = () => {
+    timer = null;
+    apply();
+  };
+  return {
+    change() {
+      if (timer !== null) clearTimer(timer);
+      timer = setTimer(fire, delayMs);
+    },
+    flush() {
+      if (timer === null) return;
+      clearTimer(timer);
+      fire();
+    },
+    cancel() {
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+    },
+    get pending() {
+      return timer !== null;
+    },
   };
 }
 
@@ -163,11 +210,12 @@ const DANGEROUS_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:', 'blob:']
  * caught all four.
  *
  * Something that will not parse cannot be judged, so it becomes `'#'` rather
- * than an `href` nobody has looked at. A missing url does not come from here —
- * `groupByPage` always delivers one — and is handed back untouched.
+ * than an `href` nobody has looked at. A missing url becomes `null`, and the
+ * caller sets no `href` at all: `a.href = undefined` made `href="undefined"`,
+ * a relative link to a page that does not exist.
  */
 export function safeSourceHref(url) {
-  if (!url) return url;
+  if (!url) return null;
   let protocol;
   try {
     protocol = new URL(url).protocol;
@@ -269,4 +317,28 @@ export async function readJson(response) {
 export function reconnectOutcome(status) {
   if (status === 401 || status === 403) return 'status';
   return status >= 200 && status < 300 ? 'render' : 'error';
+}
+
+/**
+ * Tracks the latest in-flight request for a view (like the stats sheet).
+ * Starting a new one or cancelling aborts the previous fetch and invalidates
+ * its response so an older reply cannot overwrite newer state.
+ */
+export function latestRequest() {
+  let token = 0;
+  let controller = null;
+  const cancel = () => {
+    token++;
+    controller?.abort();
+    controller = null;
+  };
+  return {
+    start() {
+      cancel();
+      const mine = token;
+      controller = new AbortController();
+      return { signal: controller.signal, current: () => mine === token };
+    },
+    cancel,
+  };
 }

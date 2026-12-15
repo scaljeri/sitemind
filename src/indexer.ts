@@ -4,21 +4,11 @@ import { runJob } from './extract-pool.js';
 import type { ExtractedChunks } from './extract-job.js';
 import { resolveEmbedModel } from './provider.js';
 import { ModelOutputError } from './model.js';
+import { dimensionError } from './embed-parse.js';
 import { embedDocuments } from './embed-batcher.js';
 import { EmbedDimensionConflict, type Store } from './store.js';
 
-/**
- * The index-wide dimension check failed; see `indexPage`. Not an outage: the
- * server answered, the index and the model disagree.
- */
-export function dimensionError(model: string, dim: number, known: number): ModelOutputError {
-  return new ModelOutputError(
-    `Model "${model}" now yields ${dim} dimensions while the index contains ${known}. ` +
-      `All existing pages would become unfindable by meaning. Give the model a ` +
-      `different name in the config, or delete the index (index.db, index.db-wal, index.db-shm) ` +
-      `and push again.`,
-  );
-}
+export { dimensionError } from './embed-parse.js';
 
 /**
  * What is left of the indexer: one page from HTML to chunks with vectors, and
@@ -130,6 +120,8 @@ export async function indexPage(
     if (existing) vectors[index] = existing;
     else missing.push({ index, text });
   });
+  // Read after embedding, not before: another page may pin it meanwhile.
+  const pinnedDim = () => cfg.embed ? Number(store.getMeta(`embedDim:${model}`) ?? 0) : 0;
   // All missing texts in one call. Slicing them here and awaiting slice after
   // slice kept a large page at one batch in flight, while the batcher already
   // cuts to `embedBatchSize`/`embedBatchBytes` and fills every document slot
@@ -137,12 +129,21 @@ export async function indexPage(
   if (missing.length) {
     const generated = await embedDocuments(cfg, missing.map((c) => c.text), signal);
     missing.forEach((chunk, j) => { vectors[chunk.index] = generated[j]!; });
+    // A new dimension against a pinned index fails here, before the
+    // re-embed below: that re-embedded every chunk of the page only for the
+    // pin check to throw anyway (22 texts for a 21-chunk page, item failed).
+    const fresh = generated[0]?.length ?? 0;
+    const pinned = fresh ? pinnedDim() : 0;
+    if (pinned && fresh !== pinned) throw dimensionError(model, fresh, pinned);
   }
   // On a model change under the same name the dimensions can change. Never mix
-  // reused old vectors with new ones in that case.
+  // reused old vectors with new ones in that case; the new ones are fine, so
+  // only the reused ones are embedded again.
   if (missing.length && dimensionConflict(vectors, missing[0]!.index)) {
-    const generated = await embedDocuments(cfg, chunks.map(embeddableText), signal);
-    generated.forEach((v, j) => { vectors[j] = v; });
+    const isNew = new Set(missing.map((c) => c.index));
+    const stale = chunks.map((_, index) => index).filter((index) => !isNew.has(index));
+    const generated = await embedDocuments(cfg, stale.map((index) => embeddableText(chunks[index]!)), signal);
+    stale.forEach((index, j) => { vectors[index] = generated[j]!; });
     reusable.clear();
   }
   if (vectors.some((v) => v.length !== vectors[0]!.length)) throw new ModelOutputError('Embedding dimensions differ within one document.');
@@ -159,8 +160,9 @@ export async function indexPage(
   // `setMeta` here was a commit of its own without a revision bump, which the
   // search worker answered with a full cache reset).
   const dim = cfg.embed ? vectors[0]?.length ?? 0 : 0;
-  const known = dim ? Number(store.getMeta(`embedDim:${model}`) ?? 0) : 0;
-  if (known && known !== dim) throw dimensionError(model, dim, known);
+  // A page made only of reused vectors gets here without the early check.
+  const pinned = dim ? pinnedDim() : 0;
+  if (pinned && pinned !== dim) throw dimensionError(model, dim, pinned);
   const embedMs = Date.now() - embedStart;
   const storeStart = Date.now();
 

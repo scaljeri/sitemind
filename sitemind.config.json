@@ -1,23 +1,12 @@
 {
   "title": "SiteMind",
   "subtitle": "Your site thinks along with you",
-  "sources": [
-    { "id": "astro-docs", "title": "Astro documentation" }
-  ],
   "chat": {
-    "host": "http://127.0.0.1:11434",
-    "model": "mistral-small:24b",
-    "protocol": "auto",
     "temperature": 0.2,
     "numCtx": 8192,
     "startupTimeoutMs": 30000,
     "keepAlive": "10m",
     "warmup": true
-  },
-  "embed": {
-    "host": "http://127.0.0.1:11434",
-    "model": "bge-m3",
-    "protocol": "auto"
   },
   "chunk": {
     "targetChars": 1400,

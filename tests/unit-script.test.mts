@@ -15,16 +15,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, renameSync, utimesSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, renameSync, utimesSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  BatchUploader, UNREACHABLE_AFTER, describeNetworkError, fingerprint, formatDuration, newSeen, normalizeBase,
+  BatchUploader, UNREACHABLE_AFTER, collectFiles, describeNetworkError, fingerprint, formatDuration, newSeen, normalizeBase,
   parseArgs, parseJsonItems, pickSource, probeError, progress, reachability, report, retryDelay,
   snapshotDue, validate, mayRetry, RETRIES, errorText, parseLastUpdated, recoveredStatus, slices,
   interruptLine, timeoutHint, idleDeadline, Survey, VERDICT, verdictOf, existedOf, isNeeded, fileAction,
-  fileStamp, replayFile, readOneFile, countItems, textItems, readSmallFile,
+  fileStamp, replayFile, readOneFile, countItems, textItems, readSmallFile, registerSource, probeUpload,
 } from '../scripts/upload.js';
+import http from 'node:http';
+import { close, listen } from './helpers.mjs';
 
 /** A stream that remembers what was written to it, instead of a terminal. */
 function fakeStream(options: { isTTY?: boolean; columns?: number } = {}) {
@@ -42,6 +44,25 @@ function fakeStream(options: { isTTY?: boolean; columns?: number } = {}) {
 const valid = () => ({ id: 'a1', url: 'https://example.test/a', body: 'Content that is there.' });
 
 test('Unit — scripts/upload.js', async (t) => {
+  await t.test('importing the script does not load .env; only main() does', async () => {
+    // pipeline.test.mts imports it, and the developer's .env (model hosts)
+    // then turned every config fixture of that process into an error.
+    const dir = mkdtempSync(join(tmpdir(), 'sitemind-dotenv-'));
+    try {
+      writeFileSync(join(dir, '.env'), 'SITEMIND_DOTENV_PROBE=loaded\n');
+      const script = `await import(${JSON.stringify(new URL('../scripts/upload.js', import.meta.url).href)});
+        console.log(process.env.SITEMIND_DOTENV_PROBE ?? 'absent');`;
+      const env = { ...process.env };
+      delete env.SITEMIND_DOTENV_PROBE;
+      const stdout = await new Promise<string>((resolve, reject) => execFile(process.execPath,
+        ['--input-type=module', '-e', script], { cwd: dir, env, timeout: 20_000 },
+        (err, out) => (err ? reject(err) : resolve(out))));
+      assert.equal(stdout.trim(), 'absent');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 
   await t.test('describeNetworkError: names the cause that "fetch failed" hides', async () => {
     // The app listened on 4190 and the script said only "fetch failed": that
@@ -51,6 +72,8 @@ test('Unit — scripts/upload.js', async (t) => {
     assert.match(describeNetworkError(blocked), /fetch failed \(bad port: .*another port\)/);
     const refused = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
     assert.equal(describeNetworkError(refused), 'fetch failed (ECONNREFUSED)');
+    const internalCa = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('self-signed certificate in certificate chain'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' }) });
+    assert.match(describeNetworkError(internalCa), /SELF_SIGNED_CERT_IN_CHAIN: .*--ca <ca.pem>.*NODE_USE_SYSTEM_CA=1.*NODE_EXTRA_CA_CERTS/);
     assert.equal(describeNetworkError(new Error('plain')), 'plain');
   });
 
@@ -85,6 +108,11 @@ test('Unit — scripts/upload.js', async (t) => {
     const args = parseArgs(['--source', 'jira', '--help', '--nonsense']);
     assert.equal(args.help, true);
     assert.equal(args.source, 'jira');
+  });
+
+  await t.test('parseArgs: --title is trimmed and may not be empty', () => {
+    assert.equal(parseArgs(['--source', 'wiki', '--title', '  Team wiki ']).title, 'Team wiki');
+    assert.throws(() => parseArgs(['--title', '  ']), /--title expects a non-empty title/);
   });
 
   await t.test('parseArgs: an explicit --concurrency later wins over the server', () => {
@@ -525,6 +553,21 @@ test('Unit — scripts/upload.js', async (t) => {
     assert.deepEqual(got.map((f) => f.bytes), items.map((i) => Buffer.byteLength(JSON.stringify(i))));
   });
 
+  for (const size of [0, 1024 * 1024]) {
+    await t.test(`invalid UTF-8 rejects the entire regular file (${size ? 'streamed' : 'small'})`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'sitemind-encoding-'));
+      try {
+        const file = join(dir, 'items.json');
+        const good = { id: 'ok', url: 'https://x.test/a', body: 'x'.repeat(size + 1) };
+        writeFileSync(file, Buffer.concat([Buffer.from(`[${JSON.stringify(good)},{"id":"`),
+          Buffer.from([0xe9]), Buffer.from('","url":"https://x.test/b","body":"ok"}]')]));
+        const errors = new Map<string, string>();
+        await countItems([file], new Set([file]), () => {}, errors);
+        assert.match(errors.get(file) ?? '', /utf-?8/i);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
   /* ---------------- stopping when the app is gone ---------------- */
 
   await t.test('reachability: three batches in a row without any response stop the run', () => {
@@ -902,3 +945,47 @@ test('Unit — scripts/upload.js', async (t) => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+
+test('Source registration survives a proxy page and retries a busy app', async () => {
+  const answers: Array<[number, string, string]> = [];
+  let posts = 0;
+  const api = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    if (req.method === 'POST') posts++;
+    const [status, type, body] = answers.shift() ?? [500, 'text/plain', 'no answer scripted'];
+    res.writeHead(status, { 'content-type': type, 'retry-after': '0' });
+    res.end(body);
+  });
+  const base = `http://127.0.0.1:${await listen(api)}`;
+  try {
+    answers.push([400, 'text/html', '<html><body>Bad gateway</body></html>']);
+    await assert.rejects(registerSource({ base, token: 't', source: 'wiki', title: 'Wiki' }, () => {}),
+      (error: Error) => !(error instanceof SyntaxError) && /HTTP 400.*not JSON.*proxy/.test(error.message));
+    answers.push([200, 'text/html', '<html>login</html>']);
+    await assert.rejects(probeUpload({ base, token: 't' }), /not a source list.*text\/html/);
+    posts = 0;
+    answers.push([503, 'application/json', '{"message":"busy"}'],
+      [201, 'application/json', '{"source":{"id":"wiki","title":"Wiki"}}']);
+    assert.deepEqual(await registerSource({ base, token: 't', source: 'wiki', title: 'Wiki' }, () => {}),
+      { id: 'wiki', title: 'Wiki' });
+    assert.equal(posts, 2, 'the 503 was retried once');
+  } finally {
+    await close(api);
+  }
+});
+
+test('collectFiles skips symlinked .json files inside a folder', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-collect-sym-'));
+  const outside = mkdtempSync(join(tmpdir(), 'sitemind-collect-out-'));
+  try {
+    writeFileSync(join(dir, 'real.json'), '[]');
+    writeFileSync(join(outside, 'secret.json'), '[]');
+    symlinkSync(join(outside, 'secret.json'), join(dir, 'link.json'));
+    const { files } = await collectFiles(dir);
+    assert.deepEqual(files, [join(dir, 'real.json')]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+

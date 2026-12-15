@@ -15,7 +15,7 @@ type Entry = {
 };
 
 /** Share document embeddings across item boundaries; question embeddings keep their own priority. */
-class EmbedBatcher {
+export class EmbedBatcher {
   private pending: Entry[] = [];
   /** Kept alongside `pending`, so that `schedule()` does not sum it per text. */
   private pendingBytes = 0;
@@ -69,6 +69,7 @@ class EmbedBatcher {
           signal.addEventListener('abort', listener.abort, { once: true });
         }
         listener.entries.add(entry);
+        if (signal.aborted) { entry.cancel(); return; }
       }
       this.pending.push(entry);
       this.pendingBytes += entry.bytes;
@@ -142,6 +143,10 @@ class EmbedBatcher {
           break;
         }
         catch (err) {
+          if (err instanceof ModelError && err.timedOut) {
+            this.msPerByte = msPerByteAfterTimeout(this.msPerByte, performance.now() - started,
+              live.reduce((sum, e) => sum + e.bytes, 0));
+          }
           const wait = retryDelayMs(err, attempt, signal.aborted);
           if (wait === null) throw err;
           await delay(wait, undefined, { signal });
@@ -239,6 +244,17 @@ export function nextMsPerByte(previous: number | null, ms: number, bytes: number
   return previous === null ? sample : previous * 0.7 + sample * 0.3;
 }
 
+/**
+ * The cost per byte after a batch missed its deadline. Only successes fed the
+ * average, so after a timeout the next batches were cut to the same size and
+ * missed it too, until the halving in `maySplit` happened to get under it.
+ * The time it ran is a lower bound of what the batch costs: the estimate rises
+ * to at least that, so `batchByteLimit` shrinks the batches that follow.
+ */
+export function msPerByteAfterTimeout(previous: number | null, ms: number, bytes: number): number {
+  return Math.max(nextMsPerByte(previous, ms, bytes), ms / Math.max(1, bytes));
+}
+
 /** How long a partial batch waits for company; see `flushDelayMs`. */
 export const BATCH_WAIT_MS = 5;
 
@@ -301,14 +317,16 @@ export function maySplit(err: unknown, batchSize: number): boolean {
  * otherwise its turn never comes and the queue jams instead of failing.
  */
 export function takeBatch<E extends { bytes: number }>(pending: E[], maxCount: number, maxBytes: number): E[] {
-  const entries: E[] = [];
+  let count = 0;
   let bytes = 0;
-  while (pending.length && entries.length < maxCount) {
-    const next = pending[0]!;
-    if (entries.length && bytes + next.bytes > maxBytes) break;
-    pending.shift(); entries.push(next); bytes += next.bytes;
+  const limit = Math.min(pending.length, maxCount);
+  while (count < limit) {
+    const next = pending[count]!;
+    if (count > 0 && bytes + next.bytes > maxBytes) break;
+    bytes += next.bytes;
+    count++;
   }
-  return entries;
+  return count ? pending.splice(0, count) : [];
 }
 
 /** Keyed like the embed queue in `provider.ts`, so a copied config finds the same batcher. */

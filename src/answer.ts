@@ -94,6 +94,8 @@ export function stripSkillPreamble(raw: string): string {
  */
 const PUNCTUATION = /[^\p{L}\p{N}\s]/gu;
 const DIGITS = /\p{N}/gu;
+const PUNCTUATION_CHAR = /[^\p{L}\p{N}\s]/u;
+const DIGIT_CHAR = /\p{N}/u;
 /** Density at which the factor reaches 2. */
 const FULLY_DENSE = 0.35;
 export function tokenCost(text: string): number {
@@ -112,23 +114,27 @@ export function tokenCost(text: string): number {
  * here. If we leave the chunk whole, Ollama truncates it itself — and that may
  * hit exactly the instructions at the top.
  *
- * A binary search for the longest prefix that fits. It used to halve until the
- * cost fitted, which threw away up to half of a chunk that was only a few
- * bytes over.
+ * One linear pass tracks UTF-8 bytes, UTF-16 length and dense-character count
+ * incrementally, stopping as soon as raw bytes exceed `available`.
  */
 export function truncateToBudget(text: string, available: number): string {
-  const chars = [...text];
-  const fits = (n: number) => tokenCost(chars.slice(0, n).join('')) <= available;
-  if (fits(chars.length)) return text;
-  // `fits(lo)` always holds: 0 costs 0, and `lo` only moves to a length that fitted.
-  let lo = 0;
-  let hi = chars.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (fits(mid)) lo = mid;
-    else hi = mid - 1;
+  if (available <= 0 || !text.length) return '';
+  if (tokenCost(text) <= available) return text;
+  let bytes = 0;
+  let utf16 = 0;
+  let denseUnits = 0;
+  let best = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    utf16 += ch.length;
+    if (PUNCTUATION_CHAR.test(ch)) denseUnits += 1;
+    else if (DIGIT_CHAR.test(ch)) denseUnits += 0.5;
+    if (bytes > available) break;
+    const cost = Math.ceil(bytes * (1 + Math.min(1, (denseUnits / utf16) / FULLY_DENSE)));
+    if (cost <= available) best = utf16;
   }
-  return chars.slice(0, lo).join('');
+  return text.slice(0, best);
 }
 
 function sourceDate(value: number | null): string {
@@ -163,7 +169,7 @@ function excerpt(hit: Hit, n: number, fence: string): string {
     `URL: ${JSON.stringify(hit.anchorUrl)}\nContent ${fence}\n${hit.text}\n${fence}`;
 }
 
-const SKILL_PATH = 'skills/page-render.md';
+const SKILL_PATH = 'src/prompts/page-render.md';
 let skillCache: { text: string; mtimeMs: number } | null = null;
 let warnedAboutSkill = false;
 
@@ -294,13 +300,17 @@ export function selectContext(
   question: string,
   hits: Hit[],
   cfg: AppConfig,
-  systemChars: number,
+  systemCost: number,
   fence: string,
 ): Hit[] {
-  // Bytes are more conservative than characters for multilingual text. This
-  // remains an estimate: the tokenizer belongs to the external model server.
+  // Everything is measured with `tokenCost`, not only the chunk text: the
+  // system prompt, the question and each passage's metadata block were raw
+  // bytes, and those are dense too — the page skill needs ~7,150 byte
+  // equivalents where its bytes said 5,179, a metadata block with a Jira URL
+  // ~520 where its bytes said 301, and that last one counts once per passage.
+  // This remains an estimate: the tokenizer belongs to the external model server.
   // Reserve the full configured output plus 128 tokens for message formatting.
-  const reserved = systemChars + Buffer.byteLength(CONTEXT_INTRO + QUESTION_INTRO + question) + 128 * 3;
+  const reserved = systemCost + tokenCost(CONTEXT_INTRO + QUESTION_INTRO + question) + 128 * 3;
   const budgetChars = Math.floor((cfg.chat.numCtx - cfg.chat.maxTokens) * 3) - reserved;
   if (budgetChars <= 0) throw new ContextBudgetError();
   const kept: Hit[] = [];
@@ -311,7 +321,7 @@ export function selectContext(
     const key = passageKey(hit);
     if (seen.has(key)) continue;
     seen.add(key);
-    const overhead = Buffer.byteLength(excerpt({ ...hit, text: '' }, kept.length + 1, fence)) + (kept.length ? 2 : 0);
+    const overhead = tokenCost(excerpt({ ...hit, text: '' }, kept.length + 1, fence)) + (kept.length ? 2 : 0);
     const cost = tokenCost(hit.text) + overhead;
     if (used + cost > budgetChars) {
       if (kept.length > 0) continue;
@@ -354,7 +364,7 @@ export async function buildPrompt(
   // One fence per request: content cannot then fake the header of a passage,
   // however that content is written.
   const fence = passageFence();
-  const used = selectContext(question, hits, cfg, Buffer.byteLength(system + demand), fence);
+  const used = selectContext(question, hits, cfg, tokenCost(system + demand), fence);
 
   const context = used.map((hit, i) => excerpt(hit, i + 1, fence)).join('\n\n');
 
@@ -405,8 +415,24 @@ const NOT_FOUND: Record<string, { heading: string; text: string }> = {
   },
 };
 
-export function emptyAnswer(mode: AnswerMode, lang?: string): string {
-  const { heading, text } = NOT_FOUND[lang ?? 'en'] ?? NOT_FOUND.en!;
+/**
+ * Which `NOT_FOUND` text to use: the visitor's `?lang=` first, then the
+ * configured `answerLanguage` — a code (`de`) or the name the prompt uses
+ * (`German`) — and English for `auto` or a language we have no text for.
+ * Without the config fallback an app set to `"answerLanguage": "Dutch"`
+ * answered every question in Dutch except "nothing found".
+ */
+export function notFoundLanguage(lang: string | undefined, configured?: string): string {
+  if (lang && Object.hasOwn(NOT_FOUND, lang)) return lang;
+  const wanted = configured?.trim().toLowerCase();
+  if (!wanted || wanted === 'auto') return 'en';
+  if (Object.hasOwn(NOT_FOUND, wanted)) return wanted;
+  const byName = Object.entries(PROMPT_LANGUAGE).find(([, name]) => name.toLowerCase() === wanted);
+  return byName && Object.hasOwn(NOT_FOUND, byName[0]) ? byName[0] : 'en';
+}
+
+export function emptyAnswer(mode: AnswerMode, lang?: string, configured?: string): string {
+  const { heading, text } = NOT_FOUND[notFoundLanguage(lang, configured)] ?? NOT_FOUND.en!;
   return mode === 'page'
     ? `<article class="doc"><h1 class="title">${heading}</h1><p class="lede">${text}</p></article>`
     : text;

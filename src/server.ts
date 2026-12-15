@@ -1,12 +1,14 @@
-import { loadConfig, readEnv } from './config.js';
+import { loadConfig, readEnv, readToken } from './config.js';
 import { createApp } from './app.js';
-import { readPort, machineBanner } from './request.js';
+import { readPort, machineBanner, displayUrl } from './request.js';
 import { createShutdown } from './shutdown.js';
+import { authConfigFromEnv } from './auth-config.js';
 
 try { process.loadEnvFile?.('.env'); } catch { /* Environment variables stay authoritative. */ }
 const cfg = await loadConfig(readEnv('CONFIG') ?? 'sitemind.config.json');
+const auth = authConfigFromEnv();
 
-const mcpToken = readEnv('MCP_TOKEN') ?? null;
+const mcpToken = readToken('MCP_TOKEN');
 let machinePort: number | null = null;
 try {
   machinePort = readPort(readEnv('MCP_PORT'), 'SITEMIND_MCP_PORT');
@@ -43,9 +45,10 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
 
 const startup = createApp(
   cfg,
-  readEnv('ACCESS_TOKEN') ?? null,
+  readToken('ACCESS_TOKEN'),
   mcpToken,
   machinePort,
+  auth,
 );
 shutdown.starting(startup);
 const { app, machine, connectModels } = await startup;
@@ -56,17 +59,19 @@ let listening = false;
 try {
   if (!shutdown.requested) {
     await app.listen({ port: cfg.server.port, host: cfg.server.host });
-    console.log(`\n  ${cfg.title} → http://${cfg.server.host}:${cfg.server.port}`);
+    console.log(`\n  ${cfg.title} → ${displayUrl(cfg.server.host, cfg.server.port)}`);
 
     if (machine && !shutdown.requested) {
       await machine.listen({ port: machinePort!, host: cfg.server.host });
-      console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readEnv('ACCESS_TOKEN')), Boolean(mcpToken)));
+      console.log(machineBanner(cfg.server.host, machinePort!, Boolean(readToken('ACCESS_TOKEN')), Boolean(mcpToken)));
     }
     listening = !shutdown.requested;
   }
 } catch (err) {
-  // The same race one step later: a signal during `listen`.
-  if (!shutdown.requested) throw err;
+  // The same race one step later: a signal during `listen`. Without one, this
+  // is a real failure (EADDRINUSE): `createApp` already opened the store and
+  // its threads, so close them before exiting, or the WAL stays behind.
+  if (!shutdown.requested) shutdown.fail(err as Error);
 }
 if (listening) {
   if (mcpToken && !machine) console.log(`  MCP → POST /mcp on the same port`);

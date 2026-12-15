@@ -18,6 +18,7 @@ import {
   statsCacheUsable, indexFingerprintAction, STATS_TTL_MS, SCHEMA_VERSION, schemaIsCurrent, EmbedDimensionConflict,
 } from '../src/store.js';
 import { EXTRACTOR_VERSION, indexFingerprint, withItemLock } from '../src/ingest.js';
+import { Checkpointer, CHECKPOINTER_DEFAULTS } from '../src/checkpointer.js';
 import { describeError } from '../src/request.js';
 
 const chunk = (url: string, ordinal: number, text: string, heading = `Heading ${ordinal}`): Chunk => ({
@@ -195,6 +196,75 @@ test('Storage — write side, FTS and WAL', async (t) => {
         if (store.hasFts) assert.equal(store.keywordSearch('plugins', 5).length, 1);
       } finally { store.close(); }
       assert(hasIndex(path, 'pages_source_extid_idx'));
+      assert.equal(userVersion(path), SCHEMA_VERSION);
+    });
+
+    for (const history of ['new', 'legacy with a delete marker', 'legacy with pruned markers']) {
+      await t.test(`Store: deleted page handles stay retired after reopening (${history})`, () => {
+        const path = dbPath(`page-handles-${history}`);
+        if (history !== 'new') {
+          const raw = new DatabaseSync(path);
+          try {
+            raw.exec(`CREATE TABLE pages(id INTEGER PRIMARY KEY,url TEXT NOT NULL,source TEXT NOT NULL,
+              title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',language TEXT,fetched_at INTEGER NOT NULL,
+              embed_model TEXT NOT NULL DEFAULT '',source_updated INTEGER,content_hash TEXT,input_hash TEXT,external_id TEXT);
+              CREATE TABLE vector_changes(page_id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
+              CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+              INSERT INTO pages(id,url,source,title,fetched_at) VALUES(36,'https://example.test/keep','a','Keep',0);
+              PRAGMA user_version = 3;`);
+            // Handle 37 was deleted; its marker may have aged out before migration.
+            if (history === 'legacy with a delete marker') raw.exec('INSERT INTO vector_changes VALUES(37,8)');
+            else raw.exec("INSERT INTO meta VALUES('vectorRevision','100')");
+          } finally { raw.close(); }
+        }
+        const first = new Store(path);
+        let retired: number;
+        try {
+          put(first, 'old', ['original passage']);
+          retired = pageIdOf(first, 'old');
+          if (history !== 'new') assert(retired > 37, 'migration recycled a legacy page handle');
+          assert(first.removePage({ source: 'a', externalId: 'old' }));
+        } finally { first.close(); }
+        const next = new Store(path);
+        try {
+          put(next, 'replacement', ['different passage']);
+          assert(pageIdOf(next, 'replacement') > retired, 'a stale page handle now addresses the replacement');
+        } finally { next.close(); }
+      });
+    }
+
+    await t.test('Store: an index from before sources is refused with the next step, not a closed-connection error', () => {
+      const path = dbPath('schema-site');
+      const raw = new DatabaseSync(path);
+      raw.exec(`CREATE TABLE pages(id INTEGER PRIMARY KEY,url TEXT NOT NULL,site TEXT NOT NULL,
+        title TEXT NOT NULL,fetched_at INTEGER NOT NULL);`);
+      raw.close();
+      assert.throws(() => new Store(path), /predates the conversion to sources.*Remove the index/s);
+    });
+
+    await t.test('Store: a migration that fails halfway is not stamped and runs again on the next open', () => {
+      const path = dbPath('schema-interrupted');
+      const raw = new DatabaseSync(path);
+      // A legacy index (no input_hash) plus an object that makes the last step,
+      // the unique id index, fail after every earlier step has already run.
+      raw.exec(`CREATE TABLE pages(id INTEGER PRIMARY KEY,url TEXT NOT NULL,source TEXT NOT NULL,
+        title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',language TEXT,fetched_at INTEGER NOT NULL,
+        embed_model TEXT NOT NULL DEFAULT '',source_updated INTEGER,content_hash TEXT,external_id TEXT);
+        INSERT INTO pages(id,url,source,title,fetched_at,external_id) VALUES(7,'https://example.test/p','a','P',1,'P-1');
+        CREATE TABLE pages_source_extid_idx(x);`);
+      raw.close();
+      assert.throws(() => new Store(path), /cannot be converted/);
+      assert.equal(userVersion(path), 0, 'a failed migration was stamped as done');
+      const fix = new DatabaseSync(path);
+      fix.exec('DROP TABLE pages_source_extid_idx');
+      fix.close();
+      const store = new Store(path);
+      try {
+        assert.equal(store.pageState({ source: 'a', externalId: 'P-1' })?.url, 'https://example.test/p');
+        const columns = (store['db'].prepare('PRAGMA table_info(pages)').all() as { name: string }[]).map((c) => c.name);
+        assert(columns.includes('input_hash'));
+      } finally { store.close(); }
+      assert(hasIndex(path, 'pages_source_extid_idx'), 'the retried migration did not finish');
       assert.equal(userVersion(path), SCHEMA_VERSION);
     });
 
@@ -675,6 +745,30 @@ test('Storage — write side, FTS and WAL', async (t) => {
         const live = (writer['db'].prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
         assert.equal(reader.vectorCacheStats().pages, live, 'the deleted page is still cached');
       } finally { reader.close(); writer.close(); }
+    });
+
+    await t.test('WalCheckpointer: close() still waits after release() grace timer fires', async () => {
+      const path = dbPath('cp-release');
+      const store = new Store(path);
+      store.close();
+      const cp = new Checkpointer(path, CHECKPOINTER_DEFAULTS, () => {});
+      const realTerminate = cp['worker'].terminate.bind(cp['worker']);
+      let terminateCalls = 0;
+      try {
+        // Simulate a worker stuck inside a long checkpoint: it ignores 'close'
+        // and does not finish before the release grace period elapses.
+        cp['worker'].postMessage = () => {};
+        cp['worker'].terminate = async () => { terminateCalls++; return 0; };
+        cp.release(10);
+        await new Promise((r) => setTimeout(r, 40));
+        assert(terminateCalls >= 1, 'release grace timer requested termination');
+        const started = Date.now();
+        cp.close(80);
+        const waited = Date.now() - started;
+        assert(waited >= 50, `close() returned after ${waited} ms without waiting for the worker`);
+      } finally {
+        await realTerminate();
+      }
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

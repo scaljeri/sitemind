@@ -17,7 +17,8 @@ export function clientAbort(req: FastifyRequest, reply: FastifyReply): AbortCont
 
 export type SseStream = ReturnType<typeof openSse>;
 
-export function openSse(reply: FastifyReply) {
+/** `writeTimeoutMs` exists for tests; the routes use the default. */
+export function openSse(reply: FastifyReply, writeTimeoutMs = SSE_WRITE_TIMEOUT_MS) {
   reply.hijack();
   reply.raw.writeHead(200, {
     'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform',
@@ -38,11 +39,13 @@ export function openSse(reply: FastifyReply) {
         // read is indistinguishable from a dead connection, so treat it as one.
         try {
           await once(reply.raw, 'drain', {
-            signal: AbortSignal.any([closed.signal, AbortSignal.timeout(SSE_WRITE_TIMEOUT_MS)]),
+            signal: AbortSignal.any([closed.signal, AbortSignal.timeout(writeTimeoutMs)]),
           });
         } catch (err) {
           // `destroy()` is needed: only after that does `close` fire, and only
           // *then* does `clientAbort` stop the work still hanging behind this stream.
+          // `close` fires on a later tick, so a caller's catch sees this error
+          // before its abort signal does: it has to check `reply.raw.destroyed`.
           reply.raw.destroy();
           throw err;
         }

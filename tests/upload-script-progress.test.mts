@@ -1,3 +1,4 @@
+import '../scripts/isolate-fixture-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -69,7 +70,7 @@ test('Upload script — progress display and reachability', async (t) => {
     try {
       let output = '';
       await assert.rejects(promisify(execFile)(process.execPath, [script, '--source', 'a', dir, '--url', base,
-        '--token', 'test', '--yes'], { timeout: 15000 }), (err: unknown) => {
+        '--token', 'test', '--yes'], { cwd: dir, timeout: 15000 }), (err: unknown) => {
         output = (err as { stdout: string }).stdout;
         return (err as { code: number }).code === 1;
       });
@@ -102,7 +103,7 @@ test('Upload script — progress display and reachability', async (t) => {
     try {
       let output = '';
       await assert.rejects(promisify(execFile)(process.execPath, [script, '--source', 'a', dir, '--url', base,
-        '--token', 'test', '--yes', '--batch-size', '1', '--concurrency', '2'], { timeout: 90_000 }), (err: unknown) => {
+        '--token', 'test', '--yes', '--batch-size', '1', '--concurrency', '2'], { cwd: dir, timeout: 90_000 }), (err: unknown) => {
         output = (err as { stdout: string }).stdout;
         return (err as { code: number }).code === 1;
       });

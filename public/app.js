@@ -1,12 +1,12 @@
-import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask } from './route-state.js';
+import { parseMode, parseQuestion, parseSources, questionUrl, shouldReask, sourceChangeAction } from './route-state.js';
 import {
-  checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
+  checkedState, citeNumber, errorText, finishState, knownSources, latestRequest, nextSources,
   parseI18nAttrs, pickLanguage, readJson, reconnectOutcome, renderDelay, safeSourceHref, shouldPollStatus, sourcePickLabel,
-  stripCodeFence,
+  sourceChangeSettler, stripCodeFence,
 } from './view-state.js';
 import { patchChildren } from './dom-patch.js';
 import { renderMarkdown } from './markdown.js';
-import { groupByPage } from './citations.js';
+import { groupByPage, listedCitations, numberCitations, renumberCitations } from './citations.js';
 import { sanitizeHtml } from './sanitize.js';
 import { LANGUAGES, DEFAULT_LANGUAGE, browserLanguage, isLanguage, t } from './i18n.js';
 
@@ -53,7 +53,16 @@ const state = {
    * your filter.
    */
   citations: [],
+  citedPages: [],
+  /**
+   * Passage number in the model's text → page number on screen, from the last
+   * render. The copy button needs it: the raw text still says `[7]` where the
+   * screen says 2.
+   */
+  citationNumbers: new Map(),
   stream: null,
+  /** The answer on screen was cut off by a source change; see `sourceChangeAction`. */
+  cancelled: false,
   config: null,
   mode: 'page',
   question: '',
@@ -113,7 +122,7 @@ function navigate(question, { replace = false, mode = currentMode(), sources = s
   route();
 }
 
-function route() {
+function route({ focusAnswer = true } = {}) {
   const language = new URLSearchParams(location.search).get('lang');
   if (isLanguage(language) && language !== state.language) {
     state.language = language;
@@ -128,20 +137,46 @@ function route() {
   }, { question: q, mode: currentMode(), sources: currentSources() });
   if (!reask) return;
   if (!q) {
-    state.stream?.close();
-    state.stream = null;
+    teardownStream();
     state.answerLanguage = null;
-    els.body.dataset.busy = 'false';
+    state.sources = currentSources();
+    if (state.config?.sources) syncSourcePick(state.config.sources);
     showHome();
     return;
   }
-  ask(q);
+  ask(q, { focusAnswer });
+}
+
+/**
+ * Everything a running or finished answer leaves behind that the next one —
+ * or the home screen — must not inherit. One function, because the copies
+ * drifted: going home left the render timer pending, `aria-busy` on true and
+ * `cancelled` set, and `ask()` did not clear the timer, so the first render of
+ * a new answer waited on the old answer's delay.
+ */
+function teardownStream() {
+  state.stream?.close();
+  state.stream = null;
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  sourceSettle.cancel();
+  state.cancelled = false;
+  els.body.dataset.busy = 'false';
+  els.answer.setAttribute('aria-busy', 'false');
+  els.page.setAttribute('aria-busy', 'false');
+  field('cancelled').forEach((el) => (el.hidden = true));
+}
+
+/** The "show as page" and "plain answer" links, for this question and selection. */
+function setModeLinks(question, sources) {
+  els.refsLink.href = questionUrl(location.pathname, question, 'refs', state.language, sources);
+  els.pageLink.href = questionUrl(location.pathname, question, 'page', state.language, sources);
 }
 
 /* ---------------- asking a question ---------------- */
 
-function ask(question) {
-  state.stream?.close();
+function ask(question, { focusAnswer = true } = {}) {
+  teardownStream();
   state.question = question;
   state.sources = currentSources();
   state.answerSources = state.sources ? new Set(state.sources) : null;
@@ -149,6 +184,8 @@ function ask(question) {
   state.answerLanguage = state.language;
   state.raw = '';
   state.citations = [];
+  state.citedPages = [];
+  state.citationNumbers = new Map();
   state.mode = currentMode();
   // A new answer starts small; the previous one's render cost says nothing.
   lastRenderMs = 0;
@@ -175,14 +212,15 @@ function ask(question) {
   els.pageSources.innerHTML = '';
   els.pageFoot.hidden = true;
   els.pageError.hidden = true;
-  els.refsLink.href = questionUrl(location.pathname, question, 'refs', state.language, state.sources);
-  els.pageLink.href = questionUrl(location.pathname, question, 'page', state.language, state.sources);
+  setModeLinks(question, state.sources);
 
   $$('.search-input').forEach((el) => (el.value = question));
-  window.scrollTo({ top: 0 });
-  // The hero form disappears on this switch; without this the focus falls back
-  // to <body> and a screen reader does not know anything has changed.
-  $(state.mode === 'page' ? '[data-panel="page"]' : '[data-field="question"]')?.focus?.();
+  if (focusAnswer) {
+    window.scrollTo({ top: 0 });
+    // The hero form disappears on submit; move focus with it, but not when a
+    // filter refresh runs while the visitor is still choosing sources.
+    $(state.mode === 'page' ? '[data-panel="page"]' : '[data-field="question"]')?.focus?.();
+  }
 
   // The same builder as every navigation. There used to be a second one here
   // with the same four parameters in a different order; `route()` compared
@@ -375,6 +413,22 @@ function renderAnswer({ streaming = false } = {}) {
     template.innerHTML = renderMarkdown(state.raw, state.citations.length, { streaming });
     fragment = template.content;
   }
+  const links = $$('a[href^="#source-"]', fragment);
+  const references = links.map((link) => Number(citeNumber({ href: link.getAttribute('href') })));
+  const numbered = numberCitations(state.citations, references);
+  for (let i = 0; i < links.length; i++) {
+    const n = numbered.numbers.get(references[i]);
+    if (n === undefined) {
+      // A number with no passage behind it points nowhere; left as a link it
+      // looked like a citation that did nothing when clicked.
+      links[i].replaceWith(document.createTextNode(links[i].textContent));
+      continue;
+    }
+    links[i].textContent = String(n);
+    links[i].href = `#source-${n}`;
+    links[i].dataset.cite = String(n);
+    links[i].classList.add(state.mode === 'page' ? 'ref' : 'cite');
+  }
   // In a screen reader a citation is otherwise announced as just "link, 2". The
   // sanitizer strips `aria-label`, so this has to happen after sanitizing — and
   // on the fragment, before patching: set on the live nodes afterwards, every
@@ -385,6 +439,8 @@ function renderAnswer({ streaming = false } = {}) {
     }
   }
   patchChildren(root, fragment);
+  state.citedPages = numbered.citations;
+  state.citationNumbers = numbered.numbers;
   // After the labels: focusing a link the screen reader has yet to be told the
   // name of announces the bare number again.
   restoreInteraction(root, saved);
@@ -410,38 +466,33 @@ function scheduleRender() {
  * `failed` says the server named a cause and `showError` has put it on screen;
  * without it a stream that stops is read as a dropped connection.
  */
-function finish(stream, { complete = true, failed = false } = {}) {
+function finish(stream, { complete = true, failed = false, cancelled = false } = {}) {
   stream.close();
   if (state.stream !== stream) return;
   state.stream = null;
   els.body.dataset.busy = 'false';
   clearTimeout(renderTimer);
   renderTimer = null;
-  // Sources before the answer, and the rendering guarded separately. If
-  // `renderAnswer()` came first and threw, everything below it stayed undone: no
-  // source list, `aria-busy` on "true", no copy button. Every `[n]` in the
-  // answer then pointed at a `#source-N` that did not exist. One broken answer is
-  // acceptable; an answer without provenance is not.
-  //
-  // The answer no longer grows, so the list stays where it lands.
-  renderCitations(state.citations);
   try {
     renderAnswer();
   } catch (err) {
     console.error(err);
     showError(translate('error.internal'));
   }
+  const hasText = Boolean(state.raw);
+  // Even if the final render failed, keep the sources of the last good render.
+  // Nothing is put below the answer until it stops growing. An answer a source
+  // change cut off gets no list: it is not the answer to anything.
+  const listed = cancelled ? [] : listedCitations(state.citations, state.citedPages, hasText);
+  renderCitations(listed);
 
   // The number of *pages*, not of chunks. The list underneath runs through
   // `groupByPage`, so four passages out of one manual are one row — and the
   // status said "assembled from 8 sources" above three of them.
-  const common = {
-    complete, failed,
-    hasText: Boolean(state.raw),
-    citationCount: groupByPage(state.citations).length,
-  };
+  const common = { complete, failed, cancelled, hasText, citationCount: groupByPage(listed).length };
   const refs = finishState({ ...common, mode: 'refs' });
   const page = finishState({ ...common, mode: 'page' });
+  field('cancelled').forEach((el) => (el.hidden = !refs.showCancelled));
   els.answer.setAttribute('aria-busy', 'false');
   els.answerStatus.textContent = translate(refs.statusKey, { n: refs.n });
   els.answerActions.hidden = !refs.showActions;
@@ -499,7 +550,8 @@ function renderCitations(citations) {
     // is allowed — a second brain links with `obsidian://` — but anything a
     // browser executes or embeds is not. Same denylist as in `src/upload.ts`;
     // the server's is the real boundary, this one is the second.
-    a.href = safeSourceHref(page.url);
+    const href = safeSourceHref(page.url);
+    if (href) a.href = href;
     a.target = '_blank';
     a.rel = 'noopener';
     const title = Object.assign(document.createElement('span'), {
@@ -579,6 +631,7 @@ function renderIndex(stats) {
 function renderOllama(status) {
   if (!status) return;
   els.offline.hidden = status.ok;
+  if (status.ok) $('[data-field="reconnect-error"]').hidden = true;
   if (!status.ok) {
     // It may be Ollama, it may be a vLLM. "No connection to Ollama" sent you to
     // the wrong machine when you had a remote chat server.
@@ -780,27 +833,34 @@ const behindTheSheet = () => [$('.topbar'), $('main'), els.offline].filter(Boole
 
 /** Who opened the sheet, so Escape can hand focus back instead of to `<body>`. */
 let statsOpener = null;
+const statsGate = latestRequest();
 
 async function showStats() {
+  if (!els.stats.hidden) return;
   statsOpener = document.activeElement;
   els.stats.hidden = false;
   for (const el of behindTheSheet()) el.inert = true;
-  setHash('stats');
+  if (location.hash !== '#stats') setHash('stats');
   $('.sheet-card', els.stats)?.focus();
+  const req = statsGate.start();
+  let data = null;
   try {
-    state.statsData = await readJson(await fetch('/api/stats'));
+    data = await readJson(await fetch('/api/stats', { signal: req.signal }));
   } catch {
-    state.statsData = null;
+    data = null;
   }
+  if (!req.current()) return;
+  state.statsData = data;
   renderStats();
 }
 
 function closeStats() {
+  statsGate.cancel();
   els.stats.hidden = true;
   // Clear `inert` before the focus call: the button that opened the sheet is in
   // the header, and focusing an inert element does nothing at all.
   for (const el of behindTheSheet()) el.inert = false;
-  setHash('');
+  if (location.hash === '#stats') setHash('');
   statsOpener?.focus?.();
   statsOpener = null;
 }
@@ -850,6 +910,8 @@ $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
   // Do not remember the text but the key: if the language switches while we are
   // connecting, the old text would come back.
   const restore = () => (button.textContent = translate('reconnect'));
+  const error = $('[data-field="reconnect-error"]');
+  error.hidden = true;
   button.disabled = true;
   button.textContent = translate('reconnect.working');
   try {
@@ -862,7 +924,7 @@ $('[data-action="reconnect"]')?.addEventListener('click', async (event) => {
     // Without a catch the button flickered and nothing changed: `refreshStatus`
     // swallows its own error, so the offline panel kept showing the old message.
     // The button looked broken while it was doing its job perfectly well.
-    showError(translate('server.quiet'));
+    error.hidden = false;
   } finally {
     button.disabled = false;
     restore();
@@ -873,7 +935,9 @@ $('[data-action="copy"]')?.addEventListener('click', async (event) => {
   // Read currentTarget before the await: after it the event is handled and null.
   const button = event.currentTarget;
   try {
-    await navigator.clipboard.writeText(state.raw);
+    // The Markdown the model wrote, with the numbers the screen shows. The
+    // rendered text dropped the brackets and every bit of Markdown.
+    await navigator.clipboard.writeText(renumberCitations(state.raw, state.citationNumbers));
     button.textContent = translate('copy.done');
   } catch {
     // Outside a secure context the clipboard API does not exist.
@@ -931,7 +995,11 @@ document.addEventListener('click', (event) => {
   history.replaceState(history.state, '', `#source-${number}`);
 });
 
-window.addEventListener('popstate', route);
+window.addEventListener('popstate', () => {
+  if (!els.stats.hidden && location.hash !== '#stats') closeStats();
+  route();
+  if (location.hash === '#stats') void showStats();
+});
 
 /* ---------------- language choice ---------------- */
 
@@ -1110,6 +1178,8 @@ function toggleSourcePick(open) {
   els.sourcepickMenu.hidden = !visible;
   button?.setAttribute('aria-expanded', String(visible));
   if (visible) focusFirstIn(els.sourcepickMenu);
+  // Closing the menu is the visitor saying the selection is done.
+  else sourceSettle.flush();
 }
 
 document.addEventListener('click', (event) => {
@@ -1124,6 +1194,31 @@ document.addEventListener('click', (event) => {
   if (!event.target.closest?.('.sourcepick')) toggleSourcePick(false);
 });
 
+/**
+ * What a settled source change does; see `sourceChangeAction`. It runs once
+ * per burst of ticks (`sourceSettle`), not per tick: per tick, the first one
+ * under a finished answer asked again and the second found that new answer
+ * running and cut it off.
+ */
+function applySourceChange() {
+  const action = sourceChangeAction({
+    busy: Boolean(state.stream), cancelled: state.cancelled,
+    question: state.question, view: els.body.dataset.view,
+  });
+  if (action === 'reask') {
+    // The checkbox already replaced the URL. Refresh without moving focus out
+    // of an open picker halfway through a keyboard selection.
+    route({ focusAnswer: !els.sourcepickMenu.contains(document.activeElement) });
+  } else if (action === 'stop') {
+    // Closing the EventSource drops the connection, and that stops the search
+    // and the generation on the server.
+    state.cancelled = true;
+    finish(state.stream, { complete: false, cancelled: true });
+  }
+}
+
+const sourceSettle = sourceChangeSettler({ apply: applySourceChange });
+
 els.sourcepickMenu?.addEventListener('change', (event) => {
   const input = event.target;
   if (!input.dataset?.source) return;
@@ -1134,19 +1229,23 @@ els.sourcepickMenu?.addEventListener('change', (event) => {
   state.sources = selected;
   syncSourcePick(sources);
 
-  // If an answer is on screen, it should follow the new selection; a filter that
-  // only takes effect on the next question is a filter that does nothing.
-  // `replace`, so that the back button goes to the previous question and not
-  // through all your filter states.
-  if (state.question && els.body.dataset.view === 'results') {
-    navigate(state.question, { replace: true, sources: selected });
-  } else {
-    const url = new URL(location.href);
-    if (selected?.size) url.searchParams.set('sources', [...selected].join(','));
-    else url.searchParams.delete('sources');
-    history.replaceState(history.state, '', url);
-  }
+  // The URL and the links follow every tick at once, so a new question asked
+  // in the meantime takes the selection along; acting on it waits.
+  const url = new URL(location.href);
+  if (selected?.size) url.searchParams.set('sources', [...selected].join(','));
+  else url.searchParams.delete('sources');
+  history.replaceState(history.state, '', url);
+  if (state.question) setModeLinks(state.question, selected);
+  sourceSettle.change();
 });
+
+// Element listeners, ahead of the document listener that closes the menu: a
+// click here asks again itself, so the pending change has nothing left to do.
+for (const button of $$('[data-action="reask"]')) {
+  button.addEventListener('click', () => {
+    if (state.question) ask(state.question);
+  });
+}
 
 /* ---------------- start ---------------- */
 
@@ -1173,6 +1272,8 @@ route();
 try {
   const config = await readJson(await fetch('/api/config'));
   state.config = config;
+  const logout = $('[data-auth-logout]');
+  if (logout) logout.hidden = !config.authEnabled;
   // `state.sources` was read before the config was there; now unknown ids can go.
   state.sources = currentSources();
   setText('title', config.title);

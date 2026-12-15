@@ -58,7 +58,12 @@ export function splitOversized(block: Block, limit: number): Block[] {
         if (newline >= start) end = newline + 1;
         else if (/[\uD800-\uDBFF]/.test(raw[end - 1]!)) end--;
       }
-      parts.push({ ...block, text: fenceCode(raw.slice(start, end)) });
+      // A run of blank lines longer than a piece made pieces of nothing but
+      // newlines: a chunk that was an empty fence, embedded and citable. Blank
+      // lines between two pieces say nothing, the fence boundary already
+      // separates them.
+      const piece = raw.slice(start, end);
+      if (piece.trim()) parts.push({ ...block, text: fenceCode(piece) });
       start = end;
     }
     return parts;
@@ -70,16 +75,26 @@ export function splitOversized(block: Block, limit: number): Block[] {
   // of dozens of rows is the normal shape, not the exception. So: split off
   // the header row plus the separator row and repeat it before every
   // following piece, the same pattern as `fenceCode` per piece for code.
+  //
+  // Only while the header is short. Room for rows was `limit - header`, with
+  // a floor of 40: a 50-column table (144 KB) became 3,790 pieces of a 1.4 KB
+  // header plus 40 characters of data, 6.4 MB through the item job, and an
+  // 8 KB header turned 44 KB into 8 MB. A header of at most a quarter of the
+  // limit leaves three quarters for rows, which bounds the copies; a longer
+  // one is not repeated and its rows are cut like any other long line.
   const lines = block.text.split('\n');
   const isTable = lines.length > 2 && /^\s*\|.*\|\s*$/.test(lines[0]!) &&
     /^\s*\|[\s|:-]+\|\s*$/.test(lines[1]!);
-  const tableHeader = isTable ? `${lines[0]}\n${lines[1]}\n` : '';
-  const body = isTable ? lines.slice(2).join('\n') : block.text;
+  const header = isTable ? `${lines[0]}\n${lines[1]}\n` : '';
+  const tableHeader = header.length <= limit / 4 ? header : '';
+  const body = tableHeader ? lines.slice(2).join('\n') : block.text;
   const room = Math.max(40, limit - tableHeader.length);
 
   const pieces: string[] = [];
   let current = '';
-  const units = body.split(/(?<=\n)|(?<=\. )/);
+  // A table row is one unit: cutting it at a `. ` inside a cell gave a piece
+  // that starts halfway through a row, with its cells under the wrong columns.
+  const units = body.split(isTable ? /(?<=\n)/ : /(?<=\n)|(?<=\. )/);
   for (const unit of units) {
     if (current && current.length + unit.length > room) {
       pieces.push(current);
@@ -130,9 +145,11 @@ export function splitOversized(block: Block, limit: number): Block[] {
 export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): Chunk[] {
   const { targetChars, overlapChars, minChars } = cfg.chunk;
   const chunks: Chunk[] = [];
+  /** Per chunk: how many characters at its start were carried over from the chunk before. */
+  const carriedChars: number[] = [];
 
   let buffer: Block[] = [];
-  const size = (blocks: Block[]) => blocks.reduce((n, b) => n + b.text.length + 1, 0);
+  let bufferSize = 0;
   /** How many blocks at the front of the buffer were already in a previous chunk. */
   let carried = 0;
   let currentHeading: string | null = null;
@@ -152,6 +169,7 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
       ordinal: chunks.length,
       text,
     });
+    carriedChars.push(carried ? buffer.slice(0, carried).reduce((n, b) => n + b.text.length + 1, 0) : 0);
 
     // Overlap: carry the tail blocks along as the opening of the next chunk.
     const tail: Block[] = [];
@@ -167,6 +185,7 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
       size += block.text.length;
     }
     buffer = tail.length < buffer.length ? tail : [];
+    bufferSize = buffer.reduce((n, b) => n + b.text.length + 1, 0);
     carried = buffer.length;
   };
 
@@ -200,6 +219,7 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
       } else if (!sameSection) {
         flush();
         buffer = []; // new section: no overlap across the boundary
+        bufferSize = 0;
         carried = 0;
         startSection(block, label);
       }
@@ -208,39 +228,52 @@ export function chunkPage(page: ExtractedPage, cfg: Pick<AppConfig, 'chunk'>): C
       // the full length of the last block — measured 2851 characters at a
       // limit of 1400 — and `chunkPage` undid the cutting work of
       // `splitOversized` again.
-      if (buffer.length > carried && size(buffer) + block.text.length + 1 > targetChars) flush();
+      if (buffer.length > carried && bufferSize + block.text.length + 1 > targetChars) flush();
       // The carried overlap counts towards the limit as well. It is only ever
       // in front of the first new block, and `splitOversized` makes that block
       // at most `targetChars` on its own — so without dropping part of the
       // overlap, that chunk ran over by the whole overlap (measured 1604 at a
       // limit of 1400). The oldest overlap goes first: the part closest to the
       // new text is what bridges the boundary.
-      while (carried > 0 && size(buffer) + block.text.length + 1 > targetChars) {
-        buffer.shift();
+      while (carried > 0 && bufferSize + block.text.length + 1 > targetChars) {
+        bufferSize -= buffer.shift()!.text.length + 1;
         carried -= 1;
       }
       buffer.push(block);
-      if (size(buffer) >= targetChars) flush();
+      bufferSize += block.text.length + 1;
+      if (bufferSize >= targetChars) flush();
     }
   }
   flush();
 
-  return mergeTinyChunks(chunks, minChars).map((c, i) => ({ ...c, ordinal: i }));
+  return mergeTinyChunks(chunks, minChars, carriedChars).map((c, i) => ({ ...c, ordinal: i }));
 }
 
 /**
  * Lone headings with a single sentence produce noise; stick them onto their
  * neighbor. Only within the same section: otherwise the citation of the merged
  * chunk would deeplink to the wrong heading.
+ *
+ * The merge does not check `targetChars`, so a chunk can end up to
+ * `minChars - 1` characters (plus the joining newline) over it. That is
+ * deliberate: a stray tail of a few words retrieves worse than a slightly
+ * larger chunk. `extract-chunk.test.mts` pins that ceiling.
  */
-export function mergeTinyChunks(chunks: Chunk[], minChars: number): Chunk[] {
+export function mergeTinyChunks(chunks: Chunk[], minChars: number, carriedChars: number[] = []): Chunk[] {
   const out: Chunk[] = [];
-  for (const chunk of chunks) {
+  for (const [i, chunk] of chunks.entries()) {
     const prev = out[out.length - 1];
     const mergeable =
       prev && prev.url === chunk.url && prev.anchorUrl === chunk.anchorUrl && prev.heading === chunk.heading;
     if (mergeable && chunk.text.length < minChars) {
-      prev.text = `${prev.text}\n${chunk.text}`;
+      // A chunk opens with the overlap carried from the one before, and that
+      // overlap is already the end of `prev`: appended whole, the same
+      // sentence stood in the merged chunk twice. The check on `prev`'s end
+      // keeps a wrong count from cutting real text.
+      const carried = carriedChars[i] ?? 0;
+      const overlap = carried > 0 ? chunk.text.slice(0, carried - 1) : '';
+      const fresh = overlap && prev.text.endsWith(overlap) ? chunk.text.slice(carried) : chunk.text;
+      prev.text = `${prev.text}\n${fresh}`;
     } else {
       out.push({ ...chunk });
     }

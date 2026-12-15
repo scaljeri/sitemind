@@ -126,20 +126,52 @@ export function topKFromBlocks(
   arena: VectorArena | null | undefined = undefined,
 ): { id: number; score: number }[] {
   if (limit <= 0) return [];
+  // A binary min-heap whose root is the worst hit kept so far. A sorted array
+  // moved up to K entries per insert: with K at 4096 and scores that only go
+  // up, 400,000 rows took 8.7 s. Equal scores keep arrival order (`seq`), so
+  // the earlier of two ties makes the cut, as it always did.
   const ids = new Float64Array(limit);
-  const scores = new Float64Array(limit).fill(-Infinity);
+  const scores = new Float64Array(limit);
+  const seqs = new Float64Array(limit);
   let filled = 0;
+  let arrivals = 0;
+  const worse = (a: number, b: number) => scores[a]! < scores[b]! || (scores[a] === scores[b] && seqs[a]! > seqs[b]!);
+  const swap = (a: number, b: number) => {
+    const s = scores[a]!; scores[a] = scores[b]!; scores[b] = s;
+    const i = ids[a]!; ids[a] = ids[b]!; ids[b] = i;
+    const q = seqs[a]!; seqs[a] = seqs[b]!; seqs[b] = q;
+  };
   const insert = (dot: number, id: number) => {
-    if (filled === limit && dot <= scores[filled - 1]!) return;
-    let pos = Math.min(filled, limit - 1);
-    while (pos > 0 && scores[pos - 1]! < dot) {
-      scores[pos] = scores[pos - 1]!;
-      ids[pos] = ids[pos - 1]!;
-      pos--;
+    // NaN (a stored vector with a NaN or two infinities in it) compares false
+    // both ways: it would take a place in the top-K and never be pushed out.
+    if (dot !== dot) return;
+    const seq = arrivals++;
+    let pos: number;
+    if (filled < limit) {
+      pos = filled++;
+    } else {
+      // Arriving later, a tie with the worst kept hit loses.
+      if (dot <= scores[0]!) return;
+      pos = 0;
     }
-    scores[pos] = dot;
-    ids[pos] = id;
-    if (filled < limit) filled++;
+    scores[pos] = dot; ids[pos] = id; seqs[pos] = seq;
+    if (pos === 0 && filled > 1) {
+      for (;;) {
+        const left = 2 * pos + 1;
+        if (left >= filled) break;
+        const child = left + 1 < filled && worse(left + 1, left) ? left + 1 : left;
+        if (!worse(child, pos)) break;
+        swap(child, pos);
+        pos = child;
+      }
+    } else {
+      while (pos > 0) {
+        const parent = (pos - 1) >> 1;
+        if (!worse(pos, parent)) break;
+        swap(pos, parent);
+        pos = parent;
+      }
+    }
   };
   const kernel = arena === undefined ? scratchArenaFor() : arena;
   const simd = kernel !== null && kernel.setQuery(query);
@@ -173,7 +205,9 @@ export function topKFromBlocks(
       insert(dot, page.ids[i]!);
     }
   }
-  return Array.from({ length: filled }, (_, i) => ({ id: ids[i]!, score: scores[i]! }));
+  const order = Array.from({ length: filled }, (_, i) => i)
+    .sort((a, b) => scores[b]! - scores[a]! || seqs[a]! - seqs[b]!);
+  return order.map((i) => ({ id: ids[i]!, score: scores[i]! }));
 }
 
 /**
@@ -226,6 +260,20 @@ export class VectorCache {
     };
   }
 
+  /**
+   * The arena to score in, created on first use. `Store.vectorSearch` passes it
+   * to `topKFromBlocks`: without it the shared scratch arena scored, no cached
+   * block was "in this arena", and every one of them was copied before scoring
+   * (4000 pages × 5 × 1024: 4000 copies and 4.87 ms per search, against 0 and
+   * 3.04 ms in place). `undefined` — no SIMD, no budget, closed — lets
+   * `topKFromBlocks` take the scratch arena as before; never `null`, which
+   * would force the JS loop.
+   */
+  scoringArena(): VectorArena | undefined {
+    if (this.arena === undefined) this.arena = this.maxBytes > 0 ? createArena(this.maxBytes) : null;
+    return this.arena ?? undefined;
+  }
+
   /** Drops everything; a closed cache never allocates an arena again. */
   close(): void {
     this.state = null;
@@ -240,15 +288,20 @@ export class VectorCache {
     const check = () => { if (cancelled()) throw new DOMException('Search cancelled', 'AbortError'); };
     check();
     if (sources && !sources.size) return;
-    const dataVersion = this.source.dataVersion();
+    // The revision first: inside the caller's `BEGIN` that read opens the
+    // snapshot, and `data_version` then describes the same one. The other way
+    // round a commit between the two stored an old `data_version` next to a
+    // new revision, and the next search took that for a foreign writer and
+    // reset the whole cache.
     const revision = Number(this.source.getMeta('vectorRevision') ?? 0);
+    const dataVersion = this.source.dataVersion();
     // Published by whichever connection writes; see `noteForeignWrites`. A
     // reader cannot see a stranger by itself once one of our own writes lands
     // in the same window.
     const foreignWrites = Number(this.source.getMeta('foreignWrites') ?? 0);
     const floor = Number(this.source.getMeta('vectorChangesFloor') ?? 0);
-    if (this.arena === undefined) this.arena = this.maxBytes > 0 ? createArena(this.maxBytes) : null;
-    const arena = this.arena;
+    this.scoringArena();
+    const arena = this.arena ?? null;
     const release = (blocks: VectorBlock[]) => {
       for (const block of blocks) if (block instanceof ArenaBlock) block.arena.free(block.slot);
     };
@@ -307,8 +360,18 @@ export class VectorCache {
         const chunkIds = new Float64Array(n);
         // Straight into the arena when this page can still be cached, so the
         // cached path is scored in place; the check mirrors `save` exactly.
-        const slot = arena && retain && bytes + blockBytes <= pageBudget &&
-          mayCache(cache.bytes, bytes + blockBytes, this.maxBytes) ? arena.alloc(matrixBytes) : null;
+        const wanted = arena !== null && retain && bytes + blockBytes <= pageBudget &&
+          mayCache(cache.bytes, bytes + blockBytes, this.maxBytes);
+        const slot = wanted ? arena.alloc(matrixBytes) : null;
+        // The budget says yes but the arena says no: dead slots of
+        // invalidated pages still hold its top up. Kept as a plain array the
+        // page would stay one for good — copied before every scoring, and up
+        // to a quarter of the budget on top of it — so it is not kept at all.
+        // `alloc` noted the miss, the next search compacts first, and then
+        // the page lands in the arena.
+        if (wanted && !slot && arena.usage().freed > 0) {
+          retain = false; release(blocks); blocks = [];
+        }
         const plain = slot ? null : new Uint8Array(matrixBytes);
         try {
           // One copy, from the SQLite blob into the matrix. `toVector` first

@@ -3,6 +3,16 @@
 Read this before you change anything. It is full of things that are not visible
 in the code and that really did go wrong while this was being built.
 
+## Working on this repository
+
+- Environment variables: SiteMind's own settings start with `SITEMIND_`, a
+  setting that belongs to another system carries *that* system's prefix
+  (`KEYCLOAK_*`, `OLLAMA_HOST`, `JIRA_*`). Do not prefix everything with
+  `SITEMIND_`.
+- Check a requested change against this app before acting on it. If it names
+  a UI element or feature that does not exist here, ask instead of building it.
+- Local, unpublished notes go in `CLAUDE.local.md` (ignored by git).
+
 ## What the app is
 
 **The app does not fetch content — it receives it.** A script pushes pages to
@@ -20,7 +30,7 @@ The sources live in `sitemind.config.json` as `sources[]`, and they are nothing
 more than `{ "id", "title" }`: where the content comes from is known only to the
 script that pushes it.
 
-See `README.md` for the configuration and `OLLAMA.md` for the models.
+See `README.md` for the configuration and `MODEL-CHOICE.md` for model selection.
 
 ## Running and testing
 
@@ -36,11 +46,26 @@ npx tsx --test --test-name-pattern="^MCP$" tests/*.test.mts # one top-level test
 ```
 
 **Always run `npm test` and `npm run typecheck` before you say you are done.**
+
+**`SITEMIND_DEBUG=true` is the switch for "it seems to hang".** It sets the
+log level to `debug` (an explicit `SITEMIND_LOG_LEVEL` wins; `logLevelFromEnv()`
+in `request.ts`, a typo is a startup error), and `/api/ask` then logs each
+step with its timing: received, searching, search done, prompt built, waiting
+for an answer slot, asking the model, first token, done. `compose.yaml`
+defaults it to true. Found with it on 2026-12-01: a question "thinking"
+forever was Ollama 0.40 waiting 6.5 minutes for `bge-m3`'s keep-alive to
+expire before it would load `gpt-oss:20b` (`load_duration` 394 s on a bare
+curl) — not SiteMind.
 Every test covers a bug that really was in there; they are not decorative.
 
 **The suite is `node:test`, one process per file, files in parallel.** `npm
-test` is `tsx --test "tests/*.test.mts"`; Node runs the files with its default
-concurrency (cores − 1). Only files named `*.test.mts` run — `helpers.mts` is the
+test` loads `scripts/isolate-fixture-env.mjs` before the tests. The upload
+benchmark and integration fixtures also load it when invoked directly: a
+developer's `SITEMIND_DB_PATH` must never replace a temporary database, since
+startup prunes sources missing from the fixture. The same applies to model
+hosts replacing stubs. Run client subprocesses from their temporary directory
+so they cannot reload the developer's `.env`. Node runs the files with its
+default concurrency (cores − 1). Only files named `*.test.mts` run — `helpers.mts` is the
 shared toolbox (`listen`/`close` on port 0, `closedPort()`, the OpenAI-shaped
 `fakeModel()`, `baseConfig()`, `assertSameTopK`, `checkedTest`), not a test.
 Because files run side by side, a test never takes a fixed port or a fixed tmp
@@ -93,8 +118,10 @@ The other files are named after the module they exercise, not after the review
 that found the bug: `store`, `store-write`, `store-writer`, `store-vectors`, `extract-chunk`, `html-depth`,
 `upload`, `ingest`, `answer`, `answer-model`, `search`, `config`, `provider`,
 `ollama`, `markdown`, `i18n`, `frontend`, `mcp`, `mcp-evaluation`, `app-http`,
-`app-wiring`, `pipeline`, `routes-upload`, `upload-script`, `upload-script-app` and
-`upload-script-progress`. A new test goes in the file of its module; a new
+`app-wiring`, `pipeline`, `routes-upload`, `routes-sources`, `upload-script`,
+`upload-script-app`, `upload-script-progress`, `auth`, `auth-flow`, `compose`,
+`connection`, `source`, `crawl-script`, `jira-script`, `upload-folder`,
+`run-settings` and `setup`. A new test goes in the file of its module; a new
 module with tests gets a file of its own.
 
 **`src/request.ts` is the request logic without Fastify.** What a `?q=`, a
@@ -314,6 +341,18 @@ to `POST /api/upload/<id>`. Do not put `url`, `path`, `scope`, `maxPages`,
 precisely because "unknown key" would send you looking for a typo that is not
 there.
 
+**A source can also be registered over the API, and then it lives in the
+database.** `POST /api/upload` with `{ id, title, url? }` and the upload token
+writes a row to `api_sources` (create-only: a second registration of the same
+id returns the first one, 200 instead of 201, and never renames it). The `url`
+there is metadata for the visitor, not an address the app fetches. A config
+declaration with the same id wins. Startup pruning spares registered sources,
+so `DELETE /api/upload/:source` is the only way to remove one: it deletes the
+registration in a transaction of its own, then the pages in the batches of
+`removeSource`, on the writer thread. A crash halfway leaves pages of a source
+that is neither declared nor registered, and the next start prunes exactly
+those. A config source gets 409: the config would declare it again.
+
 **The `id` is permanent and is not derived.** It is in `pages.source` of every
 page. If you change it, the content underneath it is orphaned and the next
 startup cleans it up. There is deliberately no rename helper: the old
@@ -324,7 +363,8 @@ says what you have to do, because guessing would land content under the wrong
 source.
 
 **Deleting is explicit.** Taking a source out of `sources[]` cleans that source
-up at the next startup. `DELETE /api/upload/:source/:id` removes a single item,
+up at the next startup; an API source goes with `DELETE /api/upload/:source`.
+`DELETE /api/upload/:source/:id` removes a single item,
 with the same Bearer token as uploading. An item missing from an upload is never
 proof that it has disappeared from the source. Deleting and uploading share a
 lock on `(source, id)` so that concurrent changes do not run through each other.
@@ -612,6 +652,35 @@ was an `npm run crawl` in here that did both; that was a category error and it
 is gone. `crawler.ts`, `cli-crawl.ts` and `log.ts` are in the git history if you
 ever want the crawl rules back — they cover real bugs (link coverage, path
 scope, a timeout that did not cover the body) and are not free to write again.
+
+`scripts/crawl.js` and `scripts/upload-folder.js` came back as *client*
+scripts, and that is not the same category error: they run outside the app,
+fetch or read on their own machine and push through the same
+`POST /api/upload/<source>` as anyone else. The app still fetches nothing.
+Both share `uploadPipeline()` from `scripts/upload.js` (batches, the `/check`
+pre-check on a rerun, recovery of lost answers, reachability, stop on
+401/403); one broken page or file is one `failed`, and signals behave as in
+`upload.js` (summary, exit 128 + n, `lastRun.status: "interrupted"`). The
+crawl scope of a file start URL is its directory (`scopePrefix`), and page
+bytes are decoded by their declared charset (`decodeHtml`). `upload-folder.js`
+needs `pdfjs-dist` and `mammoth` and therefore a checkout with `npm ci`; the
+image prunes both.
+
+`scripts/jira.js` is the third client script (2026-11-27): one Jira Data
+Center/Server project → one source (`jira-<key>`), one `html` item per issue
+built from Jira's `renderedFields` (no wiki-markup or ADF conversion of our
+own), a `## Comment` heading per comment with `id="comment-<id>"` as anchor.
+`JIRA_URL`, `JIRA_TOKEN` (PAT, Bearer), `JIRA_PROJECT` carry Jira's prefix.
+Paging is keyset (`key > "LAST" ORDER BY key`), never `startAt`: an issue
+updated mid-run moves in an `updated` order and shifts every offset, and Jira
+caps `maxResults` silently. A rerun asks only `updated >= -Nm` (relative, so
+the server's timezone does not matter) since `syncedAt` in `.jira.json`, which
+only a *completed* run moves. A Jira redirect is an error (an SSO proxy would
+get the token), and the project is checked before a source is registered.
+`--ca`/`JIRA_CA_FILE` adds a PEM CA through `tls.setDefaultCACertificates`
+(Node ≥ 24.5; older says to use `NODE_EXTRA_CA_CERTS`): only adds trust, never disables verification — see the
+warning about `NODE_TLS_REJECT_UNAUTHORIZED` below. Jira Cloud is deliberately not supported (Basic auth plus REST v3/ADF); the
+maintainer chose Data Center. Tests: `tests/jira-script.test.mts`.
 
 **`scripts/upload.js` is plain JavaScript and imports nothing from `src/`.**
 That is the whole reason it is not TypeScript: this way you copy one file to any
@@ -1175,7 +1244,7 @@ terminal lines. Those are for whoever runs the app, not for whoever visits it.
 `emptyAnswer()` is the exception — that is the answer itself.
 
 **The layout language sits in three places and has to stay in sync:**
-`public/page.css` (the style), `skills/page-render.md` (what the model knows),
+`public/page.css` (the style), `src/prompts/page-render.md` (what the model knows),
 and the allowlist in `public/sanitize.js` (what survives). If you add a class in
 one place only, it visibly does nothing — or worse, it is silently filtered out.
 
@@ -1205,6 +1274,76 @@ whole source.
 take a screenshot of it with headless Chrome. The hash goes through
 `replaceState` and not through `location.hash = …`: the latter fires `popstate`,
 and `route()` would then put the whole question to the model again.
+
+## Optional login (Keycloak)
+
+At home nobody needs a login; inside an organisation you do. So login is
+opt-in, via OIDC against Keycloak, configured entirely in `.env`
+(`.env.example` lists every option with an explanation). `src/auth-config.ts`
+reads the environment, `src/auth.ts` registers the routes
+(`/auth/login`, `/auth/callback`, `/auth/logout`) and the gate in front of
+everything else; tests in `tests/auth.test.mts` and `tests/auth-flow.test.mts`.
+
+- `KEYCLOAK_ENABLED`, `KEYCLOAK_ISSUER_URL`, `KEYCLOAK_CLIENT_ID`,
+  `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_REDIRECT_URI` carry Keycloak's prefix;
+  `SITEMIND_AUTH_SESSION_SECRET` (≥ 32 bytes) signs *our* cookie and therefore
+  carries ours. The old `SITEMIND_AUTH_ENABLED`/`SITEMIND_OIDC_*` names are
+  refused by name: ignoring them silently would turn login *off*.
+- Fail closed: any login setting without `KEYCLOAK_ENABLED` is a startup
+  error, and the switch accepts only `true` or `false`.
+- The machine side does not use the login: uploads use
+  `SITEMIND_ACCESS_TOKEN`, `/mcp` uses `SITEMIND_MCP_TOKEN` (Bearer). The
+  uploader cannot do an interactive login and does not try to.
+- `/api/health` stays public (a probe has no session) and returns fixed
+  reasons only.
+- Local stack: `./start.sh [--build]` (Podman; passes `ca-bundle.pem` as a
+  build secret, which `podman compose` cannot) or
+  `docker compose -f compose.yaml -f compose.keycloak.yaml up --build`.
+  The realm is `keycloak/sitemind-realm.json`, users **alice / alice**
+  (roles `sitemind-user`, `jira`) and **bob / bob** (`sitemind-user` only).
+  Both carry email, first and last name: Keycloak 26's default user profile
+  requires all three, and without them every first login stopped at an
+  "update your account" form. The realm is imported only into an empty
+  Keycloak (no volume, so a recreated container); a running one is changed with
+  `kcadm.sh`. The redirect URI and cookies are registered for `127.0.0.1`; a
+  visit on another loopback name (`localhost`) is first redirected there
+  (`onOtherLoopbackHost()` in `auth.ts`), because a login started on `localhost`
+  came back on `127.0.0.1` without its flow cookie: "Sign-in could not be
+  completed". Only between loopback names — behind a proxy the Host header
+  differs from the public callback, and redirecting would loop.
+- Logout ends Keycloak's session too (`endSessionUrl()` in `auth.ts`,
+  RP-initiated logout with `id_token_hint`). Clearing only our cookie was no
+  logout: the redirect to `/` went through Keycloak's still-live SSO session
+  and signed the user straight back in. The ID token rides in the signed
+  session cookie for that hint (dropped above 2500 characters; Keycloak then
+  asks for confirmation). The realm allows `http://127.0.0.1:4173/` as post
+  logout redirect; a real client needs its own root there.
+- **Role-based access (`src/authz.ts`, `tests/authz.test.mts`)**: optional,
+  only when `KEYCLOAK_ENABLED=true`. At `/auth/callback`, `extractKeycloakRoles()`
+  unions `realm_access.roles`, `resource_access[clientId].roles`, and flat
+  `roles` from both the ID token and the access token, and stores them in
+  `sessions.roles` (`<dbPath>.sessions`, migrated via `ALTER TABLE` if missing).
+  `requestRoles(req)` returns `null` when login is disabled (unrestricted) and a
+  `ReadonlySet<string>` when enabled.
+  - **App gate (`KEYCLOAK_REQUIRED_ROLES`)**: empty allows every signed-in user;
+    non-empty requires at least one matching role, otherwise 403 (`auth.forbidden`
+    JSON on `/api/*`, HTML with a `POST /auth/logout` form on browser GET —
+    `/auth/logout` stays reachable so denied users are never trapped).
+  - **Source gate (`KEYCLOAK_SOURCE_ROLES` and `sources[].roles`)**: sources
+    without roles remain open to every user who can enter the app; sources with
+    roles (in `sitemind.config.json`, `api_sources.roles` via `POST /api/upload`,
+    or overridden per source by `KEYCLOAK_SOURCE_ROLES=jira:jira,hr:hr|admin`)
+    require a matching role. Enforced on `/api/config`, `/api/stats`,
+    `/api/status`, `/api/search`, and `/api/ask`. **Invariant:**
+    `resolveSourceFilter()` must never return `null` for a signed-in user:
+    sources may be registered after the request begins. The worker intersects
+    the selection with the current permissions inside its ranking snapshot,
+    and checks permissions again when it reads the final text. Re-registering
+    a source id cannot preserve an earlier permission. Status and statistics
+    derive totals, models and dates from permitted sources in one snapshot.
+    When the user has 0 permitted sources or asks only for
+    restricted ones, it returns an empty `Set` and the route short-circuits to
+    empty results without querying the store.
 
 ## Conventions
 
@@ -1846,7 +1985,7 @@ paths on temporary data.
 **The embedding endpoint has a directory of its own.** `embedding/` contains a
 Dockerfile (Ollama with the model already in it) and a README about model
 choice, downloading and the three ways to run it. It stands apart from
-`OLLAMA.md`: that one is about both models together and about choosing a chat
+`MODEL-CHOICE.md`: that one is about both models together and about choosing a chat
 model, this one only about the vector side. If you add something there, keep it
 in one of the two — two places that claim the same thing drift apart.
 
@@ -2116,3 +2255,159 @@ for them. Uploads still do: items wait for their commit.
   Respect backpressure and close streams on errors or on stopping early. Regular
   files with syntax errors are rejected in full during the counting phase; never
   open FIFOs up front. An individual item has a limit of 64 MiB of input.
+
+## Review of 2026-11-27
+
+Ten parallel reviews, then one fix per finding with a regression test that
+fails without it. `EXTRACTOR_VERSION` is 4 for the extraction and chunking
+changes below.
+
+**Extraction**
+- An embed job lost to a crashed extraction worker is rejected with a
+  `LocalModelError`, never re-queued: its buffer was transferred, and a second
+  `postMessage` threw `DataCloneError` inside the `'exit'` handler and ended
+  the process without closing the store. The batcher retries it, and
+  `countsAsOutage` never counts it — the model server did answer. A cancelled
+  task carries a shared flag that the worker checks before it starts.
+- parse5 reopens every active formatting element in each new block, and
+  unique attributes defeat its limit of three equal entries: 900 `<b id=N>`
+  followed by 600 `<p>`s built half a million elements (2.9 s, 1.1 GB) without
+  nearing `TRIGGER_DEPTH`. `html-depth.ts` models that list; past
+  `reconstructionBudget()` it drops later formatting start tags and their end
+  tags. The text stays; the element (its link, its `<code>`) is lost.
+- `cellSpans()` parses spans the way a browser does; only a rowspan above
+  65534 and more than 256 columns are errors. Filters run over every root
+  (parse5 can build two `<body>`s), and a root that matches NOISE or chrome is
+  filtered inside, not walked raw. An href target is percent-encoded for
+  whitespace and `<>()|`.
+
+**Chunking and markdown**
+- `splitOversized` repeats a table header only while it is at most a quarter
+  of `targetChars`, and a table row is a whole unit. A 1.4 KB header used to
+  leave 40 characters of data per piece: 144 KB became 6.4 MB of chunks.
+- `mergeTinyChunks` drops the overlap a tiny last chunk carried before
+  appending it, or that sentence is in the merged chunk twice.
+- The markdown renderer starts a table directly under a paragraph line (GFM),
+  supports `~~~` fences (a fence closes only with the same character and at
+  least its length), and allows one level of balanced parentheses in a link
+  URL. `linkTarget` is a scanner, which also ended a quadratic case on
+  `[](http://a` repeated (4.2 s → 16 ms at 20,000).
+- The upload path finds inline tags in the raw source, so an escaped
+  `&lt;br&gt;` stays text. `parseIsoDate` truncates the fraction and rejects
+  years below 1000, and `scripts/upload.js` does the same — the parity test
+  holds both. The stored item url is trimmed, and `/check` compares against the
+  trimmed url as well.
+
+**Store and search**
+- `vectorSearch` scores in the cache's own arena (`scoringArena()`); through
+  the scratch arena every cached block was copied first (2.6 → 1.5 ms at
+  2000×5×1024). An `alloc` that fails while dead slots exist marks the arena
+  starved: the next scan start compacts regardless of the 25 % rule, and the
+  page is not cached as a plain array meanwhile. NaN scores are skipped.
+- `run()` always reads BigInts and rows never do; wrap `changes` and
+  `lastInsertRowid` in `Number()`. `afterCommit` errors are logged, never
+  thrown: the work is committed. Schema repairs and migrations bump the
+  revision; the FTS repair uses `'delete-all'` on a contentless table.
+- `getChunks` reads source titles once per call; never call `sourceTitle` per
+  row. `loadVectors` reads `vectorRevision` before `data_version`.
+- `keywordSearch` takes the pruned query once it has `enough` rows (the first
+  round's `candidates`). Widening stops when `widenedBest()` falls below
+  `minScore`: `1/(K+1) + 1/(K+u+1)` over the lists that can still grow, not
+  `2/(K+limit+1)`, because a rank-1 passage in one list can still gain a rank
+  in the other.
+- A closed `SearchWorker` rejects everything pending and refuses new
+  requests. `fallBackInline` releases the checkpoint worker without waiting;
+  `close()` waits for it.
+
+**Ingest and upload routes**
+- The embedding dimension is checked against the pin right after the first
+  embed call; on a mismatch nothing more is embedded. Without a pin, only the
+  reused vectors are embedded again.
+- The upload routes decide an unknown source (404) and a full queue (429) in
+  `onRequest`, before the body is buffered. The counted bytes stay held until
+  the socket has closed *and* the upload job has settled. Retry-After uses the
+  current queue length (`WorkQueue.queued`), not its capacity.
+- `/check` skips the model lookup when `embed.model` is set and answers 502 on
+  a `ModelError`. A timed-out embed batch sets a lower bound on the next
+  time-per-byte estimate. New, forced and re-chunked items use the combined
+  extraction call.
+
+**Models**
+- Classify a model error on `ModelError.detail` (the server's own words),
+  never on `message`: the message carries the host, and a host called
+  `ai-system` made every 400 look like a system-role refusal.
+- A mid-stream error event keeps its `code`/`status` (400–599, default 500); a
+  429 there is not an outage. An unparseable stream line, or a 200 JSON answer
+  to a streaming request, is a `ModelOutputError`.
+- Detection falls through to `/v1/models` only when `/api/version` *answered*
+  (a 4xx, or no version field); a timeout, a refused connection or a 5xx
+  throws and caches nothing. A configured protocol is never detected.
+- Ollama's `message.thinking` counts as reasoning; without capabilities in
+  `/api/tags`, `/api/show` is asked once per endpoint. After the first token
+  the idle clock runs from the last data line. `get()` cancels the body of an
+  error response, and its timeout sets `timedOut`.
+- `noteFailure` takes the kind of call: an embed failure probes the embed host
+  and ignores recent chat progress.
+
+**Answers and the server**
+- A failed `listen()` goes through `shutdown.fail()`: machine port, then app,
+  then exit 1. A bare `throw` left the store open and `index.db-wal` behind.
+- The context budget measures the system prompt, the question and each
+  passage's metadata block with `tokenCost`, not only the chunk text: the page
+  skill costs about 7,150 tokens where its bytes said 5,179.
+- After the SSE write timeout, check `reply.raw.destroyed`: `close` fires a
+  tick after `destroy()`, so the abort signal is still live in the catch.
+- "Nothing found" falls back to `answerLanguage` when there is no `?lang=`,
+  then to English. `/api/health` is public behind the login, so it returns
+  fixed reasons only.
+- Tokens are read with `readToken()` (trimmed, blank means off), including the
+  startup banner.
+
+**Security**
+- Logout trusts `Sec-Fetch-Site` when present (the page sends no referrer),
+  otherwise an exact `Origin`; `Origin: null` alone is never accepted. An
+  empty urlencoded logout body is accepted.
+- `KEYCLOAK_ENABLED` must be set whenever another Keycloak setting is:
+  fail closed. A signed `sid` must also exist in the SQLite session database
+  beside the index. Logout removes it durably without touching the search cache.
+- `safeReturnTo` resolves dot segments before it checks. Login cookies use
+  path `/auth`, at most 5 at once. Discovery failure is 502 with
+  `Retry-After: 5`.
+- MCP queries go through `readQuestion()`; `sources` is capped at 1000 ids of
+  at most 1024 characters. The MCP route sets the security headers on
+  `reply.raw` itself.
+
+**Frontend**
+- A source change under an answer waits for the selection to settle: the URL,
+  `state.sources` and the mode links follow every tick, but asking again or
+  stopping waits 600 ms after the last tick (`sourceChangeSettler`), or runs at
+  once when the menu closes.
+- A stopped answer is not a finished one: no copy button, no source list, a
+  visible notice with "Search again". Copy copies `state.raw` with citations
+  renumbered (`renumberCitations`, code skipped). Pages are listed when the
+  answer cites none. `teardownStream()` is the only way a stream is closed
+  between questions. An unmatched `#source-N` renders as text, and an empty
+  url gets no `href`.
+- Chrome tests that check English text load with `?lang=en`; otherwise the
+  machine's browser language wins.
+
+**Scripts and deployment**
+- `start.sh` runs under macOS's bash 3.2: an empty array is
+  `${a[@]+"${a[@]}"}`. `compose.yaml` passes the `SITEMIND_*_MODEL` variables
+  only when set, because an empty value means "discover the model".
+  `setup.js` writes `.env` with mode 0600.
+- `upload.js --title` registers an unknown source. Registration and the first
+  `GET /api/upload` retry 429, 5xx and refused connections, and parse only JSON
+  bodies.
+
+## Open work
+
+- Tests for the remaining coverage gaps: the main flow of
+  `scripts/upload-folder.js`, the error branches of `src/routes/ask.ts` and
+  `src/checkpointer.ts`. `public/app.js`, `sanitize.js` and `dom-patch.js`
+  run only in the Chrome tests and are not measured by Node's coverage.
+- `scripts/jira.js` has not run against a real Jira Data Center, and the
+  Keycloak login has not run against a production Keycloak; both are covered
+  by stubs and the local realm only.
+- Measure coverage with:
+  `node --import tsx --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-include='public/**' --test-coverage-include='scripts/**' tests/*.test.mts`

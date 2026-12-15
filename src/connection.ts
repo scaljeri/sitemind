@@ -1,13 +1,13 @@
 import type { AppConfig } from './config.js';
 import type { Store } from './store.js';
-import { chatServerAnswers, connect, initialStatus, type ProviderStatus } from './provider.js';
-import type { ModelError } from './model.js';
+import { connect, initialStatus, serverAnswers, type ProviderStatus } from './provider.js';
+import { ModelError, type CallKind } from './model.js';
 import { ageLabel, outageAfterCheck, outageVerdict } from './request.js';
 
 export const RECONNECT_INTERVAL_MS = 15_000;
 
 /**
- * What the connection needs from outside. `connect` and `chatServerAnswers` are
+ * What the connection needs from outside. `connect` and `serverAnswers` are
  * injectable so the generation gating and the retry path can be tested without
  * a model server; the app passes nothing and gets the real ones.
  */
@@ -15,7 +15,7 @@ export interface ConnectionDeps {
   /** Turns an error into the message that is logged; see `describe` in `routes/context.ts`. */
   describe: (err: unknown) => { message: string };
   connect?: typeof connect;
-  chatServerAnswers?: typeof chatServerAnswers;
+  serverAnswers?: typeof serverAnswers;
   reconnectIntervalMs?: number;
 }
 
@@ -46,7 +46,7 @@ export class ModelConnection {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private connecting: Promise<ProviderStatus> | null = null;
   private readonly connectFn: typeof connect;
-  private readonly answersFn: typeof chatServerAnswers;
+  private readonly answersFn: typeof serverAnswers;
   private readonly intervalMs: number;
 
   constructor(
@@ -58,7 +58,7 @@ export class ModelConnection {
   ) {
     this.status = initialStatus(cfg, 'Not yet connected to the model server.');
     this.connectFn = deps.connect ?? connect;
-    this.answersFn = deps.chatServerAnswers ?? chatServerAnswers;
+    this.answersFn = deps.serverAnswers ?? serverAnswers;
     this.intervalMs = deps.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS;
   }
 
@@ -71,9 +71,16 @@ export class ModelConnection {
    * Ollama can still fall over *after* a successful connection. Without this the
    * status stays "connected" while every question fails, and it is never
    * retried.
+   *
+   * `kind` is the kind of call that failed; without it, the kind the error
+   * carries, and otherwise chat. A timed-out embed request used to be checked
+   * against the chat host and excused by a recent chat token, so an embed host
+   * on another machine that hung never went offline while chat was healthy.
    */
-  noteFailure(err: unknown, generation = this.generation): void {
-    const since = this.lastModelProgressAt === null ? null : Date.now() - this.lastModelProgressAt;
+  noteFailure(err: unknown, generation = this.generation, kind?: CallKind): void {
+    const call = kind ?? (err instanceof ModelError ? err.call : undefined) ?? 'chat';
+    // `lastModelProgressAt` counts chat tokens: proof about the chat server only.
+    const since = call !== 'chat' || this.lastModelProgressAt === null ? null : Date.now() - this.lastModelProgressAt;
     const verdict = outageVerdict(err, generation, this.generation, this.status.ok, since);
     if (verdict === 'none') return;
     const markOffline = () => {
@@ -82,8 +89,8 @@ export class ModelConnection {
       this.scheduleReconnect();
     };
     if (verdict === 'outage') return markOffline();
-    // A timeout: slow or gone? `chatServerAnswers` never rejects.
-    void this.answersFn(this.cfg).then((answering) => {
+    // A timeout: slow or gone? `serverAnswers` never rejects.
+    void this.answersFn(this.cfg, call).then((answering) => {
       if (outageAfterCheck(answering, generation, this.generation, this.status.ok)) markOffline();
     });
   }

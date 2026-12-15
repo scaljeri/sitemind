@@ -1,6 +1,7 @@
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { ExtractionError } from './extract.js';
+import { LocalModelError, ModelError } from './model.js';
 import {
   deserializeError, jobSize, runExtractJob, runsOffThread,
   type ExtractJob, type ExtractResult, type SerializedError,
@@ -53,8 +54,23 @@ export function crashError(reason: string): ExtractionError {
   );
 }
 
+/**
+ * The error an embed job gets when its worker died or could not take it. The
+ * response bytes moved to that worker and are gone, so the job cannot run
+ * anywhere else; a `LocalModelError` (no status) is one the batcher retries,
+ * which fetches the vectors again. Never re-post such a job: `postMessage`
+ * with a detached buffer throws a `DataCloneError`, and inside the worker's
+ * `'exit'` handler that was an uncaught exception that ended the process
+ * without closing the store.
+ */
+export function embedLostError(reason: string): LocalModelError {
+  return new LocalModelError(`The embedding response was lost before it was parsed (${reason}).`);
+}
+
 type Task = {
   job: ExtractJob;
+  /** Set once the job is posted: a flag the worker reads before it starts the job. */
+  cancelled?: Int32Array;
   resolve: (value: unknown) => void;
   reject: (err: unknown) => void;
   signal?: AbortSignal;
@@ -128,14 +144,18 @@ export class ExtractPool {
   }
 
   /**
-   * A waiting job is dropped. One already sent cannot be interrupted —
-   * cheerio works synchronously — so the caller is released now and the
-   * answer is thrown away when it arrives; the size limits in `extractPage`
-   * bound how long that takes.
+   * A waiting job is dropped, and so is one sent to a worker that has not
+   * started it. One running cannot be interrupted — cheerio works
+   * synchronously — so the caller is released now and the answer is thrown
+   * away when it arrives; the size limits in `extractPage` bound how long that
+   * takes.
    */
   private cancel(task: Task): void {
     const at = this.queue.indexOf(task);
     if (at !== -1) this.queue.splice(at, 1);
+    // A job waiting in a worker's port has not started yet; the flag makes the
+    // worker skip it instead of extracting a page nobody waits for.
+    if (task.cancelled) Atomics.store(task.cancelled, 0, 1);
     this.settle(task, () => task.reject(task.signal!.reason));
   }
 
@@ -158,13 +178,24 @@ export class ExtractPool {
       const chosen = this.slots[slot]!;
       const task = this.queue.shift()!;
       const id = ++this.sequence;
-      chosen.sent.push({ id, task });
+      const entry = { id, task };
+      chosen.sent.push(entry);
       chosen.worker.ref();
+      task.cancelled = new Int32Array(new SharedArrayBuffer(4));
       // The response bytes of an embed job move to the worker; nobody on
       // this side reads them again.
       const job = task.job;
       const whole = job.kind === 'embeddings' && job.bytes.byteOffset === 0 && job.bytes.byteLength === job.bytes.buffer.byteLength;
-      chosen.worker.postMessage({ id, job }, whole ? [job.bytes.buffer as ArrayBuffer] : []);
+      try {
+        chosen.worker.postMessage({ id, job, cancelled: task.cancelled }, whole ? [job.bytes.buffer as ArrayBuffer] : []);
+      } catch (err) {
+        // A job that cannot be cloned fails alone; the pool and the process
+        // carry on.
+        chosen.sent.splice(chosen.sent.indexOf(entry), 1);
+        if (!chosen.sent.length) chosen.worker.unref();
+        this.settle(task, () => task.reject(job.kind === 'embeddings'
+          ? embedLostError(err instanceof Error ? err.message : String(err)) : err));
+      }
     }
   }
 
@@ -182,8 +213,9 @@ export class ExtractPool {
     // One crash, one replacement: Node emits `'error'` *and* `'exit'` for the
     // same crash (see the same latch in `search-worker-client.ts`). The item
     // that was running fails; the jobs waiting behind it in that worker never
-    // started and go back to the front of the queue. The process and the other
-    // items carry on, and the next job gets a fresh worker from `pump()`.
+    // started and go back to the front of the queue — except embed jobs,
+    // whose bytes went with the worker (`embedLostError`). The process and the
+    // other items carry on, and the next job gets a fresh worker from `pump()`.
     let handled = false;
     const crash = (reason: string) => {
       if (handled) return;
@@ -194,7 +226,15 @@ export class ExtractPool {
       if (this.closed) return;
       this.crashes++;
       const [running, ...waiting] = slot.sent.splice(0);
-      if (running) this.settle(running.task, () => running.task.reject(crashError(reason)));
+      const lost = (task: Task) => task.job.kind === 'embeddings';
+      if (running) {
+        const err = lost(running.task) ? embedLostError(`extraction worker stopped: ${reason}`) : crashError(reason);
+        this.settle(running.task, () => running.task.reject(err));
+      }
+      for (const { task } of waiting) {
+        if (lost(task)) this.settle(task, () => task.reject(embedLostError(`extraction worker stopped: ${reason}`)));
+        else delete task.cancelled;
+      }
       this.queue.unshift(...waiting.map((w) => w.task).filter((t) => !t.settled));
       this.pump();
     };

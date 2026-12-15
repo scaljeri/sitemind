@@ -28,6 +28,7 @@ export class LruMap<K, V> {
   }
   set(key: K, value: V): void {
     this.items.delete(key);
+    if (!(this.max > 0)) return;
     if (this.items.size >= this.max) this.items.delete(this.items.keys().next().value!);
     this.items.set(key, value);
   }

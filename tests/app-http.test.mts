@@ -1,6 +1,7 @@
+import '../scripts/isolate-fixture-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
@@ -21,6 +22,7 @@ import { groupByPage } from '../public/citations.js';
 import { search } from '../src/search.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { close, listen } from './helpers.mjs';
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 
@@ -120,6 +122,19 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
       const health = await app.inject('/api/health');
       assert.equal(health.statusCode, 200);
       assert.deepEqual(health.json(), { ok: true, reasons: [] });
+    });
+
+    await t.test('/api/health is public, so a stopped writer gives a fixed reason without its crash text', async () => {
+      const real = store.writerHealth.bind(store);
+      const crash = 'SQLITE_IOERR: disk I/O error at /srv/secret/index.db';
+      store.writerHealth = () => ({ thread: true, ok: false, crashes: 5, lastCrash: crash, stopped: crash });
+      try {
+        const health = await app.inject('/api/health');
+        assert.equal(health.statusCode, 503);
+        assert.equal(health.json().ok, false);
+        assert.doesNotMatch(health.body, /secret|SQLITE/);
+        assert.deepEqual(health.json().reasons, ['the store writer stopped and does not restart']);
+      } finally { store.writerHealth = real; }
     });
 
     await t.test('A wrong but non-empty token is rejected', async () => {
@@ -303,19 +318,26 @@ test('App over HTTP — upload, DELETE, migration, search, queues', async (t) =>
       }
     });
     await t.test('Both protocol parsers reject EOF without a closing message', async () => {
-      const original = globalThis.fetch;
+      const partial = http.createServer((req, res) => {
+        if (req.url === '/v1/chat/completions') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+        } else if (req.url === '/api/chat') {
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          res.end('{"message":{"content":"partial"}}\n');
+        } else res.writeHead(404).end();
+      });
+      const host = `http://127.0.0.1:${await listen(partial)}`;
       try {
         for (const protocol of ['openai', 'ollama']) {
-          globalThis.fetch = async () => new Response(protocol === 'openai'
-            ? 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-            : '{"message":{"content":"partial"}}\n');
           const slot = { promptTokens: null, reason: null };
           const stream = protocol === 'openai'
             ? openaiStream({ host, model: 'chat', temperature: 0, maxTokens: 10, foldSystem: false }, [], slot)
             : ollamaStream({ host, model: 'chat', temperature: 0, maxTokens: 10, numCtx: 8192, keepAlive: '10m', thinking: false }, [], slot);
-          await assert.rejects(async () => { for await (const _ of stream) { /* consume */ } }, IncompleteAnswerError);
+          assert.deepEqual(await stream.next(), { value: 'partial', done: false });
+          await assert.rejects(stream.next(), IncompleteAnswerError);
         }
-      } finally { globalThis.fetch = original; }
+      } finally { await close(partial); }
     });
     await t.test('Repeated questions share one embedding and irrelevant vectors are rejected', async () => {
       const before = embeddings;
@@ -460,6 +482,44 @@ test('An unusable embedding answer fails the item and leaves the model server on
     await app.close();
     model.closeAllConnections();
     await new Promise<void>((resolve) => model.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('A port in use at startup closes the store before exiting, so no WAL stays behind', async () => {
+  // `listen()` failing with EADDRINUSE was a bare `throw` at the top level of
+  // `server.ts`: `createApp` had already opened the store, the writer and the
+  // search worker, so the process exited 1 with `index.db-wal` next to the index.
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-eaddrinuse-'));
+  const taken = http.createServer();
+  await new Promise<void>((resolve) => taken.listen(0, '127.0.0.1', resolve));
+  const port = (taken.address() as { port: number }).port;
+  try {
+    const dbPath = join(dir, 'index.db');
+    const configFile = join(dir, 'config.json');
+    writeFileSync(configFile, JSON.stringify({
+      sources: [{ id: 'a', title: 'A' }],
+      chat: { host: 'http://127.0.0.1:9', protocol: 'openai', model: 'chat', warmup: false },
+      embed: { host: 'http://127.0.0.1:9', protocol: 'openai', model: 'embed' },
+      server: { port, host: '127.0.0.1' }, dbPath,
+    }));
+    const env = Object.fromEntries(Object.entries(process.env)
+      .filter(([key]) => !key.startsWith('SITEMIND_') && !key.startsWith('AI_SITE_') && !key.startsWith('KEYCLOAK')));
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const child = execFile(process.execPath, [
+        '--import', import.meta.resolve('tsx'), new URL('../src/server.ts', import.meta.url).pathname,
+      ], {
+        // `dir` as the working directory: no `.env` of the developer's gets loaded.
+        cwd: dir, timeout: 60_000,
+        env: { ...env, SITEMIND_CONFIG: configFile, SITEMIND_ACCESS_TOKEN: 'test-token' },
+      }, (_err, _stdout, stderr) => resolve({ code: child.exitCode, stderr }));
+    });
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /EADDRINUSE/);
+    assert(existsSync(dbPath), 'the store was never opened');
+    assert(!existsSync(`${dbPath}-wal`), 'the WAL was left behind');
+  } finally {
+    await new Promise<void>((resolve) => taken.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

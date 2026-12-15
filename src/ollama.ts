@@ -3,14 +3,21 @@
  * the protocol lives here; who uses which model and which server is addressed
  * for it is decided by `provider.ts`.
  */
-import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, postBytes, postDiscard, postStream, readJson } from './model.js';
+import type { ChatMessage, LineTurn, StreamPace, StreamSlot } from './model.js';
+import {
+  ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, inBandError, readLines, postBytes,
+  postDiscard, postJson, postStream, readJson,
+} from './model.js';
 import { embeddingsFromBytes } from './embed-parse.js';
 
 export interface OllamaModel {
   name: string;
-  /** `thinking`, `vision`, … — see `thinkingPerEndpoint` in provider.ts. */
-  capabilities: string[];
+  /**
+   * `thinking`, `vision`, … — see `thinkingPerEndpoint` in provider.ts.
+   * `undefined` when `/api/tags` does not list them (older Ollama), which is
+   * not the same as "none": then `showCapabilities` asks.
+   */
+  capabilities?: string[];
 }
 
 /**
@@ -24,9 +31,20 @@ export interface OllamaModel {
  * exist.
  */
 export async function version(host: string): Promise<string> {
-  const data = (await readJson(await get(host, '/api/version', 'ollama'))) as { version?: unknown };
+  const res = await get(host, '/api/version', 'ollama');
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    throw new ModelError(`Could not read ${host}/api/version: ${(err as Error).message}`);
+  }
+  // An HTTP answer that is not Ollama's is an answer all the same: detection
+  // may go on to `/v1/models` after it, but not after a timeout (see
+  // `detectServer`). Hence `ModelOutputError`, not a status-null error.
+  let data: { version?: unknown } = {};
+  try { data = (JSON.parse(text) ?? {}) as { version?: unknown }; } catch { /* checked below */ }
   if (typeof data.version !== 'string' || !data.version.trim()) {
-    throw new ModelError(
+    throw new ModelOutputError(
       `${host}/api/version answered without a version number; this is not Ollama.`,
       'Is there a proxy or gateway here that answers every path with 200? Then set "protocol" explicitly in the config.',
     );
@@ -47,7 +65,18 @@ export async function listModels(host: string): Promise<OllamaModel[]> {
   };
   return (data.models ?? [])
     .filter((m) => m.name)
-    .map((m) => ({ name: m.name!, capabilities: m.capabilities ?? [] }));
+    .map((m) => ({ name: m.name!, ...(Array.isArray(m.capabilities) ? { capabilities: m.capabilities } : {}) }));
+}
+
+/**
+ * The capabilities from `/api/show`, for an Ollama whose `/api/tags` does not
+ * list them. Without this a thinking model counted as "cannot think", got no
+ * `think: false`, and delivered only reasoning. An Ollama too old to report
+ * them here either gives `[]`: it does not know `think` anyway.
+ */
+export async function showCapabilities(host: string, model: string): Promise<string[]> {
+  const data = (await postJson(host, '/api/show', { model }, 'ollama', { call: 'chat' })) as { capabilities?: unknown };
+  return Array.isArray(data?.capabilities) ? data.capabilities.filter((c): c is string => typeof c === 'string') : [];
 }
 
 export async function embed(
@@ -141,11 +170,11 @@ export interface OllamaChatOptions {
 }
 
 interface ChatChunk {
-  message?: { content?: string };
+  message?: { content?: string; thinking?: string };
   done?: boolean;
   done_reason?: string;
   prompt_eval_count?: number;
-  error?: string;
+  error?: unknown;
 }
 
 /** Streams the tokens from `/api/chat`; the last piece fills `slot`. */
@@ -156,7 +185,7 @@ export async function* chatStream(
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
   const firstTokenMs = opt.firstTokenMs ?? FIRST_TOKEN_TIMEOUT_MS;
-  const pace = { firstTokenBy: Date.now() + firstTokenMs };
+  const pace: StreamPace = { firstTokenBy: Date.now() + firstTokenMs };
   const res = await postStream(
     opt.host,
     '/api/chat',
@@ -190,13 +219,25 @@ export async function* chatStream(
     try {
       parsed = JSON.parse(trimmed) as ChatChunk;
     } catch {
-      throw new ModelError(`Unexpected answer from Ollama: ${trimmed.slice(0, 200)}`);
+      // The server answered, with something unusable: not an outage.
+      throw new ModelOutputError(`Unexpected answer from Ollama: ${trimmed.slice(0, 200)}`);
     }
-    if (parsed.error) throw new ModelError(parsed.error);
+    if (parsed.error) throw inBandError(parsed.error, 'ollama');
     // Every NDJSON line is a generated piece (content or reasoning): from here
     // on silence is measured with `IDLE_TIMEOUT_MS`.
     pace.firstTokenBy = 0;
-    if (parsed.message?.content) yield parsed.message.content;
+    pace.lastDataAt = Date.now();
+    // Counted like `reasoning_content` on the OpenAI side, so `finishError`
+    // can tell "only reasoning" apart: without it a thinking model that never
+    // got to its answer ended as a silent empty answer (`stop`) or as "ask a
+    // shorter question" (`length`).
+    const thinking = parsed.message?.thinking;
+    if (thinking) slot.reasoningChars = (slot.reasoningChars ?? 0) + thinking.length;
+    const content = parsed.message?.content;
+    if (content) {
+      slot.contentChars = (slot.contentChars ?? 0) + content.length;
+      yield content;
+    }
     if (parsed.done) {
       slot.promptTokens = parsed.prompt_eval_count ?? null;
       slot.reason = parsed.done_reason ?? 'stop';

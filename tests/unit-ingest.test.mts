@@ -181,13 +181,16 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
       // meant to change nothing, and this hash is what the old queries gave
       // on these documents (template roots, two bodies, detached links and
       // all). If it changes on purpose, bump EXTRACTOR_VERSION and the hash.
+      // Version 5 retains one-character text blocks. Previously a second
+      // <body> was changed to be filtered like the first,
+      // and a root that matches the furniture lists is no longer walked raw.
       const hash = createHash('sha256');
       for (const d of randomHtmlDocuments(800)) {
         let out: string;
         try { out = JSON.stringify(extractPage(d.url, d.html, { stripTopLevelChrome: d.stripTopLevelChrome })); } catch (e) { out = `error ${(e as Error).message}`; }
         hash.update(out).update('\0');
       }
-      assert.equal(hash.digest('hex'), 'cc0e84f834b0d3e432a3735afa8b699f13a5f0cad5d2f90b0d49b361dac9b9e6');
+      assert.equal(hash.digest('hex'), '0cb5331880b970acc400bfd3673442bf73eae43f2d1813c2d8f517e7d67adf93');
     });
 
     await t.test('textOf: the same string as cheerio .text()', () => {
@@ -280,6 +283,13 @@ test('Unit — ingest CPU work: detection, extraction, worker pool, batching', a
         ['openai', enc({ data: [{ index: 0, embedding: [1] }, { index: 0, embedding: [1] }] }), 2],
         ['openai', enc({ data: [{ index: 0, embedding: [1] }, { index: 1, embedding: [1, 2] }] }), 2],
         ['ollama', enc({ embeddings: [[1], [1, 2]] }), 2],
+        // Wrong shapes threw a TypeError, which nothing downstream could classify.
+        ['ollama', enc({ embeddings: [null] }), 1],
+        ['ollama', enc({ embeddings: 'x' }), 1],
+        ['ollama', enc({ embeddings: ['1'] }), 1],
+        ['openai', enc({ data: [null] }), 1],
+        ['openai', enc({ data: 'x' }), 1],
+        ['openai', enc({ data: [{ index: 0, embedding: 'x' }] }), 1],
       ] as const) assert.throws(() => embeddingsFromBytes(format, body, count), ModelOutputError);
       // A garbled body is a read error the batcher retries, as it was when
       // `readJson` parsed it — not the server's answer being wrong.
@@ -403,6 +413,61 @@ parentPort.on('message', ({ id, job }) => {
         // next job still gets its own.
         assert.equal(await third, 'third');
         await assert.rejects(pool.run(fake('x'), AbortSignal.abort(new Error('early'))), /early/);
+      } finally { await pool.close(); }
+    });
+
+    // Dies on a `document` job, honours the cancel flag the way the real
+    // worker does, and answers a `chunks` job with the html of every job it ran.
+    const kindWorker = join(dir, 'kind-worker.mjs');
+    writeFileSync(kindWorker, `import { parentPort } from 'node:worker_threads';
+const ran = [];
+parentPort.on('message', ({ id, job, cancelled }) => {
+  if (cancelled && Atomics.load(cancelled, 0) === 1) return parentPort.postMessage({ id, error: { message: 'cancelled', extraction: false } });
+  if (job.kind === 'document') process.exit(7);
+  if (job.html === 'slow') { const end = Date.now() + 400; while (Date.now() < end); }
+  ran.push(job.html ?? job.kind);
+  parentPort.postMessage({ id, value: ran.join(',') });
+});`);
+
+    await t.test('A crash never re-posts an embed job whose bytes went to the dead worker', async () => {
+      // The waiting embed job's buffer was transferred; re-posting it threw a
+      // DataCloneError inside the 'exit' handler and killed the process.
+      const pool = new ExtractPool(1, pathToFileURL(kindWorker));
+      try {
+        await pool.run(fake('warm'));
+        const bytes = new TextEncoder().encode('{"data":[]}');
+        const results = await Promise.allSettled([
+          pool.run({ kind: 'document', item: { url: 'https://x', id: 'x', body: 'b', format: 'markdown' } as UploadItem }),
+          pool.run({ kind: 'embeddings', format: 'openai', bytes, count: 1 }),
+        ]);
+        assert.equal(results[0].status, 'rejected');
+        assert((results[0] as PromiseRejectedResult).reason instanceof ExtractionError);
+        assert.equal(results[1].status, 'rejected');
+        const lost = (results[1] as PromiseRejectedResult).reason;
+        assert(lost instanceof ModelError && !(lost instanceof ModelOutputError) && lost.status === null && !lost.timedOut,
+          'a ModelError the batcher retries');
+        // An embed job that was running when its worker died is retryable too.
+        const dying = new ExtractPool(1, pathToFileURL(fakeWorker));
+        try {
+          const crashing = { kind: 'embeddings' as const, format: 'openai' as const, bytes: new Uint8Array(1), count: 1, html: 'crash' };
+          await assert.rejects(dying.run(crashing), (err: Error) => err instanceof ModelError && (err as ModelError).status === null);
+        } finally { await dying.close(); }
+        assert.equal(await pool.run(fake('after')), 'after');
+      } finally { await pool.close(); }
+    });
+
+    await t.test('A cancelled job waiting in a worker is skipped, not run', async () => {
+      const pool = new ExtractPool(1, pathToFileURL(kindWorker));
+      try {
+        const first = pool.run(fake('slow'));
+        const waiting = new AbortController();
+        const second = pool.run(fake('skipped'), waiting.signal);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(pool['slots'][0]!.sent.length, 2, 'both jobs were posted to the worker');
+        waiting.abort(new Error('gone'));
+        await assert.rejects(second, /gone/);
+        await first;
+        assert.equal(await pool.run(fake('third')), 'slow,third');
       } finally { await pool.close(); }
     });
 

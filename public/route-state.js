@@ -85,3 +85,21 @@ export function shouldReask(current, url) {
     current.view === 'results'
   );
 }
+
+/**
+ * What a change in the source picker does.
+ *
+ * - `stop`: an answer is being written. It is cut off rather than restarted —
+ *   ticking three boxes one after another started three answers, each against
+ *   a model that was still busy with the one before. The visitor searches
+ *   again when the selection is done.
+ * - `url`: only the URL follows. The home screen, or an answer that was cut off
+ *   by an earlier change: asking now would undo the "search again yourself".
+ * - `reask`: a finished answer on screen follows the new selection; a filter
+ *   that only works on the next question is a filter that does nothing.
+ */
+export function sourceChangeAction({ busy, cancelled, question, view }) {
+  if (busy) return 'stop';
+  if (cancelled || !question || view !== 'results') return 'url';
+  return 'reask';
+}

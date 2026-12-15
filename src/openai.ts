@@ -9,8 +9,11 @@
  * — the model is always loaded and `--max-model-len` is fixed when the server
  * starts.
  */
-import type { ChatMessage, LineTurn, StreamSlot } from './model.js';
-import { ModelError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, readLines, postBytes, postDiscard, postStream, readJson } from './model.js';
+import type { ChatMessage, LineTurn, StreamPace, StreamSlot } from './model.js';
+import {
+  ModelError, ModelOutputError, IncompleteAnswerError, FIRST_TOKEN_TIMEOUT_MS, get, inBandError, readLines, postBytes,
+  postDiscard, postStream, readJson,
+} from './model.js';
 import { embeddingsFromBytes } from './embed-parse.js';
 
 /** The models this server serves. With vLLM that is exactly one. */
@@ -72,7 +75,34 @@ export interface OpenAiChatOptions {
 interface StreamChunk {
   choices?: { delta?: { content?: string; reasoning_content?: string }; finish_reason?: string | null }[];
   usage?: { prompt_tokens?: number } | null;
-  error?: { message?: string } | string;
+  error?: { message?: string; code?: unknown; status?: unknown } | string;
+}
+
+/**
+ * Is this the answer of a server that ignored `stream: true`? Only a JSON
+ * content type says so; SSE, a missing header or anything else is read as a
+ * stream the way it always was, because a proxy may relabel the stream and
+ * refusing it would break an answer that works.
+ */
+export function ignoredStream(contentType: string | null): boolean {
+  const type = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
+  return type === 'application/json' || type.endsWith('+json');
+}
+
+/**
+ * The error for a plain JSON answer to a streaming request. Every line of it
+ * used to be skipped as "not `data:`", and the visitor read "incomplete… ask a
+ * shorter question" — about a server that had answered, or refused, in one go.
+ */
+export function nonStreamError(body: string): ModelError {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    if (parsed && typeof parsed === 'object' && parsed.error) return inBandError(parsed.error, 'openai');
+  } catch { /* not JSON after all; the body itself is the evidence */ }
+  return new ModelOutputError(
+    `The model server answered a streaming request with plain JSON instead of an event stream: ${body.slice(0, 200)}`,
+    'Is there a proxy in between that buffers or rewrites responses, or does this server not support "stream": true?',
+  );
 }
 
 /**
@@ -98,7 +128,7 @@ export async function* chatStream(
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
   const firstTokenMs = opt.firstTokenMs ?? FIRST_TOKEN_TIMEOUT_MS;
-  const pace = { firstTokenBy: Date.now() + firstTokenMs };
+  const pace: StreamPace = { firstTokenBy: Date.now() + firstTokenMs };
   const res = await postStream(
     opt.host,
     '/v1/chat/completions',
@@ -121,6 +151,14 @@ export async function* chatStream(
     firstTokenMs,
   );
   if (!res.body) throw new ModelError('The model server returned no streaming body.');
+  if (ignoredStream(res.headers.get('content-type'))) {
+    let body = '';
+    for await (const line of readLines(res.body, signal, pace)) {
+      body += `${line}\n`;
+      if (body.length > 65_536) break;
+    }
+    throw nonStreamError(body.trim());
+  }
 
   const think = inlineThinkFilter();
   // vLLM sends the headers and a role-only delta right away and only then
@@ -130,6 +168,8 @@ export async function* chatStream(
     // SSE also knows empty lines (record separation) and comments (`: keepalive`).
     if (!trimmed || trimmed.startsWith(':')) continue;
     if (!trimmed.startsWith('data:')) continue;
+    // Only data lines count as progress for the idle limit; see `StreamPace`.
+    pace.lastDataAt = Date.now();
     const payload = trimmed.slice(5).trim();
     if (payload === '[DONE]') {
       if (!slot.reason) throw new IncompleteAnswerError('missing finish_reason');
@@ -145,13 +185,12 @@ export async function* chatStream(
     try {
       parsed = JSON.parse(payload) as StreamChunk;
     } catch {
-      throw new ModelError(`Unexpected answer from the model server: ${payload.slice(0, 200)}`);
+      // The server answered, with something unusable: not an outage.
+      throw new ModelOutputError(`Unexpected answer from the model server: ${payload.slice(0, 200)}`);
     }
-    if (parsed.error) {
-      throw new ModelError(
-        typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'unknown error'),
-      );
-    }
+    // An error event carries its own code (a 429 mid-stream is "busy", not
+    // "gone"); see `inBandStatus`.
+    if (parsed.error) throw inBandError(parsed.error, 'openai');
     // `usage` comes in its own closing piece *without* choices; `finish_reason`
     // precisely on the last piece *with* choices. Remember both, do not return:
     // only `[DONE]` closes the stream.

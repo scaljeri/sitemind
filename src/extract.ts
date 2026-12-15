@@ -32,10 +32,6 @@ const NOISE = [
 ].join(',');
 
 /**
- * Site-wide framing. Only thrown away outside `article`/`main`: a `<header>`
- * inside an article contains exactly the title and the intro.
- */
-/**
  * Site furniture that may always go, also inside `<main>`. That distinction is
  * not cosmetic: if the left-hand menu sits inside `main` — and `main` is then
  * the root — the old filter removed nothing, and every page got a chunk that
@@ -108,6 +104,8 @@ export class ExtractionError extends Error {}
 // produce many gigabytes of output via colspan. No silently truncated document.
 const MAX_TABLE_COLUMNS = 256;
 const MAX_TABLE_ROWS = 10_000;
+/** The largest `rowspan` HTML allows; see `cellSpans`. */
+const MAX_ROWSPAN = 65_534;
 const MAX_TABLE_CELLS = 100_000;
 const MAX_TABLE_CHARS = 2_000_000;
 const MAX_EXTRACTED_CHARS = 8_000_000;
@@ -193,12 +191,14 @@ export function textOf(nodes: AnyNode | readonly AnyNode[], skip?: (el: Element)
  * depth decided by the upload, that walk was quadratic — 20,000 nested `<div>`s
  * are 20,000 walks of up to 20,000 steps.
  */
-function elementsWithinPre(rootEl: AnyNode | undefined, live: readonly Element[]): Set<AnyNode> {
+function elementsWithinPre(rootEls: readonly AnyNode[], live: readonly Element[]): Set<AnyNode> {
   const within = new Set<AnyNode>();
-  // A `<pre>` above the root puts all of it inside; only the elements of the
-  // root are ever asked about.
-  for (let n: AnyNode | null = rootEl ?? null; n; n = n.parent) {
-    if (isElement(n) && n.name === 'pre') return new Set(live);
+  // A `<pre>` above a root puts all of it inside; only the elements of the
+  // roots are ever asked about.
+  for (const rootEl of rootEls) {
+    for (let n: AnyNode | null = rootEl; n; n = n.parent) {
+      if (isElement(n) && n.name === 'pre') { for (const el of descendants(rootEl)) within.add(el); break; }
+    }
   }
   // Document order puts an outer `<pre>` first, so a nested one is already in
   // the set and is not walked a second time.
@@ -385,6 +385,30 @@ function ownRows(table: Element): Element[] {
   return rows;
 }
 
+/**
+ * `colspan` and `rowspan` as a browser reads them: the leading digits count
+ * (`"2px"` is 2), and what has none is 1. A `colspan` of 0 is 1 as well; a
+ * `rowspan` of literally 0 means "to the end of the row group", and an empty
+ * or unreadable one does not — `Number('')` is 0, and that copied the cell
+ * into every later row. A value past the row group is clamped by the caller,
+ * not refused: these used to fail the whole item ("Invalid colspan") over an
+ * attribute every browser shrugs off. The 256-column bound stays the caller's.
+ * Only a `rowspan` past the HTML maximum of 65534 is still an error — no
+ * table anyone made says that, and the item reports it instead of guessing.
+ */
+export function cellSpans(colspan: string | undefined, rowspan: string | undefined): { colSpan: number; rowSpan: number } {
+  const digits = (value: string | undefined): number => {
+    const match = /^[\t\n\f\r ]*\+?(\d+)/.exec(value ?? '');
+    return match ? Number(match[1]!.slice(0, 12)) : NaN;
+  };
+  const col = digits(colspan);
+  const row = digits(rowspan);
+  return {
+    colSpan: Number.isFinite(col) && col >= 1 ? Math.min(col, 1000) : 1,
+    rowSpan: Number.isFinite(row) ? row : 1,
+  };
+}
+
 /** Converts a <table> to Markdown so the LLM can still see the column relations. */
 function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
   const rows: string[][] = [];
@@ -413,13 +437,12 @@ function tableToMarkdown($: cheerio.CheerioAPI, table: Element): string {
     for (const cell of tr.children) {
       if (!isTag(cell, 'th') && !isTag(cell, 'td')) continue;
       while (cells[column] !== undefined) column++;
-      const span = Number($(cell).attr('colspan') ?? '1');
-      const rawRows = Number($(cell).attr('rowspan') ?? '1');
-      if (!Number.isSafeInteger(span) || span < 1 || column + span > MAX_TABLE_COLUMNS) {
-        throw new ExtractionError('Invalid colspan or table exceeds 256 columns. Split or simplify the table.');
+      const { colSpan: span, rowSpan: rawRows } = cellSpans(cell.attribs.colspan, cell.attribs.rowspan);
+      if (column + span > MAX_TABLE_COLUMNS) {
+        throw new ExtractionError('Table exceeds 256 columns. Split or simplify the table.');
       }
-      if (!Number.isSafeInteger(rawRows) || rawRows < 0 || rawRows > MAX_TABLE_ROWS) {
-        throw new ExtractionError('Invalid rowspan or table exceeds 10000 rows. Split or simplify the table.');
+      if (rawRows > MAX_ROWSPAN) {
+        throw new ExtractionError('Invalid rowspan: more than 65534. Fix or simplify the table.');
       }
       // rowspan=0 applies until the end of the row group, never across tbody/thead.
       const remaining = groupEnd.get(groups[rowIndex])! - rowIndex + 1;
@@ -528,10 +551,16 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // Every document-wide query filters this one list; see `elementsIn`.
   const all = elementsIn(documentRoot, false);
   const select = (sel: string, from: readonly Element[] = all): cheerio.Cheerio<Element> => $(from).filter(sel);
+  // Uploaded documents may be wrapped in <main>, so their base is not
+  // necessarily in the parsed head. Read it before removing metadata.
+  const declaredBase = all.find(el => el.name === 'base' && el.attribs.href !== undefined)?.attribs.href;
+  const linkBase = declaredBase ? URL.parse(declaredBase, url)?.href ?? url : url;
+  const localFragments = linkBase === url || linkBase.split('#', 1)[0] === URL.parse(url)?.href.split('#', 1)[0];
   // `head > …` as a parent test: a child combinator sends css-select's filter
   // back to a search of the whole document.
   const inHead = all.filter((el) => el.parent !== null && isElement(el.parent) && el.parent.name === 'head');
-  const language = select('html').attr('lang')?.split('-')[0] ?? null;
+  // `lang=""` is "unknown", not a language; and the tag is case-insensitive.
+  const language = select('html').attr('lang')?.split('-')[0]?.toLowerCase() || null;
   // Only what sits in `<head>`. On the upload path that is exactly the
   // declared title, because `itemAsDocument` puts nothing else there; a
   // `<title>` or `<meta property="og:title">` inside the body is content of
@@ -578,26 +607,40 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
    * removed has nothing left to find — the same answer `$(sel)` filtered on
    * membership of the root gave. The list is walked again per step because
    * each removal changes it; a walk is linear, a query per step was not.
+   *
+   * Every root, not the first: when parse5 builds a second `<body>` the
+   * fallback root is both, and the text walk below covers both. Searching only
+   * the first left the second one unfiltered — its `<nav>`, `<form>` and
+   * `<footer>` went into the chunks, its `<br>`s glued words together.
    */
-  const rootEl = root[0];
-  const live = (): Element[] => (rootEl && isConnected(rootEl, documentRoot) ? elementsIn(rootEl) : []);
+  const rootEls = root.toArray();
+  const live = (): Element[] => {
+    const out: Element[] = [];
+    const seen = new Set<Element>();
+    for (const r of rootEls) {
+      if (!isConnected(r, documentRoot)) continue;
+      for (const el of elementsIn(r)) if (!seen.has(el)) { seen.add(el); out.push(el); }
+    }
+    return out;
+  };
   const scopedFind = (sel: string): cheerio.Cheerio<Element> => select(sel, live());
+  // The root itself is never removed. It was chosen as the content even when
+  // it matches a noise or chrome selector (`<div id="content"
+  // aria-hidden="true">`, a `<header class="content">`), and the walk below
+  // covers it either way; removing it only made every later step search a
+  // detached tree, so its `<nav>`s and `<br>`s went through untouched.
+  const isRoot = new Set<AnyNode>(rootEls);
+  const removeBelowRoot = (set: cheerio.Cheerio<Element>) => set.filter((_, el) => !isRoot.has(el)).remove();
 
-  scopedFind(NOISE).remove();
-  scopedFind(CHROME_ALWAYS).remove();
+  removeBelowRoot(scopedFind(NOISE));
+  removeBelowRoot(scopedFind(CHROME_ALWAYS));
   // The root *is* the content root; only a content container below it means
   // "inside the content". See the explanation at CONTENT_CONTAINERS for why the
   // old `parents('article,main')` test was dead on the upload path.
-  if (options.stripTopLevelChrome !== false && rootEl) {
-    const inside = insideContentSet(rootEl);
-    // Only the root's own test runs over the ancestors above it, once.
-    let rootInside = false;
-    for (let n: AnyNode | null = rootEl.parent; n; n = n.parent) {
-      if (n.type === 'tag' && isContentContainer(n)) rootInside = true;
-    }
-    scopedFind(CHROME_OUTSIDE_CONTENT)
-      .filter((_, el) => !(el === rootEl ? rootInside : inside.has(el)))
-      .remove();
+  if (options.stripTopLevelChrome !== false) {
+    const inside = new Set<Element>();
+    for (const r of rootEls) for (const el of insideContentSet(r)) inside.add(el);
+    removeBelowRoot(scopedFind(CHROME_OUTSIDE_CONTENT).filter((_, el) => !inside.has(el)));
   }
 
   // Mark block boundaries as line breaks before walking. Cheerio's `.text()`
@@ -612,7 +655,7 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // block element, and `parents()` builds and sorts a Cheerio set. Together that
   // was a third of the extraction time on a 4000-row table.
   const blockCandidates = live();
-  const preformatted = elementsWithinPre(rootEl, blockCandidates);
+  const preformatted = elementsWithinPre(rootEls, blockCandidates);
   select(BLOCK_ELEMENTS, blockCandidates).each((_, el) => {
     if (!preformatted.has(el)) $(el).prepend(new Text('\n')).append(new Text('\n'));
   });
@@ -625,18 +668,17 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   // `<h1>` still wins, because then `<title>` is empty.
   // `root.find` searched every root element (see `structuredSet`); the first in
   // document order that has an `<h1>` holds the first one.
-  const roots = root.toArray();
+  const roots = rootEls;
   const firstH1 = roots.map((r) => select('h1', findable(r)).first()).find((h) => h.length) ?? root.find('h1').first();
   const title = metaTitle || headTitle || squash(textOf(firstH1.toArray())) || url;
 
-  // Keep the destination before `.text()` strips the HTML, so that the model
-  // can carry the link over. The download script already makes relative hrefs
-  // absolute; `new URL(..., url)` is a safety net here for providers that do
-  // not. Absolute URLs are left untouched in substance.
+  // Keep the destination before stripping the HTML, so that the model can
+  // carry the link over. Absolute URLs are left untouched in substance.
   //
   // Taken before the loop: a link that an earlier rewrite detached (a link
   // inside a link) no longer reaches the page, whatever the answer for it.
-  const codeOrHeading = rootEl ? belowCodeOrHeading(rootEl) : new Set<Element>();
+  const codeOrHeading = new Set<Element>();
+  for (const r of rootEls) for (const el of belowCodeOrHeading(r)) codeOrHeading.add(el);
   scopedFind('a[href]').each((_, el) => {
     const link = $(el);
     // Headings too, and not only code. The heading text is taken with
@@ -652,17 +694,21 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
     // Confluence "card" links and teaser blocks.
     const label = squash(textOf(el)).replace(/\s+/g, ' ');
     if (!label) return;
-    const rawHref = link.attr('href')!;
-    // A bare fragment link points at an anchor on the same page; for the
-    // content that adds no external destination.
-    if (rawHref.startsWith('#')) return;
+    // What a browser's URL parser drops before anything else: surrounding
+    // spaces and control characters, and every tab or line break inside.
+    const rawHref = trimUrlSpace(link.attr('href')!).replace(/[\t\n\r]/g, '');
+    if (rawHref.startsWith('#') && localFragments) return;
     let target: URL;
-    try { target = new URL(rawHref, url); } catch { return; }
+    try { target = new URL(rawHref, linkBase); } catch { return; }
     if (target.protocol !== 'http:' && target.protocol !== 'https:') return;
     // Parentheses must not close the Markdown link prematurely. Pipes
-    // must also stay part of the URL inside a table.
+    // must also stay part of the URL inside a table. Whitespace and angle
+    // brackets would break the link target across lines or into markup, so
+    // they are encoded too — `target.href` does that, but it also rewrites an
+    // absolute href in substance (case, default ports, dot segments), and
+    // that one is kept as written.
     const href = (/^[a-z][a-z\d+.-]*:/i.test(rawHref) ? rawHref : target.href)
-      .replace(/[()|]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+      .replace(/[()|<>\s]/g, (c) => (c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
     link.text(`[${label.replace(/[\\[\]]/g, '\\$&')}](${href})`);
   });
 
@@ -704,7 +750,8 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
       const level = Number(tag[1]);
       const text = squash(textOf(el));
       if (!text) continue;
-      const ownId = $el.attr('id') ?? select(HEADING_ANCHOR_SHAPED, findable(el)).first().attr('id');
+      // `||`: an empty `id=""` is no anchor, and must not hide the inner one.
+      const ownId = $el.attr('id') || select(HEADING_ANCHOR_SHAPED, findable(el)).first().attr('id');
       const next = applyHeading({ headingPath, anchor, anchorLevel }, level, text, ownId);
       anchor = next.anchor;
       anchorLevel = next.anchorLevel;
@@ -737,7 +784,8 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
     }
     // Nested lists come by as their own <li>; here only the element's own text.
     else if (tag === 'li') {
-      push(`- ${squash(textOf(el, (inner) => inner.tagName === 'ul' || inner.tagName === 'ol'))}`);
+      const own = squash(textOf(el, (inner) => inner.tagName === 'ul' || inner.tagName === 'ol'));
+      if (own) push(`- ${own}`);
       stack.push(...ownLists(el).reverse());
     } else if (atomic.has(tag)) push(textOf(el));
     else {
@@ -747,7 +795,20 @@ export function extractPage(url: string, html: string, options: ExtractOptions =
   }
   flushInline();
 
-  return { url, title, description, language, blocks: blocks.filter((b) => b.text.length > 1) };
+  return { url, title, description, language, blocks };
+}
+
+/**
+ * Without control characters and spaces at either end. A loop and not
+ * `/[\x00-\x20]+$/`: that regex is tried from every position of a run in the
+ * middle, which is quadratic, and an href is as long as the upload makes it.
+ */
+function trimUrlSpace(href: string): string {
+  let start = 0;
+  let end = href.length;
+  while (start < end && href.charCodeAt(start) <= 0x20) start++;
+  while (end > start && href.charCodeAt(end - 1) <= 0x20) end--;
+  return href.slice(start, end);
 }
 
 const STRUCTURE = new Set(['pre', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);

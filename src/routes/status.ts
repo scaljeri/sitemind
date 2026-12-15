@@ -1,47 +1,42 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { Store } from '../store.js';
 import { DEFAULT_MODE } from '../answer.js';
+import { requestRoles } from '../auth.js';
 import { modelInfo } from '../provider.js';
 import { authorized, livenessVerdict } from '../request.js';
 import type { AppContext } from './context.js';
 
 /** Config, statistics, status and the manual reconnect: the site's own reads. */
 export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
-  const { cfg, store, searchWorker, connection } = ctx;
+  const { cfg, store, searchWorker, connection, authEnabled, sourceRoles } = ctx;
+
+  const scoped = (req: object) => {
+    const roles = requestRoles(req);
+    return roles ? store.visibleStats({ roles, overrides: sourceRoles }) : null;
+  };
+  const visibleIndex = (req: object) => scoped(req)?.index ?? store.stats();
+
   return async (app) => {
-    app.get('/api/config', async () => ({
+    app.get('/api/config', async (req) => ({
       title: cfg.title,
       subtitle: cfg.subtitle,
-      // From the config, so including a source that has nothing in it yet. If
+      // From declarations, including empty config and API sources. If
       // this list came from `pages`, exactly the source you push to first would be
       // missing — and then you could not choose it in the UI either.
-      sources: store.stats().sources,
+      sources: visibleIndex(req).sources,
       // The UI may show that searching happens without vectors; otherwise a thin
       // answer looks like a model problem while it is the search half that is missing.
       ...modelInfo(cfg),
       defaultMode: DEFAULT_MODE,
+      authEnabled,
     }));
 
-    /**
-     * What is in the index, per source. Its own endpoint and not an extension of
-     * `/api/status`: that one is polled every 15 seconds and this count runs over
-     * the chunks. Someone who opens the page pays for that; an open tab does not.
-     */
-    /**
-     * On the main-thread store, not via the search worker.
-     *
-     * That worker handles messages strictly serially, and `detailedStats()` is a
-     * LEFT JOIN with GROUP BY over all chunks — hundreds of milliseconds on
-     * 800,000 rows. While it ran, *every* question stood still, and with enough
-     * concurrent stats requests questions got starved. The reason to do it in the
-     * worker (one connection per database) did not apply: `app.ts` has its own
-     * store.
-     *
-     * Plus a short cache: the numbers only move on an upload, and an open stats
-     * page with refresh should not cost a scan every time.
-     */
+    // The global report may be briefly stale. A scoped report instead uses
+    // the store's snapshot-keyed counts so a registration change wins at once.
     let statsCache: { at: number; value: Awaited<ReturnType<Store['detailedStats']>> } | null = null;
-    app.get('/api/stats', async () => {
+    app.get('/api/stats', async (req) => {
+      const visible = scoped(req);
+      if (visible) return { ...visible, ...modelInfo(cfg) };
       if (!statsCache || Date.now() - statsCache.at > 5_000) {
         statsCache = { at: Date.now(), value: store.detailedStats() };
       }
@@ -52,8 +47,8 @@ export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
       };
     });
 
-    app.get('/api/status', async () => ({
-      index: store.stats(),
+    app.get('/api/status', async (req) => ({
+      index: visibleIndex(req),
       ollama: connection.status,
       // Search can be broken while the index and the model are fine: the worker
       // runs separately and can OOM. Without this field the status bar stayed
@@ -71,7 +66,12 @@ export function statusRoutes(ctx: AppContext): FastifyPluginAsync {
      * brings them back. Never for the model server; see `livenessVerdict`.
      */
     app.get('/api/health', async (_req, reply) => {
-      const { live, reasons } = livenessVerdict(searchWorker.health(), store.writerHealth());
+      // Fixed reasons only: this path is public even behind the Keycloak login
+      // (`isPublicPath`), and `writer.stopped` carries the writer's crash text —
+      // a SQLite message with paths in it. The details stay in `/api/status`,
+      // which the login does cover, and in the log.
+      const { ok } = store.writerHealth();
+      const { live, reasons } = livenessVerdict(searchWorker.health(), { ok, stopped: null });
       return reply.code(live ? 200 : 503).send({ ok: live, reasons });
     });
 

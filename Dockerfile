@@ -52,7 +52,19 @@
 FROM node:26-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN --mount=type=secret,id=npm_ca \
+    if [ -f /run/secrets/npm_ca ]; then \
+      NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca npm ci; \
+    else \
+      npm ci; \
+    fi
+# pdfjs-dist and mammoth only serve scripts/upload-folder.js, which reads local
+# files on your own machine and has no use inside a container. Together with
+# their native canvas binding they were ~70 MB of the image. `--no-save` leaves
+# package.json and the lock as they are; `--offline` because nothing is added.
+# Not `--omit=optional`: esbuild (under tsx) ships its binary as an optional
+# dependency, and without it the app does not start.
+RUN npm uninstall --no-save --offline --ignore-scripts --no-audit --no-fund pdfjs-dist mammoth
 
 # ---- 2. the runtime image ----
 FROM node:26-slim AS runtime
@@ -70,7 +82,6 @@ COPY src ./src
 # second image.
 COPY scripts ./scripts
 COPY public ./public
-COPY skills ./skills
 COPY sitemind.config.json ./
 
 # Empty, and owned by the sitemind user. Mount your volume over it; without a

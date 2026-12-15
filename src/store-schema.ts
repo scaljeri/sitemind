@@ -13,8 +13,14 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS api_sources (
+  id    TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  url   TEXT,
+  roles TEXT
+);
 CREATE TABLE IF NOT EXISTS pages (
-  id          INTEGER PRIMARY KEY,
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
   url         TEXT NOT NULL,
   source      TEXT NOT NULL,
   title       TEXT NOT NULL,
@@ -82,7 +88,7 @@ CREATE INDEX IF NOT EXISTS vector_changes_revision_idx ON vector_changes(revisio
  * keyword-index checks run on every open regardless: they are cheap, and the
  * keyword index depends on the SQLite build, not on the file.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 4;
 
 /**
  * May `migrateSchema` skip its checks?
@@ -158,6 +164,12 @@ export interface SchemaHost {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
   deletePage(id: number): void;
+  /**
+   * "This commit was ours, and no vector moved." A migration that commits
+   * without it looks like a foreign writer to a search worker whose cache is
+   * already warm, and that resets the whole cache.
+   */
+  bumpRevision(): void;
   /** After DDL replaced a table, cached statements on it are stale. */
   clearStatements(): void;
 }
@@ -238,6 +250,10 @@ export function migrateSchema(host: SchemaHost, abs: string): void {
   if (!has('external_id')) {
     db.exec('ALTER TABLE pages ADD COLUMN external_id TEXT');
   }
+  const sourceColumns = host.prepare('PRAGMA table_info(api_sources)').all() as { name: string }[];
+  if (!sourceColumns.some((c) => c.name === 'roles')) {
+    db.exec('ALTER TABLE api_sources ADD COLUMN roles TEXT');
+  }
   migratePageIdentity(host);
   dedupeIdentities(host);
   // Unique per source, not globally: "PROJ-123" in Jira and "PROJ-123" in a
@@ -298,7 +314,7 @@ export function openKeywordIndex(host: SchemaHost): boolean {
     return false;
   }
   migrateFtsSchema(host, fts);
-  repairFtsIfStale(host);
+  repairFtsIfStale(host, fts.contentless);
   // Temporary, so per connection: it writes nothing to the database file,
   // and the search worker — which runs the keyword queries — may create it
   // too. Created here and not on first use, because DDL inside the read
@@ -323,6 +339,7 @@ function migrateFtsSchema(host: SchemaHost, fts: { sql: string; contentless: boo
     // An explicit mark rather than relying on the count difference: the
     // rebuild in `repairFtsIfStale` must happen even on an empty index.
     host.setMeta('ftsDirty', '1');
+    host.bumpRevision();
   });
   host.clearStatements();
 }
@@ -362,29 +379,43 @@ function dedupeIdentities(host: SchemaHost): void {
   );
 }
 
-/** SQLite cannot drop the old UNIQUE(url) without rebuilding the table. */
-function migratePageIdentity(host: SchemaHost): void {
-  const { db } = host;
+function needsPageIdentityMigration(host: SchemaHost): boolean {
+  const { sql } = host.prepare("SELECT sql FROM sqlite_schema WHERE name='pages' AND type='table'").get() as { sql: string };
+  if (!/\bAUTOINCREMENT\b/i.test(sql)) return true;
   const indexes = host.prepare('PRAGMA index_list(pages)').all() as { name: string; unique: number }[];
-  const globalUrl = indexes.some((index) => {
+  return indexes.some((index) => {
     if (!index.unique) return false;
     const columns = host.prepare('SELECT name FROM pragma_index_info(?)').all(index.name) as { name: string }[];
     return columns.length === 1 && columns[0]?.name === 'url';
   });
-  if (!globalUrl) return;
+}
+
+/** Both removing UNIQUE(url) and adding AUTOINCREMENT require a table rebuild. */
+function migratePageIdentity(host: SchemaHost): void {
+  if (!needsPageIdentityMigration(host)) return;
+  const { db } = host;
   db.exec('PRAGMA foreign_keys = OFF');
   try {
     host.transaction(() => {
+      if (!needsPageIdentityMigration(host)) return;
       const definition = SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS pages ('), SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS chunks ('));
       db.exec(definition.replace('IF NOT EXISTS pages', 'pages_new'));
       db.exec(`INSERT INTO pages_new(id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model)
         SELECT id,url,source,title,description,language,fetched_at,source_updated,content_hash,input_hash,external_id,embed_model FROM pages;
         DROP TABLE pages;
         ALTER TABLE pages_new RENAME TO pages;`);
+      // Copying the live ids seeds the sequence. Keep deleted handles from
+      // change markers too; the revision also counts inserts whose markers were pruned.
+      db.exec(`UPDATE sqlite_sequence SET seq = max(seq,
+        coalesce((SELECT max(page_id) FROM vector_changes), 0),
+        coalesce((SELECT cast(value AS INTEGER) FROM meta WHERE key = 'vectorRevision'), 0))
+        WHERE name = 'pages'`);
       db.exec(SCHEMA);
       if (host.prepare('PRAGMA foreign_key_check').all().length) {
         throw new Error('Page identity migration broke a reference; changes rolled back.');
       }
+      // Page ids, chunks and vectors are kept as they were.
+      host.bumpRevision();
     });
   } finally {
     db.exec('PRAGMA foreign_keys = ON');
@@ -397,7 +428,7 @@ function migratePageIdentity(host: SchemaHost): void {
  * between Node builds would then permanently get half search results, without
  * anything reporting it. If they diverge: rebuild.
  */
-function repairFtsIfStale(host: SchemaHost): void {
+function repairFtsIfStale(host: SchemaHost, contentless: boolean): void {
   // Two signals, because they cover different cases. The marker catches our
   // own writes on a Node without FTS5: those leave the count the same but
   // produce dead rowids, and a count does not see that. The count catches
@@ -437,9 +468,14 @@ function repairFtsIfStale(host: SchemaHost): void {
     // full rebuild on the basis of a difference that no longer exists.
     const { chunks, indexed } = count();
     host.setMeta('ftsDirty', '0');
+    // Every path through here commits, and only keyword rows change.
+    host.bumpRevision();
     if (!needsFtsRebuild(dirty, chunks, indexed)) return;
 
-    host.db.exec('DELETE FROM chunks_fts');
+    // On a contentless table a plain DELETE removes row by row, each one
+    // read back out of the index to know what to remove; 'delete-all' drops
+    // the index in one step. A table with content does not accept it.
+    host.db.exec(contentless ? "INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')" : 'DELETE FROM chunks_fts');
     host.db.exec(
       `INSERT INTO chunks_fts(rowid, text, heading, title)
        SELECT c.id, c.text, c.heading, p.title

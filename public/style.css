@@ -591,6 +591,23 @@ body[data-busy='true'] .answer:empty::after {
 }
 @media (prefers-color-scheme: dark) { .error { color: #ff9ea1; } }
 
+/* An answer that a source change cut off: says so, and offers to ask again.
+   On top of the panel, because a cut-off page may be long — or empty. */
+.notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  border-radius: 11px;
+  padding: 12px 14px;
+  margin: 0 0 18px;
+  font-size: 14px;
+}
+.notice > span { flex: 1 1 260px; }
+.page > .notice { max-width: 720px; margin-left: auto; margin-right: auto; }
+
 /* ---------- offline notice ---------- */
 
 .offline {
@@ -617,6 +634,10 @@ body[data-busy='true'] .answer:empty::after {
   .topbar { flex-wrap: wrap; }
   .topbar-status { order: 3; margin-left: 0; }
   .search--bar { max-width: none; }
+  /* The picker can wrap to either edge. Anchor its menu to the sticky header
+     instead of opening leftward from a button that might be on the left. */
+  .sourcepick { position: static; }
+  .sourcepick-menu { inset: 100% 12px auto; min-width: 0; margin-inline: auto; }
 }
 
 /* ---------- reduced motion ---------- */

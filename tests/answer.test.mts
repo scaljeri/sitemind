@@ -8,7 +8,7 @@ import { Store } from '../src/store.js';
 import { search, buildCitations, type Hit } from '../src/search.js';
 import { buildPrompt } from '../src/answer.js';
 import { LANGUAGES } from '../public/i18n.js';
-import { emptyAnswer, isAnswerLanguage } from '../src/answer.js';
+import { emptyAnswer, isAnswerLanguage, tokenCost, truncateToBudget } from '../src/answer.js';
 import { checkedTest, baseConfig } from './helpers.mjs';
 
 test('Answer context — scores, fences, recency, provenance, budget', async (t) => {
@@ -234,4 +234,66 @@ checkedTest('Language of the answer', async (check) => {
     emptyAnswer('page', 'es').includes('No se ha encontrado nada'),
     emptyAnswer('page', 'es'),
   );
+});
+
+test('The context budget counts the system prompt, question and metadata with tokenCost', async () => {
+  // Only the chunk text went through `tokenCost`; the system prompt, the
+  // question and each passage's metadata block counted as raw bytes. A Jira
+  // URL makes the metadata dense (301 bytes, ~520 needed), and that is paid
+  // once per passage — so the prompt overran the window it was sized for.
+  const cfg = await baseConfig();
+  const config = { ...cfg, chat: { ...cfg.chat, numCtx: 8192, maxTokens: 1000 } };
+  const jira = (n: number) =>
+    `https://jira.example.test/browse/PROJ-${n}?focusedCommentId=${88_530 + n}&page=com.atlassian.jira.plugin.system.issuetabpanels%3Acomment-tabpanel#comment-${88_530 + n}`;
+  const hits = Array.from({ length: 80 }, (_, i) => ({
+    id: i + 1, pageId: i + 1, url: jira(i), anchorUrl: jira(i), pageTitle: `PROJ-${i} [build] {ci}/{cd}`,
+    heading: `Comment — #${i}`, text: `Restart the runner ${i}.`, source: 'x', sourceTitle: 'Jira (PROJ)',
+    sourceUpdated: null, score: 1 / (i + 1), from: { keyword: i + 1, vector: null },
+  })) as unknown as Hit[];
+  const question = 'PROJ-1234: {ci}/{cd} — "runner" [restart]? (#88530, #88531, #88532)';
+  for (const mode of ['refs', 'page'] as const) {
+    const { messages, used } = await buildPrompt(question, hits, config, mode);
+    assert(used.length > 0 && used.length < hits.length, `${used.length} passages`);
+    const cost = messages.reduce((sum, message) => sum + tokenCost(message.content), 0);
+    const budget = (config.chat.numCtx - config.chat.maxTokens) * 3;
+    assert(cost + 128 * 3 <= budget, `${mode}: ${cost + 128 * 3} > ${budget}`);
+  }
+});
+
+test('"Nothing found" follows the configured answer language without ?lang=', () => {
+  // It was always English then, while every real answer followed
+  // `answerLanguage`.
+  assert(emptyAnswer('refs', undefined, 'German').startsWith('Dazu finde ich'));
+  assert(emptyAnswer('refs', undefined, 'nl').startsWith('Ik vind hier niets'));
+  assert.equal(emptyAnswer('refs', undefined, 'auto'), emptyAnswer('refs', 'en'));
+  assert.equal(emptyAnswer('refs', undefined, 'Klingon'), emptyAnswer('refs', 'en'));
+  // The visitor's choice still weighs more heavily than the config.
+  assert(emptyAnswer('refs', 'fr', 'German').startsWith('Je ne trouve rien'));
+});
+
+test('truncateToBudget finds the exact longest fitting prefix in one pass', () => {
+  const samples = [
+    'Plain prose with words and spaces.',
+    'PROJ-1234: {ci}/{cd} — "runner" [restart]? (#88530, #88531)',
+    'Emoji 🚀🔥 and accented café résumé — 日本語 12345!',
+    ':::::!!!!!1234567890aaaaa',
+  ];
+  for (const sample of samples) {
+    const chars = [...sample];
+    for (const budget of [0, 1, 2, 5, 12, 25, 60, tokenCost(sample), tokenCost(sample) + 10]) {
+      const actual = truncateToBudget(sample, budget);
+      let expected = '';
+      for (let i = chars.length; i >= 0; i--) {
+        const prefix = chars.slice(0, i).join('');
+        if (tokenCost(prefix) <= budget) { expected = prefix; break; }
+      }
+      assert.equal(actual, expected, `budget=${budget} for ${JSON.stringify(sample)}`);
+    }
+  }
+  // Must stay fast on large chunks without allocating a code-point array per step.
+  const huge = 'a{b}12🚀 '.repeat(20_000);
+  const started = performance.now();
+  const cut = truncateToBudget(huge, 4000);
+  assert(performance.now() - started < 500, 'truncateToBudget took too long');
+  assert(tokenCost(cut) <= 4000 && cut.length > 0);
 });

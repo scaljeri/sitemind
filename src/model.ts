@@ -1,3 +1,4 @@
+import { fetch as undiciFetch, getGlobalDispatcher } from 'undici';
 import { describeFetchError } from './neterror.js';
 
 /**
@@ -68,19 +69,72 @@ export class ModelError extends Error {
    */
   readonly status: number | null;
   /**
-   * Our own clock ran out, as opposed to a refused connection. A timeout on a
+   * A deadline ran out, as opposed to a refused connection. A timeout on a
    * chat stream while the server still answers is a slow model (CPU, long
    * prompt), not an outage; `outageVerdict` in request.ts decides on this, so it
    * must not disappear into the generic `status === null`.
    */
   readonly timedOut: boolean;
+  /**
+   * What the server itself said, unwrapped and without our own framing. The
+   * message carries the host (`http://ai-system:8000/v1/… gave HTTP 400: …`),
+   * so a pattern matched against the message also matched the address: every
+   * 400 from a host with "system" in its name looked like a template that
+   * refuses the system role. Match server wording against this field only.
+   */
+  readonly detail: string | undefined;
+  /**
+   * Which kind of call failed, where the request knew it. A timed-out embed
+   * request must be checked against the embed host, not the chat host; see
+   * `ModelConnection.noteFailure`.
+   */
+  readonly call: CallKind | undefined;
 
-  constructor(message: string, readonly hint?: string, status: number | null = null, timedOut = false) {
+  constructor(
+    message: string,
+    readonly hint?: string,
+    status: number | null = null,
+    timedOut = false,
+    extra: { detail?: string; call?: CallKind } = {},
+  ) {
     super(message);
     this.name = 'ModelError';
     this.status = status;
     this.timedOut = timedOut;
+    this.detail = extra.detail;
+    this.call = extra.call;
   }
+}
+
+/**
+ * The status of an error a server reported *inside* a 200 response — an SSE
+ * `error` event, an Ollama `{"error": …}` line, a 200 JSON error body. vLLM and
+ * llama.cpp put the HTTP-like code in `error.code` (sometimes `status`), and
+ * that code decides retry and outage: a 429 mid-stream used to become a
+ * status-`null` error, the shape of a refused connection, and put the app
+ * offline for everybody. Without a usable code it is a server-side failure
+ * (500): the server is there, it just could not finish.
+ */
+export function inBandStatus(error: unknown): number {
+  if (error && typeof error === 'object') {
+    for (const key of ['code', 'status'] as const) {
+      const raw = (error as Record<string, unknown>)[key];
+      const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d{3}$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isInteger(n) && n >= 400 && n <= 599) return n;
+    }
+  }
+  return 500;
+}
+
+/** The `ModelError` for an error a server reported inside a 200 response; see `inBandStatus`. */
+export function inBandError(error: unknown, protocol: Protocol, call: CallKind = 'chat'): ModelError {
+  const text = typeof error === 'string'
+    ? error
+    : (error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : JSON.stringify(error)) || 'unknown error';
+  const status = inBandStatus(error);
+  return new ModelError(text, hintForStatus(status, protocol, call), status, false, { detail: text, call });
 }
 
 /**
@@ -98,6 +152,19 @@ export class ModelOutputError extends ModelError {
   constructor(message: string, hint?: string) {
     super(message, hint, null);
     this.name = 'ModelOutputError';
+  }
+}
+
+/**
+ * A failure on our side of the wire: the server answered, but its answer was
+ * lost here (an extraction worker that died while parsing it). Status `null`,
+ * so the batcher retries it like a dropped connection — but it says nothing
+ * about the model server, so it never counts as an outage.
+ */
+export class LocalModelError extends ModelError {
+  constructor(message: string) {
+    super(message, undefined, null);
+    this.name = 'LocalModelError';
   }
 }
 
@@ -238,6 +305,14 @@ function isClientAbort(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
+function isTimeout(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const cause = err.cause instanceof Error ? err.cause : err;
+  const code = (cause as NodeJS.ErrnoException).code;
+  return err.name === 'TimeoutError' || code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT' || code === 'UND_ERR_CONNECT_TIMEOUT';
+}
+
 /** A connection, deadline or JSON body can fail after the HTTP headers too. */
 export async function readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
   try {
@@ -245,7 +320,7 @@ export async function readJson(response: Response, signal?: AbortSignal): Promis
     return await response.json();
   } catch (err) {
     if (isClientAbort(signal)) throw signal!.reason;
-    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`);
+    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`, undefined, null, isTimeout(err));
   }
 }
 
@@ -300,7 +375,7 @@ function embedInputHint(status: number, protocol: Protocol): string {
 }
 
 const OLLAMA_NOT_STARTED =
-  'Start the server with `ollama serve` (see OLLAMA.md) and try again.';
+  'Start the server with `ollama serve` and try again.';
 
 /** The hint for "nothing was listening": only with Ollama is starting it the next step. */
 export function unreachableHint(protocol: Protocol | null): string {
@@ -333,23 +408,33 @@ async function open(
   const deadline = withDeadline(signal, timeoutMs, turn);
   let res: Response;
   try {
-    res = await fetch(new URL(path, host), {
+    const url = new URL(path, host);
+    const init = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
       signal: deadline.signal,
-    });
+    };
+    // Keep the existing pool, but don't let Undici's 300 s ceilings preempt
+    // either phase of readLines (first token, then idle time between tokens).
+    res = call === 'chat' ? await undiciFetch(url, {
+      ...init,
+      dispatcher: getGlobalDispatcher().compose(dispatch => (opts, handler) =>
+        dispatch({ ...opts, headersTimeout: timeoutMs, bodyTimeout: Math.max(timeoutMs, IDLE_TIMEOUT_MS) }, handler)),
+    }) : await fetch(url, init);
   } catch (err) {
     deadline.detach();
     // An aborted request is not a model outage — the visitor clicked away.
     // Wrapping it as a ModelError would mark the whole app as "offline".
     if (isClientAbort(signal)) throw err;
-    if ((err as Error).name === 'TimeoutError') {
+    if (isTimeout(err)) {
       throw new ModelError(
-        `${host} did not answer within ${timeoutMs / 1000}s on ${path}.`,
+        deadline.signal.aborted ? `${host} did not answer within ${timeoutMs / 1000}s on ${path}.` :
+          `Timed out waiting for ${host}${path}: ${describeFetchError(err as Error)}`,
         'Is the model still loading, or is the machine swapping? Look in the server log.',
         null,
         true,
+        { call },
       );
     }
     // `fetch failed` on its own says nothing: DNS, TLS and a closed port look
@@ -357,6 +442,9 @@ async function open(
     throw new ModelError(
       `Cannot reach the model server at ${host}: ${describeFetchError(err as Error)}`,
       unreachableHint(protocol),
+      null,
+      false,
+      { call },
     );
   }
   if (!res.ok) {
@@ -373,10 +461,13 @@ async function open(
       detail = `Could not read the error response: ${describeFetchError(err as Error)}`;
     }
     deadline.detach();
+    const said = unwrapError(detail).slice(0, 400);
     throw new ModelError(
-      `${host}${path} gave HTTP ${res.status}: ${unwrapError(detail).slice(0, 400)}`,
+      `${host}${path} gave HTTP ${res.status}: ${said}`,
       hintForStatus(res.status, protocol, call),
       res.status,
+      false,
+      { detail: said, call },
     );
   }
   return { res, deadline };
@@ -416,7 +507,7 @@ export async function postJson(
   } catch (err) {
     if (deadline.signal.aborted && !isClientAbort(signal)) {
       throw new ModelError(`${host} did not finish its answer within ${timeoutMs / 1000}s on ${path}.`,
-        'Is the machine swapping? Look in the server log.', null, true);
+        'Is the machine swapping? Look in the server log.', null, true, { call });
     }
     throw err;
   } finally {
@@ -424,26 +515,50 @@ export async function postJson(
   }
 }
 
+/** Default byte cap on a buffered embed response, to bound memory on a broken peer. */
+export const MAX_EMBED_RESPONSE_BYTES = 64 * 1024 * 1024;
+/** Default character cap on a single SSE/NDJSON stream line. */
+export const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
+
 /** `postJson` without the parse: the raw body, for `embed-parse.ts`. */
 export async function postBytes(
   host: string,
   path: string,
   body: unknown,
   protocol: Protocol,
-  opts: { signal?: AbortSignal; timeoutMs?: number; call?: CallKind; turn?: LineTurn } = {},
+  opts: { signal?: AbortSignal; timeoutMs?: number; call?: CallKind; turn?: LineTurn; maxBytes?: number } = {},
 ): Promise<Uint8Array> {
-  const { signal, timeoutMs = REQUEST_TIMEOUT_MS, call = 'embed', turn } = opts;
+  const { signal, timeoutMs = REQUEST_TIMEOUT_MS, call = 'embed', turn, maxBytes = MAX_EMBED_RESPONSE_BYTES } = opts;
   const { res, deadline } = await open(host, path, body, protocol, { signal, timeoutMs, call, turn });
+  const reader = res.body?.getReader();
   try {
     signal?.throwIfAborted();
-    return new Uint8Array(await res.arrayBuffer());
+    if (!reader) return new Uint8Array(0);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ModelOutputError(`The model response on ${path} exceeded ${maxBytes} bytes.`);
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
   } catch (err) {
+    await reader?.cancel().catch(() => {});
+    if (err instanceof ModelError) throw err;
     if (isClientAbort(signal)) throw signal!.reason;
     if (deadline.signal.aborted) {
       throw new ModelError(`${host} did not finish its answer within ${timeoutMs / 1000}s on ${path}.`,
-        'Is the machine swapping? Look in the server log.', null, true);
+        'Is the machine swapping? Look in the server log.', null, true, { call });
     }
-    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`);
+    throw new ModelError(`Could not read the model response: ${describeFetchError(err as Error)}`, undefined, null, isTimeout(err), { call });
   } finally {
     deadline.detach();
   }
@@ -479,6 +594,9 @@ export async function get(
   try {
     const res = await fetch(new URL(path, host), { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) {
+      // Nobody reads this body; left unread it kept the connection out of the
+      // pool until the garbage collector got to it.
+      await res.body?.cancel().catch(() => {});
       throw new ModelError(
         `${host}${path} gave HTTP ${res.status}`,
         protocol ? hintForStatus(res.status, protocol) : undefined,
@@ -488,6 +606,16 @@ export async function get(
     return res;
   } catch (err) {
     if (err instanceof ModelError) throw err;
+    // Our own clock, not a refused connection: `outageVerdict` treats the two
+    // differently, so the flag must not get lost here.
+    if (isTimeout(err)) {
+      throw new ModelError(
+        `Timed out waiting for ${host}${path}: ${describeFetchError(err as Error)}`,
+        'Is the model server overloaded, or is the machine swapping? Look in the server log.',
+        null,
+        true,
+      );
+    }
     throw new ModelError(
       `Cannot reach the model server at ${host}: ${describeFetchError(err as Error)}`,
       unreachableHint(protocol),
@@ -581,12 +709,24 @@ export function splitLines(buffer: string): { lines: string[]; rest: string } {
  * arrived" is not enough: vLLM sends its headers and a role-only delta at once
  * and only then evaluates the prompt, and an SSE keepalive is a line too.
  */
-export interface StreamPace { firstTokenBy: number }
+export interface StreamPace {
+  firstTokenBy: number;
+  /**
+   * When the parser last saw a data line. After the first token the idle limit
+   * runs from here and not from the last network read: an SSE `: keepalive`
+   * comment is a read too, and a server that sent only keepalives after its
+   * first token restarted the clock forever and never timed out.
+   */
+  lastDataAt?: number;
+}
 
 /** How long the next read may take; see `StreamPace`. */
 export function readTimeout(pace: StreamPace | undefined, now: number): { ms: number; firstToken: boolean } {
   if (pace && pace.firstTokenBy > 0) {
     return { ms: Math.max(1, pace.firstTokenBy - now), firstToken: true };
+  }
+  if (pace?.lastDataAt !== undefined) {
+    return { ms: Math.max(1, pace.lastDataAt + IDLE_TIMEOUT_MS - now), firstToken: false };
   }
   return { ms: IDLE_TIMEOUT_MS, firstToken: false };
 }
@@ -595,6 +735,7 @@ export async function* readLines(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal | undefined,
   pace?: StreamPace,
+  maxLineChars = MAX_STREAM_LINE_CHARS,
 ): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -618,7 +759,7 @@ export async function* readLines(
                     true,
                   )
                   : new ModelError(
-                    `The model server sent nothing for ${IDLE_TIMEOUT_MS / 1000}s; the answer was cut off.`,
+                    `The model server sent no answer for ${IDLE_TIMEOUT_MS / 1000}s; the answer was cut off.`,
                     'Is the model still running? Look in the server log.',
                     null,
                     true,
@@ -642,19 +783,30 @@ export async function* readLines(
         // Only an abort by the visitor may pass through unchanged; everything
         // else is an outage and must be recognizable as such.
         if (err instanceof ModelError || isClientAbort(signal)) throw err;
-        throw new ModelError(`The stream from the model server broke off: ${describeFetchError(err as Error)}`);
+        throw new ModelError(`The stream from the model server broke off: ${describeFetchError(err as Error)}`, undefined, null, isTimeout(err));
       }
       const { done, value } = piece;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const { lines, rest } = splitLines(buffer);
+      if (rest.length > maxLineChars) {
+        throw new ModelOutputError(`A line in the model stream exceeded ${maxLineChars} characters.`);
+      }
       buffer = rest;
-      for (const line of lines) yield line;
+      for (const line of lines) {
+        if (line.length > maxLineChars) {
+          throw new ModelOutputError(`A line in the model stream exceeded ${maxLineChars} characters.`);
+        }
+        yield line;
+      }
     }
     // If the stream ends without a closing newline, the last line is still in
     // the buffer; the decoder's flush pulls a half multibyte character out of
     // it.
     const tail = buffer + decoder.decode();
+    if (tail.length > maxLineChars) {
+      throw new ModelOutputError(`A line in the model stream exceeded ${maxLineChars} characters.`);
+    }
     if (tail.trim()) yield tail;
   } finally {
     // On an early return (client gone) or a throw as well: without cancel the

@@ -166,6 +166,8 @@ export class VectorArena {
   private slots: ArenaSlot[] = [];
   private top = SCRATCH;
   private freed = 0;
+  /** An `alloc` hit the limit while dead slots were waiting; see `compactIfWorthIt`. */
+  private starved = false;
   private readonly limit: number;
 
   constructor(mod: WasmModule, maxBytes: number) {
@@ -184,8 +186,14 @@ export class VectorArena {
   /** A slot of `bytes`, or `null` when it does not fit within the budget. */
   alloc(bytes: number): ArenaSlot | null {
     // Keep every slot 16-byte aligned; the loads only hint at 4, but it is free.
-    const size = (bytes + 15) & ~15;
-    if (size <= 0 || this.top + size > this.limit) return null;
+    // Arithmetic and not `& ~15`: the bit operators wrap at 32 bits, and a
+    // request of 2^32 + 8 became a 16-byte slot.
+    if (!(bytes > 0) || bytes > this.limit) return null;
+    const size = Math.ceil(bytes / 16) * 16;
+    if (this.top + size > this.limit) {
+      if (this.freed > 0) this.starved = true;
+      return null;
+    }
     const need = this.top + size - this.memory.buffer.byteLength;
     if (need > 0) {
       // Geometric growth: one page at a time made a cold load call grow() for
@@ -224,15 +232,19 @@ export class VectorArena {
     this.slots = [];
     this.top = SCRATCH;
     this.freed = 0;
+    this.starved = false;
   }
 
   /**
    * Slide live slots down over the dead ones, once a quarter of the used space
    * is dead. Compacting on every invalidation would be a memmove of the whole
-   * cache per upload; waiting for a quarter keeps it amortised.
+   * cache per upload; waiting for a quarter keeps it amortised. Also when an
+   * `alloc` was refused for want of room that dead slots hold: below a
+   * quarter, that page could otherwise never be cached in the arena.
    */
   compactIfWorthIt(): boolean {
-    if (this.freed === 0 || this.freed * 4 < this.top - SCRATCH) return false;
+    if (this.freed === 0 || (!this.starved && this.freed * 4 < this.top - SCRATCH)) return false;
+    this.starved = false;
     const bytes = new Uint8Array(this.memory.buffer);
     let cursor = SCRATCH;
     const live: ArenaSlot[] = [];

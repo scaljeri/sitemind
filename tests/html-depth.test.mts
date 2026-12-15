@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as cheerio from 'cheerio';
-import { flattenDeepNesting, modelDepth, KEEP_DEPTH, TRIGGER_DEPTH } from '../src/html-depth.js';
+import { flattenDeepNesting, modelDepth, reconstructionBudget, KEEP_DEPTH, TRIGGER_DEPTH } from '../src/html-depth.js';
 
 /** The deepest element in the document parse5 builds. */
 function domDepth(html: string): number {
@@ -190,5 +190,22 @@ test('HTML nesting depth — model and flattening', async (t) => {
     // removed, so closing many formatting elements over it stays linear.
     within(3000, () => modelDepth(`${'<b>'.repeat(n / 2)}${'<span>'.repeat(n / 4)}<div>${'</b>'.repeat(n / 2)}`));
     within(3000, () => modelDepth(`<b>${'<span>'.repeat(3)}<div>x</b>`.repeat(n / 4)));
+  });
+  await t.test('Formatting parse5 would reconstruct past the budget is taken out', () => {
+    // Unique attributes defeat parse5's limit of three equal entries, so every
+    // later `<p>` reopened all 900 `<b>`s: a 14 KB body built half a million
+    // elements, 2.7 s and 1.3 GB. The nesting never neared the trigger.
+    const html = `<p>${numbered(900, (i) => `<b id=${i}>`)}a</p>${numbered(600, (i) => `<p>w${i}</p>`)}`;
+    const starts = (html.match(/<[a-z]/g) ?? []).length;
+    let out = '';
+    within(3000, () => { out = flattenDeepNesting(html); cheerio.load(out); });
+    const $ = cheerio.load(out);
+    assert($('*').length <= starts + reconstructionBudget(starts), `${$('*').length} elements`);
+    assert.deepEqual(words(out), words(`<body>${numbered(600, (i) => `w${i} `)}`));
+    // Three equal entries are all parse5 keeps, so this stays as it was.
+    const noah = `${'<b><i><u>'.repeat(5)}${numbered(3000, (i) => `<p>w${i}`)}`;
+    assert.equal(flattenDeepNesting(noah), noah);
+    const normal = `<main><b>${numbered(2000, (i) => `<p>w${i} <a href="/x${i}">l</a>`)}</main>`;
+    assert.equal(flattenDeepNesting(normal), normal);
   });
 });

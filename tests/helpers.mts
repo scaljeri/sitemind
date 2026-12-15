@@ -7,6 +7,7 @@
  * it. The databases deliberately stay per test: test data belongs in tmp and
  * belongs apart. Only the tooling around it is shared.
  */
+import '../scripts/isolate-fixture-env.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';

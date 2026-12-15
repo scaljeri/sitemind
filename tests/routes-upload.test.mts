@@ -17,8 +17,9 @@ import { Store } from '../src/store.js';
 import { DatabaseSync } from 'node:sqlite';
 import { readItems, inputHash } from '../src/upload.js';
 import { normalizeItemId } from '../src/item-id.js';
-import { retryAfterSeconds, validationOutcome, wantsNdjson } from '../src/routes/upload.js';
-import { close, listen } from './helpers.mjs';
+import { busyEstimator, retryAfterSeconds, sharedRelease, validationOutcome, wantsNdjson } from '../src/routes/upload.js';
+import { close, closedPort, listen } from './helpers.mjs';
+import net from 'node:net';
 
 test('Upload route — decisions', async (t) => {
   await t.test('only an explicit application/x-ndjson gets the stream', () => {
@@ -47,6 +48,28 @@ test('Upload route — decisions', async (t) => {
     assert.equal(retryAfterSeconds(16, 4, 10 * 60_000), 120, 'capped: an average is a guess');
     assert.equal(retryAfterSeconds(16, 4, 1), 1, 'never below one second');
     assert.equal(retryAfterSeconds(16, 0, 2000), 34, 'zero slots does not divide by zero');
+  });
+
+  await t.test('Retry-After reads the queue as it is now, not its capacity', () => {
+    let queued = 16;
+    const busy = busyEstimator(() => queued, 4);
+    busy.observe(2000);
+    assert.equal(busy.retryAfter(), 10);
+    queued = 0;
+    assert.equal(busy.retryAfter(), 2, 'an empty queue was estimated as a full one');
+  });
+
+  await t.test('admitted bytes are released once every holder let go, once', () => {
+    let released = 0;
+    const admission = sharedRelease(() => { released++; });
+    const socket = admission.hold();
+    const job = admission.hold();
+    socket(); socket();
+    assert.equal(released, 0, 'released while the job still held the body');
+    job();
+    assert.equal(released, 1);
+    admission.hold()();
+    assert.equal(released, 1, 'a hold after the release charged nothing and must release nothing');
   });
 
   await t.test('upload, check and DELETE trim an id the same way', () => {
@@ -196,8 +219,81 @@ test('Upload route — over HTTP', async (t) => {
       assert.match(second.headers.get('retry-after') ?? '', /^[1-9]\d*$/);
       const body = await second.json() as { message: string; code: string };
       assert.equal(body.code, 'error.busy');
+      // Refused before the body is read: a broken body is a 429, not a 400.
+      for (const url of ['/api/upload/a', '/api/upload/a/check']) {
+        const res = await fetch(`${base}${url}`, { method: 'POST', headers, body: '{not json' });
+        assert.equal(res.status, 429, `${url}: ${await res.text()}`);
+        assert.match(res.headers.get('retry-after') ?? '', /^[1-9]\d*$/);
+      }
       release(); hold = null; started = null;
       assert.match(await first, /"type":"summary"/);
+    });
+
+    await t.test('an unknown source is a 404 before the body is parsed', async () => {
+      const res = await fetch(`${base}/api/upload/nope`, { method: 'POST', headers, body: '{not json' });
+      assert.equal(res.status, 404, await res.clone().text());
+      assert.deepEqual((await res.json() as { sources: string[] }).sources, ['a']);
+      const none = await fetch(`${base}/api/upload/nope`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(none.status, 401, 'the token is still checked first');
+    });
+
+    await t.test('/check: a model server that cannot be resolved is a 502, an explicit model name needs none', async () => {
+      await app.close();
+      const dead = `http://127.0.0.1:${await closedPort()}`;
+      ({ app } = await createApp({ ...cfg, embed: { ...cfg.embed!, host: dead, model: '' } }, 'tok'));
+      const check = (body: unknown) => app.inject({ method: 'POST', url: '/api/upload/a/check', headers, payload: JSON.stringify(body) });
+      const fingerprint = [{ id: 'c1', url: 'https://x.test/c1', hash: 'a'.repeat(64), lastUpdated: null }];
+      const res = await check(fingerprint);
+      assert.equal(res.statusCode, 502, res.body);
+      assert.notEqual(res.json().message, undefined);
+      await app.close();
+      ({ app } = await createApp({ ...cfg, embed: { ...cfg.embed!, host: dead, model: 'embed' } }, 'tok'));
+      const named = await check(fingerprint);
+      assert.equal(named.statusCode, 200, named.body);
+      assert.equal(named.json().results[0].needed, true);
+      await app.close();
+      ({ app } = await createApp(cfg, 'tok'));
+    });
+
+    await t.test('a client that hangs up keeps its bytes charged until its started items settle', async () => {
+      await app.close();
+      // Two full bodies fill the admission counter (maxUploadBytes x (uploadConcurrency + 1)).
+      const max = 4096;
+      ({ app } = await createApp({ ...cfg, server: { ...cfg.server, maxUploadBytes: max, uploadConcurrency: 1 } }, 'tok'));
+      base = await app.listen({ host: '127.0.0.1', port: 0 });
+      const port = Number(new URL(base).port);
+      let release!: () => void;
+      hold = new Promise((r) => { release = r; });
+      const embedding = new Promise<void>((r) => { started = r; });
+      const one = JSON.stringify({ ...item('h1'), pad: '' });
+      const body = one.replace('"pad":""', `"pad":"${'x'.repeat(max - one.length)}"`);
+      assert.equal(Buffer.byteLength(body), max);
+      const raw = (bytes: number, payload = '') => new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => {
+          socket.write(`POST /api/upload/a HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\n` +
+            `Content-Type: application/json\r\nContent-Length: ${bytes}\r\n\r\n${payload}`);
+          resolve(socket);
+        });
+        socket.on('error', reject);
+      });
+      const uploading = await raw(max, body);
+      const stalled = await raw(max);
+      try {
+        await embedding;
+        uploading.destroy();
+        await delay(100);
+        const busy = await fetch(`${base}/api/upload/a`, { method: 'POST', headers, body: '[]' });
+        await busy.arrayBuffer();
+        assert.equal(busy.status, 429, 'the departed client\'s bytes were freed while its item still ran');
+      } finally {
+        stalled.destroy();
+        release(); hold = null; started = null;
+      }
+      for (let i = 0; i < 100 && !stored('h1'); i++) await delay(20);
+      assert(stored('h1'));
+      const after = await fetch(`${base}/api/upload/a`, { method: 'POST', headers, body: '[]' });
+      await after.arrayBuffer();
+      assert.equal(after.status, 200, 'the bytes were never released');
     });
   } finally {
     hold = null;

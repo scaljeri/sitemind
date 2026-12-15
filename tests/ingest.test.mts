@@ -15,7 +15,7 @@ import { ModelError, readJson } from '../src/model.js';
 import { Store } from '../src/store.js';
 import { itemHash } from '../src/upload.js';
 import { checkedTest, close, fakeModel, listen } from './helpers.mjs';
-import { ingestItem } from '../src/ingest.js';
+import { ingestItem, mustExtract } from '../src/ingest.js';
 
 test('Ingest edge cases — inline text, tables, legacy rows, model retries', async (t) => {
   console.log('\nEdge cases in extraction, identity and model responses');
@@ -367,4 +367,67 @@ test('Ingest — embedDim and a moved page, through indexPage and ingestItem', a
     await close(model);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Ingest — a dimension change against a pinned index fails before re-embedding', async (t) => {
+  // An OpenAI-shaped stub whose dimension can change between calls, and that
+  // counts the texts it embedded.
+  let dim = 3;
+  let texts = 0;
+  const model = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'embed' }] }));
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const input = (JSON.parse(body || '{}') as { input?: string[] }).input ?? [];
+      texts += input.length;
+      res.end(JSON.stringify({ data: input.map((text, index) =>
+        ({ index, embedding: Array.from({ length: dim }, (_, k) => (text.length + k) % 7 + 1) })) }));
+    });
+  });
+  const port = await listen(model);
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-ingest-dim-'));
+  const configFile = join(dir, 'config.json');
+  writeFileSync(configFile, JSON.stringify({
+    sources: [{ id: 'a', title: 'A' }], dbPath: join(dir, 'index.db'),
+    embed: { host: `http://127.0.0.1:${port}`, protocol: 'openai', model: 'embed' },
+    chunk: { targetChars: 200, overlapChars: 0 },
+  }));
+  const cfg = await loadConfig(configFile);
+  const store = new Store(cfg.dbPath);
+  const sections = (n: number) => Array.from({ length: n }, (_, i) =>
+    `<h2 id="s${i}">Section ${i}</h2><p>Paragraph number ${i} talks about its own subject at some length.</p>`).join('');
+  const page = (n: number) => ({ url: 'https://example.test/dims', html: sections(n), externalId: 'dims' });
+  try {
+    const first = await indexPage(page(6), 'a', cfg, store);
+    assert(!('empty' in first) && first.chunks === 6, JSON.stringify(first));
+    assert.equal(store.getMeta('embedDim:embed'), '3');
+
+    await t.test('pinned: one new section at a new dimension embeds one text and fails', async () => {
+      dim = 4; texts = 0;
+      await assert.rejects(indexPage(page(7), 'a', cfg, store), /yields 4 dimensions while the index contains 3/);
+      assert.equal(texts, 1, 'the whole page was re-embedded before the pin check threw');
+    });
+
+    await t.test('not pinned: only the reused vectors are embedded again', async () => {
+      store['db'].prepare("DELETE FROM meta WHERE key = 'embedDim:embed'").run();
+      dim = 4; texts = 0;
+      const result = await indexPage(page(7), 'a', cfg, store);
+      assert(!('empty' in result) && result.chunks === 7, JSON.stringify(result));
+      assert.equal(texts, 7, 'the new chunk was embedded twice');
+      assert.equal(store.getMeta('embedDim:embed'), '4');
+    });
+  } finally {
+    store.close();
+    await close(model);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mustExtract: the combined item job whenever the hash cannot save the extraction', () => {
+  assert.equal(mustExtract(null, false), true, 'new item');
+  assert.equal(mustExtract({ hash: null }, false), true, 'hash cleared by a changed indexFingerprint');
+  assert.equal(mustExtract({ hash: 'abc' }, true), true, 'forced');
+  assert.equal(mustExtract({ hash: 'abc' }, false), false, 'may turn out unchanged');
 });

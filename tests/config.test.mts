@@ -1,10 +1,12 @@
 /**
  * `src/config.ts`: what loads, what is refused, and which variable wins.
  */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig, type AppConfig } from '../src/config.js';
+import { loadConfig, readToken, type AppConfig } from '../src/config.js';
 import { checkedTest, baseConfig } from './helpers.mjs';
 
 /**
@@ -95,7 +97,7 @@ checkedTest('Old AI_SITE_ variables', async (check) => {
 });
 
 /**
- * `keepAlive: "-1"` was written that way in OLLAMA.md, but Ollama parses that
+ * `keepAlive: "-1"` appeared in an earlier example, but Ollama parses that
  * value with Go's time.ParseDuration and then answers every request with HTTP
  * 400. That error came out as "Start the server with `ollama serve`" — the
  * wrong next step, while Ollama was simply running.
@@ -337,6 +339,17 @@ checkedTest('Precedence between host variables', async (check) => {
     set('SITEMIND_DB_PATH', '   ');
     const empty = await loadConfig(cfgPath).then(() => null, (err: Error) => err.message);
     check('an empty SITEMIND_DB_PATH is an error, not a silent fallback', typeof empty === 'string' && empty.includes('SITEMIND_DB_PATH'), String(empty));
+
+    // Same rule for the model hosts: a blank override used to be dropped, so
+    // the host from the config file was used without a word.
+    set('SITEMIND_DB_PATH', undefined);
+    for (const name of ['SITEMIND_CHAT_HOST', 'SITEMIND_EMBED_HOST'] as const) {
+      set('SITEMIND_CHAT_HOST', undefined);
+      set('SITEMIND_EMBED_HOST', undefined);
+      set(name, '   ');
+      const blank = await loadConfig(cfgPath).then(() => null, (err: Error) => err.message);
+      check(`a blank ${name} is an error, not a silent fallback`, typeof blank === 'string' && blank.includes(name), String(blank));
+    }
   } finally {
     for (const [name, value] of Object.entries(saved)) {
       set(name as keyof typeof saved, value);
@@ -402,3 +415,60 @@ checkedTest('SITEMIND_VECTOR_CACHE_MIB overrides the config, and refuses nonsens
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('readToken trims and treats a blank token as off', () => {
+  const saved = process.env.SITEMIND_TEST_TOKEN;
+  try {
+    delete process.env.SITEMIND_TEST_TOKEN;
+    assert.equal(readToken('TEST_TOKEN'), null);
+    process.env.SITEMIND_TEST_TOKEN = '   ';
+    assert.equal(readToken('TEST_TOKEN'), null);
+    process.env.SITEMIND_TEST_TOKEN = ' secret\n';
+    assert.equal(readToken('TEST_TOKEN'), 'secret');
+  } finally {
+    if (saved === undefined) delete process.env.SITEMIND_TEST_TOKEN;
+    else process.env.SITEMIND_TEST_TOKEN = saved;
+  }
+});
+
+test('config file port > 65535 and invalid env model hosts are refused at startup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-cfg-bounds-'));
+  const saved = {
+    CHAT: process.env.SITEMIND_CHAT_HOST,
+    EMBED: process.env.SITEMIND_EMBED_HOST,
+    OLLAMA: process.env.OLLAMA_HOST,
+  };
+  const reset = () => {
+    for (const [k, v] of [['SITEMIND_CHAT_HOST', saved.CHAT], ['SITEMIND_EMBED_HOST', saved.EMBED], ['OLLAMA_HOST', saved.OLLAMA]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  try {
+    const portCfg = join(dir, 'port.json');
+    writeFileSync(portCfg, JSON.stringify({ sources: [{ id: 'x', title: 'X' }], server: { port: 70000 } }));
+    await assert.rejects(loadConfig(portCfg), /65535|port/i);
+
+    const okCfg = join(dir, 'ok.json');
+    writeFileSync(okCfg, JSON.stringify({ sources: [{ id: 'x', title: 'X' }] }));
+
+    delete process.env.SITEMIND_CHAT_HOST;
+    delete process.env.SITEMIND_EMBED_HOST;
+    delete process.env.OLLAMA_HOST;
+
+    process.env.SITEMIND_CHAT_HOST = 'ftp://example.test:11434';
+    await assert.rejects(loadConfig(okCfg), /http/i);
+    delete process.env.SITEMIND_CHAT_HOST;
+
+    process.env.SITEMIND_EMBED_HOST = 'http://bad host:11434';
+    await assert.rejects(loadConfig(okCfg), /URL|host/i);
+    delete process.env.SITEMIND_EMBED_HOST;
+
+    process.env.OLLAMA_HOST = 'ftp://example.test:11434';
+    await assert.rejects(loadConfig(okCfg), /http/i);
+  } finally {
+    reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

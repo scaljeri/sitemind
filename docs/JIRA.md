@@ -5,6 +5,12 @@ anyway, and markdown means no tags to escape inside a JSON string.
 
 See [README.md](README.md) for the item format and how uploading works.
 
+For Jira Data Center/Server there is a ready-made importer,
+`node scripts/jira.js --project PROJ` (see the main README). It builds
+`html` items from Jira's own rendering instead of markdown — Jira's wiki markup
+is already rendered there — but follows the same decisions as below. The rest
+of this page is for writing an export of your own, for instance for Jira Cloud.
+
 ## Template
 
 ```

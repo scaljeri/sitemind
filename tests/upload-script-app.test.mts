@@ -1,9 +1,10 @@
+import '../scripts/isolate-fixture-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +14,21 @@ import { inputHash, readItems } from '../src/upload.js';
 import { embedDocuments } from '../src/embed-batcher.js';
 
 const child = promisify(execFile);
+test('The upload benchmark ignores database and model settings from the invoking shell', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-benchmark-isolation-'));
+  try {
+    const sentinel = join(dir, 'operator.db');
+    writeFileSync(sentinel, 'not a benchmark database');
+    const { stdout } = await child(process.execPath, ['--import', 'tsx',
+      new URL('../scripts/benchmark-upload.mts', import.meta.url).pathname, '20'], {
+      env: { ...process.env, SITEMIND_DB_PATH: sentinel, SITEMIND_EMBED_HOST: 'http://127.0.0.1:9' },
+      timeout: 60_000,
+    });
+    assert.match(stdout, /"mode":"bulk-repeat"/);
+    assert.equal(readFileSync(sentinel, 'utf8'), 'not a benchmark database');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 const script = new URL('../scripts/upload.js', import.meta.url).pathname;
 const listen = async (server: http.Server) => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -28,7 +44,7 @@ test('Upload script against the real app', async (t) => {
   console.log('\nBulk upload from script to storage');
   const dir = mkdtempSync(join(tmpdir(), 'sitemind-bulk-'));
   const invoke = (base: string, path: string, args: string[] = []) => child(process.execPath,
-    [script, '--source', 'a', path, '--url', base, '--token', 'test', '--yes', '--quiet', ...args], { timeout: 20000 });
+    [script, '--source', 'a', path, '--url', base, '--token', 'test', '--yes', '--quiet', ...args], { cwd: dir, timeout: 20000 });
   let embedCalls: string[][] = [];
   let slow = false;
   let onStart: (() => void) | null = null;
@@ -115,6 +131,8 @@ test('Upload script against the real app', async (t) => {
         url: `/api/upload/${source}/check`, headers: auth ? headers : {}, payload: [body] });
       assert.equal((await request('a', fingerprint, false)).statusCode, 401);
       assert.equal((await request('a', fingerprint)).json().results[0].needed, false);
+      // The upload stores the url trimmed; a padded url is the same item, not a change.
+      assert.equal((await request('a', { ...fingerprint, url: ` ${normalized.url} ` })).json().results[0].needed, false);
       assert.equal((await request('b', fingerprint)).json().results[0].needed, true);
       assert.equal((await request('a', { ...fingerprint, url: 'https://example.test/moved' })).json().results[0].needed, true);
       assert.equal((await request('a', { ...fingerprint, lastUpdated: Date.now() })).json().results[0].needed, true);

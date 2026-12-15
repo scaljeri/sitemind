@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
+import { execFile } from 'node:child_process';
 import type { Chunk } from '../src/chunk.js';
 import {
   PAGES_PER_REMOVE_BATCH, Store, cacheDecision, toFtsQuery, topKFromBlocks, type VectorBlock,
@@ -99,6 +100,27 @@ test('Store — keyword index, removal, top-K, foreign writes', async (t) => {
       assert.equal((check2.prepare('SELECT COUNT(*) n FROM chunks_fts').get() as { n: number }).n, 4);
       check2.close();
       second.close();
+    });
+
+    await t.test('Store: a store that is never closed does not keep its process alive', async () => {
+      // A failed test skips its `close()`. The checkpoint worker was unref'd
+      // before its 'message' listener, which refs it again, so one failing
+      // assertion hung the whole `npm test` run for hours.
+      const script = `
+        import { Store } from ${JSON.stringify(new URL('../src/store.ts', import.meta.url).href)};
+        const store = new Store(${JSON.stringify(dbPath('left-open'))});
+        store.setSources([{ id: 'a', title: 'A' }]);
+        const url = 'https://example.test/a/1';
+        store.upsertPage({ url, source: 'a', title: 'T', description: '', language: null, embedModel: 'stub', externalId: '1' },
+          [{ url, anchorUrl: url, pageTitle: 'T', heading: 'H', ordinal: 0, text: 'left open' }],
+          [Float32Array.from([1, 0])]);`;
+      const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+        const child = execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+          { timeout: 20_000 }, () => {});
+        child.on('exit', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
+      });
+      assert.equal(signal, null, 'the process had to be killed: something kept it alive');
+      assert.equal(code, 0);
     });
 
     /* ============ 2. removeSource in bounded transactions ============ */
@@ -301,6 +323,21 @@ test('Store — keyword index, removal, top-K, foreign writes', async (t) => {
       assert.equal(strangers(), 1);
       store.close();
     });
+
+    await t.test('pageStates matches pageState per id and scopes by source', () => {
+      const store = new Store(dbPath('page-states'));
+      try {
+        addPage(store, 'a', 'one');
+        addPage(store, 'a', 'two');
+        addPage(store, 'b', 'one');
+        assert.equal(store.pageStates('a', []).size, 0);
+        const batch = store.pageStates('a', ['one', 'missing', 'two', 'one']);
+        assert.deepEqual([...batch.keys()].sort(), ['one', 'two']);
+        assert.deepEqual(batch.get('one'), store.pageState({ source: 'a', externalId: 'one' }));
+        assert.deepEqual(batch.get('two'), store.pageState({ source: 'a', externalId: 'two' }));
+        assert.equal(batch.get('missing'), undefined);
+      } finally { store.close(); }
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -471,5 +508,116 @@ checkedTest('Searching per source', async (check, t) => {
     rmSync(dbPath, { force: true });
     rmSync(`${dbPath}-wal`, { force: true });
     rmSync(`${dbPath}-shm`, { force: true });
+  }
+});
+
+/**
+ * The review of 2026-10-01 on the store facade: what each one did before is
+ * in the assertion message.
+ */
+test('Store — review of 2026-10-01', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sitemind-store-review-'));
+  try {
+    await t.test('the pruned keyword query is taken once it holds what the first round reads', () => {
+      const store = new Store(join(dir, 'prune.db'), { ftsPruneMinDocs: 1 });
+      try {
+        // `common` is in every chunk, so it is pruned; `rare` in three.
+        for (let p = 0; p < 20; p++) {
+          const url = `https://example.test/a/k${p}`;
+          const text = p < 3 ? 'rare common words' : 'common words';
+          store.upsertPage(
+            { url, source: 'a', title: `Page ${p}`, description: '', language: null, embedModel: 'stub', externalId: `k${p}` },
+            [chunk(url, 0, text)], [Float32Array.from([1, 0])],
+          );
+        }
+        const full = store.keywordSearch('rare common', 10);
+        assert.equal(full.length, 10, 'without a threshold a short pruned list still falls back to the full query');
+        const pruned = store.keywordSearch('rare common', 10, null, 2);
+        assert.equal(pruned.length, 3, 'the full query ran although the pruned one held enough for the first round');
+        assert.deepEqual(pruned.map((h) => h.id), full.slice(0, 3).map((h) => h.id));
+      } finally { store.close(); }
+    });
+
+    await t.test('getChunks reads the source titles once per call, and sees a source another connection registered', () => {
+      const file = join(dir, 'titles.db');
+      const store = new Store(file);
+      const other = new Store(file);
+      try {
+        store.setSources([{ id: 'a', title: 'A' }]);
+        for (let p = 0; p < 6; p++) addPage(store, p < 3 ? 'a' : 'b', `t${p}`, 3);
+        other.registerSource({ id: 'b', title: 'Source B' });
+        const ids = (store['db'].prepare('SELECT id FROM chunks').all() as { id: number }[]).map((r) => r.id);
+        const sources = store.sources.bind(store);
+        let reads = 0;
+        store.sources = () => { reads++; return sources(); };
+        const chunks = store.getChunks(ids);
+        assert.equal(chunks.size, 18);
+        assert.equal(reads, 1, `one api_sources query per chunk: ${reads}`);
+        assert.deepEqual(new Set([...chunks.values()].map((c) => c.sourceTitle)), new Set(['A', 'Source B']));
+      } finally { other.close(); store.close(); }
+    });
+
+    await t.test('run() survives a rowid above 2^53 on any statement, and rows stay numbers', () => {
+      const store = new Store(join(dir, 'bigint.db'));
+      try {
+        const prepare = (sql: string) => store['prepare'](sql);
+        prepare('CREATE TABLE IF NOT EXISTS big (n INTEGER)').run();
+        // An INSERT, spelled with a leading comment: the old rule picked the
+        // statements that may return BigInts by the shape of their SQL.
+        const info = prepare('/* big */ INSERT INTO big (rowid, n) VALUES (?, 7)').run(2n ** 60n);
+        assert.equal(BigInt(info.lastInsertRowid), 2n ** 60n);
+        assert.equal(Number(info.changes), 1);
+        const row = prepare('SELECT n FROM big').get() as { n: unknown };
+        assert.equal(typeof row.n, 'number');
+      } finally { store.close(); }
+    });
+
+    await t.test('a failure after COMMIT does not turn committed work into an error', () => {
+      const store = new Store(join(dir, 'after.db'));
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        store['afterCommit'] = () => { throw new Error('checkpoint worker failed to start'); };
+        assert.equal(store['transaction'](() => { store.setMeta('probe', 'yes'); return 42; }), 42);
+        assert.equal(store.getMeta('probe'), 'yes');
+      } finally { console.warn = warn; store.close(); }
+    });
+
+    await t.test('moving checkpoints back inline does not wait for the worker', () => {
+      const store = new Store(join(dir, 'fallback.db'));
+      const warn = console.warn;
+      console.warn = () => {};
+      let open = true;
+      try {
+        addPage(store, 'a', 'f1');
+        const worker = store['checkpointer'];
+        assert(worker, 'no checkpoint worker started after a commit');
+        const close = worker.close.bind(worker);
+        let closes = 0;
+        worker.close = (...args) => { closes++; return close(...args); };
+        store['fallBackInline']('test');
+        assert.equal(closes, 0, 'fallBackInline blocked in close() on the worker');
+        store.close();
+        open = false;
+        assert.equal(closes, 1, 'close() no longer waits for the released worker');
+      } finally { console.warn = warn; if (open) store.close(); }
+    });
+
+    await t.test('repairing the keyword index bumps the revision, so the search worker keeps its cache', () => {
+      const file = join(dir, 'repair.db');
+      let store = new Store(file);
+      addPage(store, 'a', 'r1');
+      const before = Number(store.getMeta('vectorRevision'));
+      store.setMeta('ftsDirty', '1');
+      store.close();
+      store = new Store(file);
+      try {
+        assert(Number(store.getMeta('vectorRevision')) > before, 'the repair committed without a revision bump');
+        assert.equal(store.getMeta('ftsDirty'), '0');
+        assert.equal(store.keywordSearch('block', 10).length, 4);
+      } finally { store.close(); }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

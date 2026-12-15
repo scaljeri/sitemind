@@ -11,6 +11,12 @@ export class WorkQueue {
 
   constructor(private readonly concurrency: number, private readonly capacity: number) {}
 
+  /** Waiting, not running: what a `Retry-After` estimate has to wait behind. */
+  get queued(): number { return this.waiting.length; }
+
+  /** Would `run` reject right now? Lets a route refuse before reading a body. */
+  get full(): boolean { return this.active >= this.concurrency && this.waiting.length >= this.capacity; }
+
   /**
    * The capacity limit deliberately looks at the number of waiters and not at
    * their priority: the limit is there to bound memory, and displacing someone
@@ -27,7 +33,7 @@ export class WorkQueue {
    */
   run<T>(work: () => Promise<T>, signal?: AbortSignal, priority = 0): Promise<T> {
     signal?.throwIfAborted();
-    if (this.active >= this.concurrency && this.waiting.length >= this.capacity) {
+    if (this.full) {
       return Promise.reject(new QueueFullError());
     }
     return new Promise<T>((resolve, reject) => {
@@ -52,9 +58,21 @@ export class WorkQueue {
       };
       if (this.active < this.concurrency) entry.start();
       else {
-        this.waiting.push(entry);
-        // Stable sort: questions may go before waiting embed batches from uploads.
-        this.waiting.sort((a, b) => a.priority - b.priority);
+        // Stable priority insert: questions may go before waiting embed batches
+        // from uploads, while equal-priority waiters stay FIFO in O(1).
+        const last = this.waiting[this.waiting.length - 1];
+        if (!last || last.priority <= priority) {
+          this.waiting.push(entry);
+        } else {
+          let lo = 0;
+          let hi = this.waiting.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (this.waiting[mid]!.priority <= priority) lo = mid + 1;
+            else hi = mid;
+          }
+          this.waiting.splice(lo, 0, entry);
+        }
         signal?.addEventListener('abort', entry.cancel, { once: true });
       }
     });

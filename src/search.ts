@@ -3,6 +3,7 @@ import { resolveEmbedModel, hasEmbedProvider } from './provider.js';
 import { embedQuestion } from './embed-batcher.js';
 import { passageDigest, type PassageRef, type Store, type StoredChunk } from './store.js';
 import { QueryCache } from './query-cache.js';
+import type { SourceAccess } from './authz.js';
 import type { SearchWorker } from './search-worker-client.js';
 
 const queryCache = new QueryCache<Float32Array>();
@@ -166,7 +167,10 @@ export function rankCandidates(
       { hits: keywordHits, field: 'keyword', weight: 1.0 },
     ], passages, RRF_K, passageRefKey);
     const weighted: RankedCandidate[] = [];
+    let uniqueVector = 0, uniqueKeyword = 0;
     for (const [id, meta] of fused) {
+      if (meta.vector !== null) uniqueVector = Math.max(uniqueVector, meta.vector);
+      if (meta.keyword !== null) uniqueKeyword = Math.max(uniqueKeyword, meta.keyword);
       const ref = passages.get(id);
       if (!ref || meta.score < minScore) continue;
       const factor = recencyFactor(ref.sourceUpdated, recencyBoost, recencyHalfLifeDays, now);
@@ -176,7 +180,33 @@ export function rankCandidates(
     const hits = weighted.slice(0, topK);
     const exhausted = isExhausted(keywordHits.length, rawVectors.length, vectorHits.length, limit);
     if (hits.length >= topK || exhausted || limit >= ceiling) return { hits };
+    const growing = {
+      vector: rawVectors.length >= limit && vectorHits.length === rawVectors.length,
+      keyword: keywordHits.length >= limit,
+    };
+    if (widenedBest({ vector: uniqueVector, keyword: uniqueKeyword }, growing) < minScore) return { hits };
   }
+}
+
+/**
+ * The highest fused score a widening round can still give a passage that
+ * was not already scored, given how many unique passages each list holds so
+ * far and whether it can grow. With `search.minScore` above that, more rounds
+ * only fetch passages that are filtered out again — up to three of them, each
+ * looking up hundreds of refs.
+ *
+ * Not `2 / (RRF_K + limit + 1)`: a passage at rank 1 in one list that was not
+ * yet in the other can still gain a place there, and `1/61 + 1/(61 + n)`
+ * may pass a `minScore` that `1/61` alone did not. Ranks count unique
+ * passages (`rrfFuse`), so a new one ranks at least one below the current
+ * unique count, which may be below the prefix length.
+ */
+export function widenedBest(
+  unique: { vector: number; keyword: number },
+  growing: { vector: boolean; keyword: boolean },
+): number {
+  const best = (n: number) => 1 / (RRF_K + 1) + 1 / (RRF_K + n + 1);
+  return Math.max(growing.vector ? best(unique.vector) : 0, growing.keyword ? best(unique.keyword) : 0);
 }
 
 /**
@@ -197,7 +227,8 @@ export function attachChunks(
   for (const candidate of ranked) {
     const chunk = chunks.get(candidate.id);
     const ref = passages.get(candidate.id);
-    if (!chunk || !ref || chunk.pageId !== ref.pageId || passageDigest(chunk.text) !== ref.digest) {
+    if (!chunk || !ref || chunk.source !== ref.source || chunk.heading !== ref.heading ||
+        chunk.pageId !== ref.pageId || passageDigest(chunk.text) !== ref.digest) {
       stale = true;
       continue;
     }
@@ -221,6 +252,8 @@ export async function search(
   store: Store | SearchWorker,
   sources: Set<string> | null = null,
   signal?: AbortSignal,
+  onIndexStart?: () => void,
+  access?: SourceAccess,
 ): Promise<Hit[]> {
   const trimmed = question.trim();
   if (!trimmed) return [];
@@ -237,6 +270,7 @@ export async function search(
   const queryVec = hasEmbedProvider(cfg) ? await queryCache.get(key,
     (sharedSignal) => embedQuestion(cfg, trimmed, sharedSignal), signal) : null;
   signal?.throwIfAborted();
+  onIndexStart?.();
   // The question vector is made once; the candidate lists are fetched once, at
   // the ceiling, in one DB snapshot (see `rankCandidates`).
   const ceiling = Math.max(candidates, Math.min(4096, candidates * 8));
@@ -244,7 +278,7 @@ export async function search(
   const now = Date.now();
   for (let attempt = 1; ; attempt++) {
     const last = attempt >= SEARCH_ATTEMPTS;
-    const lists = await store.searchPassages(trimmed, queryVec, ceiling, embedModel, sources, candidates, signal);
+    const lists = await store.searchPassages(trimmed, queryVec, ceiling, embedModel, sources, candidates, signal, access);
     signal?.throwIfAborted();
     const passages = new Map(lists.passages);
     const gone = new Set<number>();
@@ -252,11 +286,17 @@ export async function search(
     while (!ranked) {
       const round = rankCandidates(lists, passages, options, now, gone);
       if ('hits' in round) { ranked = round.hits; break; }
-      const more = await store.passageRefs(round.missing);
+      const more = await store.passageRefs(round.missing, signal);
       signal?.throwIfAborted();
       // Refs from a later snapshot next to lists from an earlier one would
       // fuse ranks computed for one text with the identity of another.
-      if (more.stamp !== lists.stamp && !last) break;
+      if (more.stamp !== lists.stamp) {
+        if (!last) break;
+        // On the final attempt, skip the unverified ids rather than mix refs
+        // from a newer snapshot into ranks from an older one.
+        for (const id of round.missing) gone.add(id);
+        continue;
+      }
       for (const id of round.missing) {
         const ref = more.passages.get(id);
         if (ref) passages.set(id, ref);
@@ -266,7 +306,7 @@ export async function search(
     if (!ranked) continue;
     // Text only for what made the top-K; see `attachChunks` for why the rows
     // are checked against the digests they were ranked with.
-    const chunks = ranked.length ? await store.getChunks(ranked.map((hit) => hit.id)) : new Map<number, StoredChunk>();
+    const chunks = ranked.length ? await store.getChunks(ranked.map((hit) => hit.id), signal, access) : new Map<number, StoredChunk>();
     signal?.throwIfAborted();
     const { hits, stale } = attachChunks(ranked, passages, chunks);
     if (!stale || last) return hits;

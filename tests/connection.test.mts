@@ -88,3 +88,60 @@ test('ModelConnection', async (t) => {
     assert.equal(conn.reconnectPending, false);
   }));
 });
+
+test('ModelConnection — embed timeouts', async (t) => {
+  const timedOut = (call?: 'chat' | 'embed') =>
+    new ModelError('did not answer', undefined, null, true, call ? { call } : {});
+  const setup = () => {
+    const asked: string[] = [];
+    const conn = new ModelConnection(connCfg, connStore, true, {
+      describe: (e) => ({ message: (e as Error).message }),
+      connect: async () => okStatus,
+      // The chat host answers, the embed host hangs.
+      serverAnswers: async (_cfg, kind = 'chat') => { asked.push(kind); return kind === 'chat'; },
+    });
+    return { conn, asked };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+
+  await t.test('a hung embed host goes offline even while chat streams fine', () => muted(async () => {
+    // The embed timeout used to probe the chat host and be excused by a recent
+    // chat token, so the embed host never went offline.
+    const { conn, asked } = setup();
+    try {
+      await conn.connect();
+      conn.noteProgress();
+      conn.noteFailure(timedOut(), conn.generation, 'embed');
+      await settle();
+      assert.deepEqual(asked, ['embed']);
+      assert.equal(conn.status.ok, false);
+    } finally { conn.close(); }
+  }));
+
+  await t.test('the kind the error carries counts when the caller names none', () => muted(async () => {
+    const { conn, asked } = setup();
+    try {
+      await conn.connect();
+      conn.noteFailure(timedOut('embed'));
+      await settle();
+      assert.deepEqual(asked, ['embed']);
+      assert.equal(conn.status.ok, false);
+    } finally { conn.close(); }
+  }));
+
+  await t.test('a chat timeout keeps the recent-progress shortcut and the chat probe', () => muted(async () => {
+    const { conn, asked } = setup();
+    try {
+      await conn.connect();
+      conn.noteProgress();
+      conn.noteFailure(timedOut());
+      await settle();
+      assert.deepEqual(asked, [], 'a recent chat token should have excused it');
+      conn.lastModelProgressAt = null;
+      conn.noteFailure(timedOut());
+      await settle();
+      assert.deepEqual(asked, ['chat']);
+      assert.equal(conn.status.ok, true);
+    } finally { conn.close(); }
+  }));
+});

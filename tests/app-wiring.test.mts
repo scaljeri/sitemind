@@ -10,7 +10,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
@@ -38,6 +39,19 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
   const port = async () => (listeningOn ??= await listenFastify(app));
 
   try {
+    await t.test('failed session database setup closes the index and its workers', () => {
+      const path = join(dir, 'failed-start.db');
+      mkdirSync(`${path}.sessions`);
+      const code = `
+        import { createApp } from ${JSON.stringify(new URL('../src/app.ts', import.meta.url).href)};
+        import assert from 'node:assert/strict';
+        await assert.rejects(createApp(${JSON.stringify({ ...cfg, dbPath: path })}, 'write', null, null,
+          { issuerUrl: 'https://login.example', redirectUri: 'https://example.test/auth/callback' }), /database/i);
+        import { existsSync } from 'node:fs';
+        assert.equal(existsSync(${JSON.stringify(path + '-wal')}), false, 'index WAL remained open');
+      `;
+      execFileSync(process.execPath, ['--import', 'tsx', '-e', code], { timeout: 15_000 });
+    });
     await t.test('POST /mcp without a token and with a broken body is 401, not 400', async () => {
       // The MCP guard sat in preHandler, after the body parser: an anonymous
       // client got its body buffered and parsed, and a broken one answered 400.
@@ -51,6 +65,28 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
       const right = await app.inject({ method: 'POST', url: '/mcp',
         headers: { ...broken, authorization: 'Bearer read-token' }, payload: '{not json' });
       assert.equal(right.statusCode, 400, 'with the token the parser does get to see the body');
+    });
+
+    await t.test('Every upload route stays behind its token with a query string or a trailing slash', async () => {
+      // The /mcp guard once compared `req.url` and walked past the token on
+      // `?x=1`; only /mcp had a test for that. Each upload route writes into
+      // the index, so each one is asked here, with and without decoration.
+      const routes: [string, string][] = [
+        ['GET', '/api/upload'], ['POST', '/api/upload'], ['POST', '/api/upload/handbook'],
+        ['POST', '/api/upload/handbook/check'], ['DELETE', '/api/upload/handbook/some-id'],
+        ['DELETE', '/api/upload/handbook'],
+      ];
+      for (const [method, path] of routes) {
+        for (const url of [path, `${path}?x=1`, `${path}?`, `${path}/`, `${path}/?x=1`]) {
+          for (const authorization of [undefined, 'Bearer read-token', 'Bearer wrong']) {
+            const headers: Record<string, string> = method === 'POST' ? { ...broken } : {};
+            if (authorization) headers.authorization = authorization;
+            const res = await app.inject({ method, url, headers, payload: method === 'POST' ? '{}' : undefined });
+            assert.ok(res.statusCode === 401 || res.statusCode === 404,
+              `${method} ${url} with ${authorization ?? 'no token'}: ${res.statusCode} ${res.body}`);
+          }
+        }
+      }
     });
 
     await t.test('POST /api/ollama/reconnect without a token and with a broken body is 401, not 400', async () => {

@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 /**
- * A declared source. That is all it is: the app no longer fetches anything
+ * A configured source. API registrations may additionally carry a metadata URL.
+ * The app no longer fetches anything
  * itself, it receives. What ends up in a source is decided by the script that
  * uploads to `POST /api/upload/:source` — an export from Jira, from Confluence,
  * or from wherever else.
@@ -37,6 +38,11 @@ export interface Source {
    * longer crawls and therefore no longer "sees" a page title.
    */
   title: string;
+  /**
+   * Optional Keycloak roles allowed to read this source. Empty or omitted means
+   * every signed-in user may read it.
+   */
+  roles?: string[];
 }
 
 /** What every model endpoint has in common. */
@@ -109,9 +115,11 @@ export interface AppConfig {
   /**
    * The sources that content may fall under. Declarations only: the app no
    * longer fetches anything, so it does not say where the content comes from.
-   * Pushing is only possible to an id that is listed here.
+   * Other sources can be registered through the upload API.
    */
   sources: Source[];
+  /** Omission is not an instruction to delete previously declared sources. */
+  sourcesOmitted?: boolean;
   /** The model that writes answers. May live on a remote GPU machine. */
   chat: ChatEndpoint;
   /**
@@ -207,12 +215,28 @@ export function readEnv(name: string): string | undefined {
   return undefined;
 }
 
+/** A host override that is set but blank is a mistake, not "use the config's". */
+function requireNonBlank(name: string, value: string | undefined): void {
+  if (value !== undefined && !value.trim()) {
+    throw new Error(`${name} is set but empty; give a host (for example http://127.0.0.1:11434) or unset it.`);
+  }
+}
+
+/**
+ * A token variable as the app uses it: trimmed, and blank means off. The app
+ * trims its tokens, so a check that reads the raw value (a startup banner)
+ * would call `"  "` on while every request is refused.
+ */
+export function readToken(name: string): string | null {
+  return readEnv(name)?.trim() || null;
+}
+
 const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } = {
   title: 'SiteMind',
   subtitle: 'Your site thinks along with you',
   chat: {
     host: 'http://127.0.0.1:11434',
-    model: '',
+    model: 'mistral-small:24b',
     protocol: 'auto',
     temperature: 0.2,
     numCtx: 8192,
@@ -257,7 +281,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 /** OLLAMA_HOST may be "host:port"; our fetch needs a full URL. */
 export function normalizeHost(value: string): string {
   const trimmed = value.trim();
-  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
 }
 
 /**
@@ -349,6 +373,9 @@ export function checkTypes<T extends object>(base: T, merged: T, where: string, 
       if ((path.startsWith('server.') || ['chat.numCtx', 'chat.maxTokens', 'search.topK', 'search.candidates'].includes(path)) && !Number.isInteger(value)) {
         throw new Error(`${path} must be a whole number.`);
       }
+      if (path === 'server.port' && value > 65535) {
+        throw new Error(`${path} in ${source} must be between 1 and 65535 (got: ${JSON.stringify(value)}).`);
+      }
       if (['search.minVectorScore', 'search.recencyBoost'].includes(path) && value > 1) {
         throw new Error(`${path} must lie between 0 and 1.`);
       }
@@ -376,7 +403,7 @@ export function checkTypes<T extends object>(base: T, merged: T, where: string, 
  * away along with the crawling.
  */
 export function readSources(sourcesRaw: readonly unknown[]): Source[] {
-  const KNOWN_KEYS = ['id', 'title'];
+  const KNOWN_KEYS = ['id', 'title', 'roles'];
   const seenIds = new Map<string, number>();
   return sourcesRaw.map((entry, i): Source => {
     if (!isRecord(entry)) {
@@ -443,7 +470,16 @@ export function readSources(sourcesRaw: readonly unknown[]): Source[] {
       );
     }
 
-    return { id, title: obj.title.trim() };
+    let roles: string[] | undefined;
+    if (obj.roles !== undefined) {
+      if (!Array.isArray(obj.roles) || obj.roles.some((r) => typeof r !== 'string' || !r.trim())) {
+        throw new Error(`sources[${i}].roles must be an array of non-empty role names.`);
+      }
+      const unique = [...new Set(obj.roles.map((r) => (r as string).trim()))];
+      if (unique.length) roles = unique;
+    }
+
+    return { id, title: obj.title.trim(), ...(roles ? { roles } : {}) };
   });
 }
 
@@ -472,10 +508,16 @@ export function validateEndpoint(ep: { host: string; protocol: string; keepAlive
     );
   }
   ep.host = normalizeHost(String(ep.host));
+  let u: URL;
   try {
-    const u = new URL(ep.host);
-    if (!u.hostname) throw new Error('no hostname');
+    u = new URL(ep.host);
   } catch {
+    throw new Error(`${where}.host is not a usable URL: ${JSON.stringify(ep.host)}.`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`${where}.host must use http:// or https://: ${JSON.stringify(ep.host)}.`);
+  }
+  if (!u.hostname) {
     throw new Error(`${where}.host is not a usable URL: ${JSON.stringify(ep.host)}.`);
   }
 }
@@ -502,9 +544,9 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     );
   }
 
-  const sourcesRaw = raw.sources;
-  if (!Array.isArray(sourcesRaw) || sourcesRaw.length === 0) {
-    throw new Error(`Config ${abs} has no "sources" array with at least one source.`);
+  const sourcesRaw = raw.sources === undefined ? [] : raw.sources;
+  if (!Array.isArray(sourcesRaw)) {
+    throw new Error(`"sources" in ${abs} must be an array, or omit it to register sources through the API.`);
   }
 
   const sources = readSources(sourcesRaw);
@@ -567,6 +609,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   // Env overrides, so that one image can run against different servers without
   // the config having to go into the container.
   const chatHost = readEnv('CHAT_HOST');
+  requireNonBlank('SITEMIND_CHAT_HOST', chatHost);
   if (chatHost) chat.host = normalizeHost(chatHost);
   // Model names on `!== undefined` and not on truthiness: an empty value means
   // "discover it yourself" in the config, and `SITEMIND_CHAT_MODEL=` should do
@@ -576,6 +619,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   const chatModel = readEnv('CHAT_MODEL');
   if (chatModel !== undefined) chat.model = chatModel.trim();
   const embedHost = readEnv('EMBED_HOST');
+  requireNonBlank('SITEMIND_EMBED_HOST', embedHost);
   const embedModelEnv = readEnv('EMBED_MODEL');
   // Silently ignoring is the worst of three evils here — the same reasoning as
   // with `readEnv` and the AI_SITE_ variables. An image with `"embed": null` in
@@ -628,6 +672,13 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     if (embed && embed.protocol !== 'openai' && !embedHost) embed.host = host;
   }
 
+  for (const [ep, where] of [
+    [chat, 'chat'],
+    ...(embed ? [[embed, 'embed'] as const] : []),
+  ] as const) {
+    validateEndpoint(ep, where);
+  }
+
   // Where the index lives. In a container that should be a volume and not a
   // path under /app: the Dockerfile sets `SITEMIND_DB_PATH=/data/index.db`, so
   // that a Kubernetes deployment does one mount on `/data` and the config stays
@@ -674,6 +725,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     title: readText(raw, 'title', DEFAULTS.title, abs),
     subtitle: readText(raw, 'subtitle', DEFAULTS.subtitle, abs),
     sources,
+    sourcesOmitted: raw.sources === undefined,
     chat,
     embed,
     chunk,

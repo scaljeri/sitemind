@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { createMcpServer } from '../mcp.js';
+import { SECURITY_HEADERS } from '../request.js';
 import { clientAbort } from '../sse.js';
 import type { AppContext } from './context.js';
 
@@ -29,6 +30,9 @@ export function registerMcpRoute(
     const mcp = createMcpServer({ cfg, store, searchWorker, questions, signal: abort.signal });
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.raw.on('close', () => void transport.close());
+    // The transport writes on the raw response, so Fastify's `onSend` — where
+    // the `securityHeaders` plugin sets these — never runs for a tool answer.
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) reply.raw.setHeader(name, value);
     await mcp.connect(transport);
     await transport.handleRequest(req.raw, reply.raw, req.body);
   });

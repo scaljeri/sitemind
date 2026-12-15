@@ -70,10 +70,8 @@ export class Checkpointer {
         quietMs: options.quietMs, burstWalBytes: options.burstWalBytes,
       },
     });
-    // A checkpointer must never keep a process alive on its own.
-    this.worker.unref();
     const fail = (reason: string) => {
-      if (this.closed || this.failed) return;
+      if (this.closed || this.released || this.failed) return;
       this.failed = reason;
       onFailure(reason);
     };
@@ -82,6 +80,10 @@ export class Checkpointer {
     this.worker.on('message', (message: { warning?: string }) => {
       if (message.warning) console.warn(`  ⚠️  WAL checkpoint failed: ${message.warning}`);
     });
+    // A checkpointer must never keep a process alive on its own. After the
+    // listeners: adding a 'message' listener refs the worker again, and then a
+    // store that was never closed (a failed test) kept its process up forever.
+    this.worker.unref();
   }
 
   /** One more commit for the worker to pick up. */
@@ -134,11 +136,31 @@ export class Checkpointer {
    * exits in between leaves `index.db-wal` behind. The wait is bounded: a
    * worker in the middle of a long checkpoint finishes it first.
    */
+  /**
+   * Lets go of the worker without waiting for it: for the fallback to inline
+   * checkpoints, which runs inside a commit on the main thread. `close()`
+   * there blocked that thread in `Atomics.wait` for as long as a hung worker
+   * did not answer. The worker is asked to close and terminated after
+   * `graceMs` if it has not. A later `close()` (the store's) still waits for
+   * it, so the store's own connection stays the last one.
+   */
+  release(graceMs = 1000): void {
+    if (this.closed || this.released) return;
+    this.released = true;
+    if (this.failed) { this.closed = true; void this.worker.terminate(); return; }
+    this.worker.postMessage('close');
+    setTimeout(() => {
+      if (this.closed) return;
+      if (Atomics.load(this.counters, 3) === 0) void this.worker.terminate();
+    }, graceMs).unref();
+  }
+  private released = false;
+
   close(timeoutMs = CHECKPOINT_CLOSE_MS): void {
     if (this.closed) return;
     this.closed = true;
     if (this.failed) { void this.worker.terminate(); return; }
-    this.worker.postMessage('close');
+    if (!this.released) this.worker.postMessage('close');
     const deadline = Date.now() + timeoutMs;
     while (Atomics.load(this.counters, 3) === 0) {
       const left = deadline - Date.now();

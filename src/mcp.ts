@@ -33,11 +33,21 @@ import type { AppConfig } from './config.js';
 import type { Store } from './store.js';
 import type { SearchWorker } from './search-worker-client.js';
 import { search } from './search.js';
-import { describeError } from './request.js';
+import { describeError, MAX_QUESTION_CHARS, QuestionTooLong, readQuestion } from './request.js';
 import type { WorkQueue } from './work-queue.js';
 
 /** Upper bound on `limit`; more passages than this fit usefully into no window at all. */
 const MAX_LIMIT = 25;
+/**
+ * Bounds on the search input, checked before the handler runs. Without them a
+ * 2 MB query was embedded whole and pinned as a key in the question cache. The
+ * real limit is the HTTP API's, counted in code points by `readQuestion`; this
+ * one only stops a huge string from reaching it (an emoji is two UTF-16 units,
+ * and surrounding whitespace is trimmed first).
+ */
+const MAX_QUERY_UNITS = MAX_QUESTION_CHARS * 4;
+const MAX_SOURCE_FILTER = 1000;
+const MAX_SOURCE_ID_CHARS = 1024;
 /**
  * Upper bound on `offset`.
  *
@@ -224,9 +234,13 @@ function searchInput(cfg: AppConfig) {
 }
 function buildSearchInput(topK: number) {
   return z.object({
-    query: z.string().describe('What you want to know, in the words you would ask a colleague.'),
+    query: z
+      .string()
+      .max(MAX_QUERY_UNITS)
+      .describe(`What you want to know, in the words you would ask a colleague. At most ${MAX_QUESTION_CHARS} characters.`),
     sources: z
-      .array(z.string())
+      .array(z.string().max(MAX_SOURCE_ID_CHARS))
+      .max(MAX_SOURCE_FILTER)
       .optional()
       .describe('Restrict to these source ids. Omit to search everything. Use sitemind_list_sources to see them.'),
     limit: z
@@ -307,7 +321,7 @@ const PAGE_OUTPUT = z.object({
 });
 
 const LIST_OUTPUT = z.object({
-  sources: z.array(z.object({ id: z.string(), title: z.string(), pages: z.number().int() })),
+  sources: z.array(z.object({ id: z.string(), title: z.string(), url: z.string().optional(), pages: z.number().int() })),
 });
 
 export function createMcpServer({ cfg, store, searchWorker, questions, signal }: McpDeps): McpServer {
@@ -334,7 +348,13 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       annotations: READ_ONLY,
     },
     async ({ query, sources, limit, offset }) => {
-      const question = query.trim();
+      let question: string;
+      try {
+        question = readQuestion(query);
+      } catch (err) {
+        if (err instanceof QuestionTooLong) return toolError(err.message);
+        throw err;
+      }
       if (!question) return toolError('The "query" argument is empty; give the question you want passages for.');
 
       // Reject unknown source ids by name, with the list included. Silently
@@ -342,7 +362,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       // "there is nothing about this in the index".
       let filter: Set<string> | null = null;
       if (sources?.length) {
-        const known = new Set(cfg.sources.map((s) => s.id));
+        const known = new Set(store.sources().map((s) => s.id));
         const unknown = sources.filter((id) => !known.has(id));
         if (unknown.length) {
           return toolError(
@@ -521,11 +541,10 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
     {
       title: 'List the sources',
       description:
-        'Every configured source, including ones that are still empty. Call this once if you plan ' +
-        'to use the sources filter on sitemind_search_passages; the list is stable for the lifetime ' +
-        'of the server. A source with `pages: 0` is configured but has had nothing pushed to it yet, ' +
-        'so filtering on it can only ever come back empty. Not paginated: the list is the ' +
-        'configuration file, a handful of entries, and it is returned whole.',
+        'Every configured or API-registered source, including ones that are still empty. ' +
+        'Call this to discover valid source IDs for sitemind_search_passages; new sources ' +
+        'can be registered while the server is running. A source with `pages: 0` has had ' +
+        'nothing pushed to it yet. The list is returned whole.',
       outputSchema: LIST_OUTPUT,
       annotations: READ_ONLY,
     },

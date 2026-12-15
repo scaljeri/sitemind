@@ -10,6 +10,9 @@ import { VectorCache, topKFromBlocks } from './vector-cache.js';
 import { GroupCommit, GROUP_COMMIT_DEFAULTS, type GroupCommitOptions, type ItemOutcome } from './group-commit.js';
 import { Checkpointer, CHECKPOINTER_DEFAULTS, type CheckpointerOptions } from './checkpointer.js';
 import { StoreWriter, type WriterHealth } from './store-writer.js';
+import type { RegisteredSource, SourceRegistration } from './source.js';
+import { canAccessSource, type SourceAccess } from './authz.js';
+import { dimensionError } from './embed-parse.js';
 
 export interface StoredChunk {
   id: number;
@@ -61,7 +64,8 @@ export interface SourceStats {
   id: string;
   title: string;
   /**
-   * `false` for a source that does have rows but is no longer in `sources[]`.
+   * Legacy field: true for sources declared in config or registered via API.
+   * `false` for a source that has rows but no longer has a declaration.
    * That is not an error but it is something to see: at the next start
    * it gets cleaned up.
    */
@@ -82,14 +86,29 @@ export interface IndexStats {
   pages: number;
   chunks: number;
   /**
-   * Every source from the config, even when nothing is in it yet. Deliberately
+   * Every configured or API-registered source, even when nothing is in it yet. Deliberately
    * not `SELECT DISTINCT source FROM pages`: that misses exactly the empty
    * source you want to push to first, and it then appears neither in the
    * source picker of the UI nor in the list `GET /api/upload` returns.
    */
-  sources: { id: string; title: string; pages: number }[];
+  sources: (RegisteredSource & { pages: number })[];
   lastIndexedAt: number | null;
   embedModel: string | null;
+}
+
+interface SourceCounts {
+  source: string; pages: number; chunks: number; oldest: number | null;
+  newest: number | null; withoutDate: number; lastUploaded: number | null;
+  firstModel: string | null; lastModel: string | null;
+}
+
+function sourceStats(id: string, title: string, inConfig: boolean, r?: SourceCounts): SourceStats {
+  return {
+    id, title, inConfig, pages: r?.pages ?? 0, chunks: r?.chunks ?? 0,
+    chunksPerPage: r?.pages ? r.chunks / r.pages : 0,
+    oldestUpdate: r?.oldest ?? null, newestUpdate: r?.newest ?? null,
+    withoutDate: r?.withoutDate ?? 0, lastUpload: r?.lastUploaded ?? null,
+  };
 }
 
 // Opening and migrating lives in `store-schema.ts`, the vector cache and the
@@ -384,6 +403,21 @@ export class Store {
     const statement = this.statements.get(sql);
     if (statement) return statement;
     const created = this.db.prepare(sql);
+    // `run()` reports `lastInsertRowid`, and after a delete from the
+    // contentless FTS table that is an internal FTS5 rowid above 2^53. Node 26
+    // throws on it instead of rounding, so `run()` itself failed. BigInts for
+    // `run()` only, on every statement: rows read with `get`/`all`/`iterate`
+    // stay numbers, which every column reader here expects. (Choosing the
+    // statements by the shape of their SQL missed any write that is not
+    // spelled the expected way.) Callers wrap `changes` and `lastInsertRowid`
+    // in `Number()`.
+    const run = created.run;
+    created.run = function (this: typeof created, ...args: unknown[]) {
+      created.setReadBigInts(true);
+      try { return (run as (...a: unknown[]) => ReturnType<typeof run>).apply(created, args); } finally {
+        created.setReadBigInts(false);
+      }
+    } as typeof run;
     this.statements.set(sql, created);
     return created;
   }
@@ -419,6 +453,8 @@ export class Store {
   private checkpointMode: 'worker' | 'inline' | 'off';
   private readonly checkpointOptions: CheckpointerOptions;
   private checkpointer: Checkpointer | null = null;
+  /** A worker `fallBackInline` let go of; `close()` still waits for it. */
+  private releasedCheckpointer: Checkpointer | null = null;
   private checkpointTimer: ReturnType<typeof setInterval> | null = null;
   private wroteSinceCheckpoint = false;
   /** Timed checkpoints on this thread (inline mode); the worker counts its own. */
@@ -491,10 +527,16 @@ export class Store {
       // Runs before `hasFts` is known, as it always has: `markFtsDirty` then
       // marks the keyword index and `openKeywordIndex` rebuilds it right after.
       deletePage: (id) => this.deletePage(id),
+      bumpRevision: () => { this.bumpRevision(); },
       clearStatements: () => this.statements.clear(),
     };
-    migrateSchema(host, abs);
-    this.hasFts = openKeywordIndex(host);
+    try {
+      migrateSchema(host, abs);
+      this.hasFts = openKeywordIndex(host);
+    } catch (err) {
+      this.close();
+      throw err;
+    }
     // The baseline for `noteForeignWrites`: from here on every movement of our
     // own `data_version` is somebody else's commit. A read, deliberately — the
     // whole point of the branch above is that opening writes nothing.
@@ -591,7 +633,10 @@ export class Store {
     this.checkpointMode = 'inline';
     const worker = this.checkpointer;
     this.checkpointer = null;
-    worker?.close(1000);
+    // Not `close()`: this runs inside a commit, and a hung worker held the
+    // thread in `Atomics.wait` for the whole timeout. `close()` waits for it.
+    worker?.release();
+    this.releasedCheckpointer = worker;
     console.warn(`  ⚠️  WAL checkpoints move back to the main thread: ${reason}.`);
     this.startInlineCheckpoints();
   }
@@ -750,16 +795,15 @@ export class Store {
     // The checkpoint worker must not take a writer stuck inside a transaction
     // (in the kernel, on a slow disk) for one that paused; see `nextCheckpoint`.
     this.checkpointer?.noteTransaction(true);
+    let result: T;
     try {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         this.noteForeignWrites();
-        const result = work();
+        result = work();
         this.pruneVectorChanges();
         this.db.exec('COMMIT');
         this.ownCommits++;
-        this.afterCommit();
-        return result;
       } catch (err) {
         // SQLite rolls the whole transaction back by itself on some errors
         // (SQLITE_FULL, an I/O error). A `ROLLBACK` then throws "no
@@ -773,6 +817,15 @@ export class Store {
     } finally {
       this.checkpointer?.noteTransaction(false);
     }
+    // Outside the try: the work is committed, and a checkpoint worker that
+    // fails to start must not turn that into an error for the caller (who
+    // would then send the item again, or report a write that happened as lost).
+    try {
+      this.afterCommit();
+    } catch (err) {
+      console.warn(`  ⚠️  After a commit: ${(err as Error).message}`);
+    }
+    return result;
   }
 
   /**
@@ -824,10 +877,14 @@ export class Store {
     this.checkpointTimer = null;
     this.checkpointer?.close();
     this.checkpointer = null;
+    this.releasedCheckpointer?.close();
+    this.releasedCheckpointer = null;
     this.statements.clear();
     this.vectors.close();
     this.statsCache = null;
-    this.db.close();
+    // `migrateSchema` closes the connection before it refuses an index; closing
+    // it again threw "database is not open" over its explanation.
+    if (this.db.isOpen) this.db.close();
   }
 
   getMeta(key: string): string | null {
@@ -874,6 +931,56 @@ export class Store {
       title: row.title,
       externalId: row.external_id,
     };
+  }
+
+  /**
+   * Batch `pageState()` for `/api/upload/:source/check`: one SQLite query
+   * instead of up to 1,000 synchronous lookups on the main thread.
+   */
+  pageStates(source: string, externalIds: string[]): Map<string, {
+    sourceUpdated: number | null;
+    hash: string | null;
+    inputHash: string | null;
+    embedModel: string;
+    url: string;
+    title: string;
+    externalId: string | null;
+  }> {
+    const out = new Map<string, {
+      sourceUpdated: number | null;
+      hash: string | null;
+      inputHash: string | null;
+      embedModel: string;
+      url: string;
+      title: string;
+      externalId: string | null;
+    }>();
+    if (!externalIds.length) return out;
+    const rows = this.prepare(
+      `SELECT url, title, source_updated, content_hash, input_hash, embed_model, external_id
+       FROM pages
+       WHERE source = ? AND external_id IN (SELECT value FROM json_each(?))`,
+    ).all(source, JSON.stringify([...new Set(externalIds)])) as {
+      url: string;
+      title: string;
+      source_updated: number | null;
+      content_hash: string | null;
+      input_hash: string | null;
+      embed_model: string;
+      external_id: string;
+    }[];
+    for (const row of rows) {
+      out.set(row.external_id, {
+        sourceUpdated: row.source_updated,
+        hash: row.content_hash,
+        inputHash: row.input_hash,
+        embedModel: row.embed_model,
+        url: row.url,
+        title: row.title,
+        externalId: row.external_id,
+      });
+    }
+    return out;
   }
 
   /**
@@ -1196,26 +1303,105 @@ export class Store {
       toVector(row.embedding)]));
   }
 
-  /**
-   * The sources as they are in the config, in config order. Everything that
-   * shows a source name should pass through here.
-   *
-   * There is no layer underneath this any more: the app does not crawl, so
-   * there is no "title the crawl saw" to lay over it. That whole mechanism (the
-   * `meta` key `siteTitle:`, the override map, the precedence rules) has
-   * disappeared along with crawling. Adjusting a title in the config therefore
-   * takes effect right at the next start.
-   */
-  private declared: { id: string; title: string }[] = [];
+  /** Config declarations stay in config order and override matching API labels. */
+  private declared: { id: string; title: string; roles?: string[] }[] = [];
 
-  setSources(sources: { id: string; title: string }[]): void {
-    this.declared = sources.map((s) => ({ ...s }));
+  setSources(sources: { id: string; title: string; roles?: string[] }[]): void {
+    this.declared = sources.map((s) => ({ ...s, ...(s.roles ? { roles: [...s.roles] } : {}) }));
     this.statsCache = null;
+  }
+
+  private apiSources(): RegisteredSource[] {
+    const rows = this.prepare('SELECT id, title, url, roles FROM api_sources ORDER BY id').all() as
+      { id: string; title: string; url: string | null; roles: string | null }[];
+    return rows.map(({ id, title, url, roles }) => {
+      const parsedRoles = parseStoredRoles(roles);
+      return {
+        id,
+        title,
+        ...(url === null ? {} : { url }),
+        ...(parsedRoles ? { roles: parsedRoles } : {}),
+      };
+    });
+  }
+
+  /** Config declarations take precedence, without hiding API-only sources. */
+  sources(): RegisteredSource[] {
+    const declared = new Set(this.declared.map((source) => source.id));
+    return [...this.declared, ...this.apiSources().filter((source) => !declared.has(source.id))];
+  }
+
+  private readableSources(access: SourceAccess): RegisteredSource[] {
+    return this.sources().filter((s) => canAccessSource(s, access.roles, access.overrides));
+  }
+
+  private readSnapshot<T>(read: () => T): T {
+    this.db.exec('BEGIN');
+    try { return read(); } finally { this.db.exec('COMMIT'); }
+  }
+
+  /** Create-only and transactional: concurrent registrations do not rename a source. */
+  registerSource(source: RegisteredSource): SourceRegistration {
+    const configured = this.declared.find((entry) => entry.id === source.id);
+    if (configured) return { source: configured, created: false };
+    const result = this.transaction((): SourceRegistration => {
+      const existing = this.apiSources().find((entry) => entry.id === source.id);
+      if (existing) return { source: existing, created: false };
+      const rolesJson = source.roles?.length ? JSON.stringify(source.roles) : null;
+      this.prepare('INSERT INTO api_sources (id, title, url, roles) VALUES (?, ?, ?, ?)')
+        .run(source.id, source.title, source.url ?? null, rolesJson);
+      this.bumpRevision();
+      return { source, created: true };
+    });
+    this.statsCache = null;
+    return result;
+  }
+
+  async registerSourceAsync(source: RegisteredSource): Promise<SourceRegistration> {
+    const existing = this.sources().find((entry) => entry.id === source.id);
+    if (existing) return { source: existing, created: false };
+    const writer = this.writer();
+    const result = writer ? await writer.registerSource(source) : this.registerSource(source);
+    this.statsCache = null;
+    return result;
+  }
+
+  /**
+   * Removes an API-registered source and its pages. The registration goes
+   * first, in a transaction of its own, and the pages follow in the batches of
+   * `removeSource`: a crash halfway leaves pages of a source that is neither
+   * declared nor registered, and the next start prunes exactly those. A config
+   * source is not ours to remove (the caller refuses it); this store may not
+   * know the config at all (the writer thread never gets `setSources`).
+   */
+  unregisterSource(id: string): { removed: boolean; pages: number } {
+    const removed = this.transaction(() => {
+      const changed = Number(this.prepare('DELETE FROM api_sources WHERE id = ?').run(id).changes) > 0;
+      if (changed) this.bumpRevision();
+      return changed;
+    });
+    const pages = removed ? this.removeSource(id) : 0;
+    this.statsCache = null;
+    return { removed, pages };
+  }
+
+  /** `unregisterSource` on the writer thread when there is one. */
+  async unregisterSourceAsync(id: string): Promise<{ removed: boolean; pages: number }> {
+    const writer = this.writer();
+    const result = writer ? await writer.unregisterSource(id) : this.unregisterSource(id);
+    this.statsCache = null;
+    return result;
+  }
+
+  /** Whether a source comes from the config file rather than from the API. */
+  isDeclaredSource(id: string): boolean {
+    return this.declared.some((source) => source.id === id);
   }
 
   /** What the visitor reads. An unknown id falls back to the id itself. */
   sourceTitle(id: string): string {
-    return this.declared.find((s) => s.id === id)?.title ?? id;
+    // Never per row: see `getChunks`.
+    return this.sources().find((s) => s.id === id)?.title ?? id;
   }
 
   /** Which source ids actually have pages in the index. */
@@ -1228,79 +1414,82 @@ export class Store {
   }
 
   /**
-   * Throws away everything of sources that are no longer in the config. This is
+   * Throws away sources removed from config unless they have an API declaration. This is
    * the only place that erases a whole source, so it returns *what* is gone and
    * not just how much — the count alone is indistinguishable from a source you
    * just removed yourself.
    */
-  pruneSourcesExcept(sources: Set<string>): { source: string; pages: number }[] {
-    const unknown = this.sourceIds().filter((id) => !sources.has(id));
+  pruneSourcesExcept(sources: Set<string>, sourcesOmitted = false): { source: string; pages: number }[] {
+    const registered = new Set(this.apiSources().map((source) => source.id));
+    const unknown = this.sourceIds().filter((id) => !sources.has(id) && !registered.has(id));
+    if (sourcesOmitted && unknown.length) {
+      throw new Error(`Restore the previous "sources" declarations (including roles) for: ${unknown.join(', ')}. ` +
+        'These indexed sources are not API-registered. No pages were removed.');
+    }
     return unknown.map((source) => ({ source, pages: this.removeSource(source) }));
   }
 
-  /**
-   * What is in the index, broken down per source. For the statistics page.
-   *
-   * Deliberately not part of `stats()`: that is requested every 15 seconds by
-   * every open tab, and this count runs over the chunks. On 800,000 chunks that
-   * is hundreds of milliseconds — fine when someone explicitly asks for it, not
-   * as background noise.
-   */
-  detailedStats(): SourceStats[] {
+  // Shared across role selections, not across snapshots: a reused source id
+  // must never inherit its predecessor's counts, dates or model.
+  private countsCache?: { stamp: string; rows: Map<string, SourceCounts> };
+
+  private sourceCounts(): Map<string, SourceCounts> {
+    const stamp = this.snapshotStamp();
+    if (this.countsCache?.stamp === stamp) return this.countsCache.rows;
     const rows = this
       .prepare(
         `SELECT p.source,
-                COUNT(DISTINCT p.id)   AS pages,
-                COUNT(c.id)            AS chunks,
+                COUNT(*) AS pages,
+                SUM((SELECT COUNT(*) FROM chunks c WHERE c.page_id = p.id)) AS chunks,
                 MIN(p.source_updated)  AS oldest,
                 MAX(p.source_updated)  AS newest,
-                COUNT(DISTINCT CASE WHEN p.source_updated IS NULL THEN p.id END) AS withoutDate,
-                MAX(p.fetched_at)      AS lastUploaded
-         FROM pages p LEFT JOIN chunks c ON c.page_id = p.id
+                SUM(p.source_updated IS NULL) AS withoutDate,
+                MAX(p.fetched_at) AS lastUploaded,
+                MIN(NULLIF(p.embed_model, '')) AS firstModel,
+                MAX(NULLIF(p.embed_model, '')) AS lastModel
+         FROM pages p
          GROUP BY p.source`,
       )
-      .all() as {
-      source: string;
-      pages: number;
-      chunks: number;
-      oldest: number | null;
-      newest: number | null;
-      withoutDate: number;
-      lastUploaded: number | null;
-    }[];
+      .all() as unknown as SourceCounts[];
+    const counts = new Map(rows.map((r) => [r.source, r]));
+    this.countsCache = { stamp, rows: counts };
+    return counts;
+  }
 
-    const perSource = new Map(rows.map((r) => [r.source, r]));
-    // From the config, so that a source that is still empty is on the page too
-    // — the same reason as with `stats()`. A source that does have rows but is
-    // no longer in the config would be invisible, and that is exactly the case
-    // you want to see: it disappears at the next start.
-    // One shape for both cases; otherwise the division was in there twice, and
-    // that is exactly the kind of line that diverges at the next change.
-    const toRow = (
-      id: string,
-      title: string,
-      inConfig: boolean,
-      r: (typeof rows)[number] | undefined,
-    ): SourceStats => ({
-      id,
-      title,
-      inConfig,
-      pages: r?.pages ?? 0,
-      chunks: r?.chunks ?? 0,
-      chunksPerPage: r && r.pages ? r.chunks / r.pages : 0,
-      oldestUpdate: r?.oldest ?? null,
-      newestUpdate: r?.newest ?? null,
-      withoutDate: r?.withoutDate ?? 0,
-      lastUpload: r?.lastUploaded ?? null,
+  detailedStats(): SourceStats[] {
+    return this.readSnapshot(() => {
+      const counts = new Map(this.sourceCounts());
+      const declared = this.sources().map(({ id, title }) => {
+        const row = sourceStats(id, title, true, counts.get(id));
+        counts.delete(id);
+        return row;
+      });
+      return [...declared, ...Array.from(counts.values(), (r) => sourceStats(r.source, r.source, false, r))];
     });
+  }
 
-    const out: SourceStats[] = this.declared.map((d) => {
-      const r = perSource.get(d.id);
-      perSource.delete(d.id);
-      return toRow(d.id, d.title, true, r);
+  /** Do not mix a cached registration with counts from its replacement under the same id. */
+  visibleStats(access: SourceAccess): { index: IndexStats; sources: SourceStats[] } {
+    return this.readSnapshot(() => {
+      const allowed = this.readableSources(access);
+      const index: IndexStats = { pages: 0, chunks: 0, sources: [], lastIndexedAt: null, embedModel: null };
+      if (!allowed.length) return { index, sources: [] };
+      const counts = this.sourceCounts();
+      const models = new Set<string>();
+      const sources = allowed.map(({ roles: _roles, ...s }) => {
+        const r = counts.get(s.id);
+        const detail = sourceStats(s.id, s.title, true, r);
+        index.sources.push({ ...s, pages: detail.pages });
+        index.pages += detail.pages;
+        index.chunks += detail.chunks;
+        if (detail.lastUpload !== null) index.lastIndexedAt = Math.max(index.lastIndexedAt ?? detail.lastUpload, detail.lastUpload);
+        if (r?.firstModel) models.add(r.firstModel);
+        if (r?.lastModel) models.add(r.lastModel);
+        return detail;
+      });
+      if (models.size === 1) index.embedModel = [...models][0]!;
+      return { index, sources };
     });
-    for (const r of perSource.values()) out.push(toRow(r.source, r.source, false, r));
-    return out;
   }
 
   stats(): IndexStats {
@@ -1318,12 +1507,11 @@ export class Store {
         }[]
       ).map((r) => [r.source, r.n]),
     );
-    // From the config and not from `pages`: a source with nothing in it yet must
+    // From declarations and not from `pages`: an empty source must
     // be visible, because that is exactly the source you push to first. If it
     // were not in this list, you could not pick it anywhere.
-    const sources = this.declared.map((s) => ({
-      id: s.id,
-      title: s.title,
+    const sources = this.sources().map((s) => ({
+      ...s,
       pages: perSource.get(s.id) ?? 0,
     }));
     const last = this.prepare('SELECT MAX(fetched_at) AS last FROM pages').get()!.last;
@@ -1339,12 +1527,28 @@ export class Store {
     return value;
   }
 
-  /** BM25 candidates; a lower score = a better match, so we flip the sign. */
+  /**
+   * BM25 candidates; a lower score = a better match, so we flip the sign.
+   *
+   * `enough` is how many rows the pruned query has to return to be taken
+   * instead of the full one. `search()` fetches at the ceiling of its
+   * candidate budget (8× the first round) but its first round reads only
+   * `candidates`; demanding the ceiling ran the full query — the expensive
+   * one, over every chunk with a common term — whenever the rare terms
+   * matched fewer than 480 rows, which is nearly always. What the first round
+   * sees is the same either way. A later widening round, which used to run
+   * the full query at its own limit, now sees the pruned list end where it
+   * ends: what it leaves out matches only terms in half of all chunks, which
+   * BM25 scores at about zero.
+   */
   keywordSearch(
     question: string,
     limit: number,
     sources: Set<string> | null = null,
+    enough = limit,
+    cancelled?: () => boolean,
   ): { id: number; score: number }[] {
+    if (cancelled?.()) throw new DOMException('Search cancelled', 'AbortError');
     if (!this.hasFts) return [];
     const terms = ftsTerms(question);
     if (!terms.length) return [];
@@ -1367,7 +1571,8 @@ export class Store {
         : `SELECT f.rowid AS id, bm25(chunks_fts, 1.0, 2.0, 1.5) AS score
            FROM chunks_fts f
            WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?`;
-      const run = (query: string) => (this.prepare(sql).all(query, ...(sources ? [JSON.stringify([...sources])] : []), limit) as {
+      const sourcesJson = sources ? JSON.stringify([...sources]) : null;
+      const run = (query: string) => (this.prepare(sql).all(query, ...(sourcesJson !== null ? [sourcesJson] : []), limit) as {
         id: number;
         score: number;
       }[]).map((r) => ({ id: r.id, score: -r.score }));
@@ -1377,7 +1582,8 @@ export class Store {
       const pruned = this.pruneTerms(terms);
       if (pruned.length < terms.length) {
         const rows = run(ftsQuery(pruned));
-        if (rows.length >= limit) return rows;
+        if (rows.length >= Math.min(limit, enough)) return rows;
+        if (cancelled?.()) throw new DOMException('Search cancelled', 'AbortError');
       }
       return run(ftsQuery(terms));
     } catch (err) {
@@ -1449,18 +1655,24 @@ export class Store {
   vectorSearch(query: Float32Array, limit: number, model = '', sources: Set<string> | null = null,
     cancelled: () => boolean = () => false): { id: number; score: number }[] {
     if (limit <= 0) return [];
+    const pinned = Number(this.getMeta(`embedDim:${model}`));
+    if (pinned && query.length !== pinned) throw dimensionError(model, query.length, pinned);
+    // The cache's own arena, so its blocks are scored where they lie; see
+    // `VectorCache.scoringArena`.
     return topKFromBlocks(query, this.vectors.loadVectors(model, sources, cancelled), limit, () => {
       if (cancelled()) throw new DOMException('Search cancelled', 'AbortError');
-    });
+    }, this.vectors.scoringArena());
   }
 
   /** One SQLite snapshot prevents an upload from replacing candidate ids in between. */
   searchCandidates(question: string, vector: Float32Array | null, limit: number, model: string,
     sources: Set<string> | null, signal?: AbortSignal, cancelled?: () => boolean) {
+    const isCancelled = cancelled ?? (() => signal?.aborted ?? false);
     this.db.exec('BEGIN');
     try {
-      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, cancelled ?? (() => signal?.aborted ?? false)) : [];
-      const keywordHits = this.keywordSearch(question, limit, sources);
+      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, isCancelled) : [];
+      const keywordHits = this.keywordSearch(question, limit, sources, limit, isCancelled);
+      if (isCancelled()) throw new DOMException('Search cancelled', 'AbortError');
       const chunks = this.getChunks([...new Set([...vectorHits, ...keywordHits].map((h) => h.id))]);
       return { vectorHits, keywordHits, chunks };
     } finally {
@@ -1481,11 +1693,17 @@ export class Store {
    * describe the same data, and `search()` starts over.
    */
   searchPassages(question: string, vector: Float32Array | null, limit: number, model: string,
-    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal, cancelled?: () => boolean) {
+    sources: Set<string> | null, refsFor = limit, signal?: AbortSignal, access?: SourceAccess, cancelled?: () => boolean) {
+    const isCancelled = cancelled ?? (() => signal?.aborted ?? false);
     this.db.exec('BEGIN');
     try {
-      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, cancelled ?? (() => signal?.aborted ?? false)) : [];
-      const keywordHits = this.keywordSearch(question, limit, sources);
+      if (access) {
+        const selected = sources;
+        sources = new Set(this.readableSources(access).map((s) => s.id).filter((id) => !selected || selected.has(id)));
+      }
+      const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, isCancelled) : [];
+      const keywordHits = this.keywordSearch(question, limit, sources, refsFor, isCancelled);
+      if (isCancelled()) throw new DOMException('Search cancelled', 'AbortError');
       const ids = [...new Set([...vectorHits.slice(0, refsFor), ...keywordHits.slice(0, refsFor)].map((h) => h.id))];
       return { vectorHits, keywordHits, passages: this.readPassageRefs(ids), stamp: this.snapshotStamp() };
     } finally {
@@ -1574,7 +1792,14 @@ export class Store {
     };
   }
 
-  getChunks(ids: number[]): Map<number, StoredChunk> {
+  getChunks(ids: number[], _signal?: AbortSignal, access?: SourceAccess): Map<number, StoredChunk> {
+    if (!access) return this.readChunks(ids, null);
+    // Check the registration again in the text read's own snapshot. An id may
+    // have been registered with new roles since ranking finished.
+    return this.readSnapshot(() => this.readChunks(ids, new Set(this.readableSources(access).map((s) => s.id))));
+  }
+
+  private readChunks(ids: number[], allowed: Set<string> | null): Map<number, StoredChunk> {
     const out = new Map<number, StoredChunk>();
     if (!ids.length) return out;
     // `json_each`: one statement for every list length (see `loadVectors`).
@@ -1596,12 +1821,18 @@ export class Store {
       source_updated: number | null;
     }[];
 
+    // Once per call, not per row: `sourceTitle` reads `api_sources`, and per
+    // row that was one query per chunk on every question. Read fresh on every
+    // call rather than cached, because the writer thread registers sources on
+    // its own connection and this one (the search worker's) must see them.
+    const titles = new Map(this.sources().map((s) => [s.id, s.title]));
     for (const r of rows) {
+      if (allowed && !allowed.has(r.source)) continue;
       out.set(r.id, {
         id: r.id,
         pageId: r.page_id,
         source: r.source,
-        sourceTitle: this.sourceTitle(r.source),
+        sourceTitle: titles.get(r.source) ?? r.source,
         sourceUpdated: r.source_updated,
         url: r.url,
         anchorUrl: r.anchor_url,
@@ -1620,5 +1851,17 @@ export class Store {
    */
   hasChunks(): boolean {
     return this.prepare('SELECT 1 FROM chunks LIMIT 1').get() !== undefined;
+  }
+}
+
+function parseStoredRoles(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const roles = parsed.filter((r): r is string => typeof r === 'string' && r.trim().length > 0);
+    return roles.length ? roles : undefined;
+  } catch {
+    return undefined;
   }
 }

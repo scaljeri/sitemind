@@ -26,7 +26,7 @@ export async function withItemLock<T>(store: Store, source: string, id: string, 
  * it, so without this bump every unchanged item is skipped forever and keeps
  * its chunks from the old code. See `indexFingerprint`.
  */
-export const EXTRACTOR_VERSION = 3;
+export const EXTRACTOR_VERSION = 5;
 
 /**
  * What, besides the document itself, decides the chunks of a page. Stored in
@@ -77,6 +77,15 @@ export function isUnchanged(
   return Boolean(known && known.url === url && known.embedModel === model && known.hash === hash);
 }
 
+/**
+ * Will this item be extracted whatever its hash turns out to be? Then the
+ * combined `item` job pays: without a stored row or hash, or with `force`,
+ * `isUnchanged` can never hold.
+ */
+export function mustExtract(known: { hash: string | null } | null, force: boolean): boolean {
+  return force || !known || known.hash === null;
+}
+
 /** The same decision for the API and for tests; metadata does not have to go through the model again. */
 export async function ingestItem(item: UploadItem, source: string, cfg: AppConfig, store: Store,
   force = false, signal?: AbortSignal) {
@@ -96,11 +105,14 @@ async function ingestUnlocked(item: UploadItem, source: string, cfg: AppConfig, 
   // Rendering a large markdown body is CPU work of its own; `runJob` moves it
   // off the main thread along with the extraction.
   let rendered: Promise<string> | null = null;
-  // An item the index has never seen gets extracted whatever its hash says, so
-  // rendering and extracting share one round trip to the pool: two of them per
-  // markdown item cost a first upload of 1000 Jira items ~0.5 s of queueing.
+  // An item that is extracted whatever its hash says gets rendering and
+  // extracting in one round trip to the pool: two of them per markdown item
+  // cost a first upload of 1000 Jira items ~0.5 s of queueing. That is a new
+  // item, a forced one, and one whose hash was cleared by a changed
+  // `indexFingerprint` — none of those can end in `isUnchanged`. Vector reuse
+  // does not care where the chunks came from: `indexPage` matches on text.
   const freshStart = Date.now();
-  const fresh = known ? null : await runJob({ kind: 'item', item, chunk: cfg.chunk }, signal);
+  const fresh = mustExtract(known, force) ? await runJob({ kind: 'item', item, chunk: cfg.chunk }, signal) : null;
   const freshMs = Date.now() - freshStart;
   if (fresh) rendered = Promise.resolve(fresh.document);
   const document = () => (rendered ??= runJob({ kind: 'document', item }, signal));

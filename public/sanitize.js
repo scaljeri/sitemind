@@ -4,12 +4,12 @@
  * The content comes from a crawled website by way of a language model: two links
  * in the chain, neither of which we trust. Anything not explicitly allowed is
  * removed — tags, attributes and class names alike. The class check is not just
- * hygiene: it keeps the markup vocabulary in skills/page-render.md and
+ * hygiene: it keeps the markup vocabulary in src/prompts/page-render.md and
  * public/page.css in sync, so that invented classes visibly do nothing instead
  * of seeping through unnoticed.
  */
 
-// H4 was listed here, but not in `skills/page-render.md` and not in `page.css`:
+// H4 was listed here, but not in `src/prompts/page-render.md` and not in `page.css`:
 // so it survived with bare browser styling, in the middle of a page that
 // otherwise has a style of its own. The three places must stay in sync.
 const ALLOWED_TAGS = new Set([

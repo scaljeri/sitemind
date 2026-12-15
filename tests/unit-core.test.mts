@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { truncateToBudget, stripSkillPreamble, tokenCost, parseMode, selectContext } from '../src/answer.js';
-import { retryDelayMs, maySplit, takeBatch, documentSlots, QUESTION_WINDOW_MS, batchByteLimit, nextMsPerByte, BATCH_TARGET_MS, FIRST_BATCH_BYTES } from '../src/embed-batcher.js';
+import { retryDelayMs, maySplit, takeBatch, documentSlots, QUESTION_WINDOW_MS, batchByteLimit, nextMsPerByte, msPerByteAfterTimeout, BATCH_TARGET_MS, FIRST_BATCH_BYTES } from '../src/embed-batcher.js';
 import { decideReuse, isUnchanged } from '../src/ingest.js';
 import {
   IDLE_TIMEOUT_MS, ModelError, ModelOutputError, HostLine, withDeadline, hintForStatus, isCompleteFinish, readTimeout, unwrapError, splitLines, unreachableHint,
@@ -273,6 +273,17 @@ test('Unit — core logic', async (t) => {
     assert.equal(nextMsPerByte(null, 1000, 1000), 1);
     assert.equal(nextMsPerByte(1, 10_000, 1000), 0.7 + 3);
     assert.equal(nextMsPerByte(null, 5, 0), 5);  // no division by zero
+  });
+
+  await t.test('msPerByteAfterTimeout: a missed deadline shrinks the batches that follow', () => {
+    // 120 s spent on 32 KiB without an answer: the cost is at least that.
+    const bytes = 32 * 1024;
+    const after = msPerByteAfterTimeout(1e-4, 120_000, bytes);
+    assert(after >= 120_000 / bytes, String(after));
+    assert(batchByteLimit(after, 131072) < bytes / 10, 'the next batch is no smaller than the one that timed out');
+    // Never lowers an estimate that already says slower.
+    assert.equal(msPerByteAfterTimeout(100, 1000, 1000), nextMsPerByte(100, 1000, 1000));
+    assert.equal(msPerByteAfterTimeout(null, 5, 0), 5);
   });
 
   await t.test('retryDelayMs: a cancelled consumer gets no retry', () => {
@@ -929,6 +940,20 @@ test('Unit — core logic', async (t) => {
     assert.match(reports[0]!, /Shutting down failed: busy/);
   });
 
+  await t.test('createShutdown: a failed listen closes machine and app, then exits 1', async () => {
+    const log: string[] = [];
+    const reports: string[] = [];
+    const shutdown = createShutdown((code) => log.push(`exit ${code}`), (m) => reports.push(m));
+    shutdown.starting(Promise.resolve({ app: closable(log, 'app'), machine: closable(log, 'machine') }));
+    shutdown.fail(new Error('listen EADDRINUSE: address already in use'));
+    assert.equal(shutdown.requested, true);
+    // A signal during that close is the same stop, not a second request.
+    shutdown.onSignal();
+    for (let i = 0; i < 10 && !log.includes('exit 1'); i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(log, ['machine', 'app', 'exit 1']);
+    assert.match(reports[0]!, /EADDRINUSE/);
+  });
+
   await t.test('readSources: a valid list comes back trimmed', () => {
     assert.deepEqual(readSources([{ id: ' jira ', title: ' Jira ' }]), [{ id: 'jira', title: 'Jira' }]);
   });
@@ -1388,6 +1413,38 @@ test('Unit — core logic, round two', async (t) => {
     for (let i = 0; i < 10; i++) cache.set('a', i);
     assert.equal(cache.size, 1);
     assert.equal(cache.get('a'), 9);
+  });
+
+  await t.test('LruMap: a limit of zero stores nothing instead of holding one entry', () => {
+    const cache = new LruMap<string, number>(0);
+    cache.set('a', 1);
+    assert.equal(cache.size, 0);
+    assert.equal(cache.get('a'), undefined);
+  });
+
+  await t.test('topKFromBlocks: equal scores keep arrival order, and a later tie never evicts an earlier one', () => {
+    // Pins what the insertion loop did implicitly, so that a faster structure
+    // cannot change which of two equal passages makes the cut.
+    const b = block([1, 2, 3, 4, 5], [[1, 0], [1, 0], [0.5, 0], [1, 0], [1, 0]]);
+    assert.deepEqual(topKFromBlocks(Float32Array.from([1, 0]), [b], 3, undefined, null).map((h) => h.id), [1, 2, 4]);
+    assert.deepEqual(topKFromBlocks(Float32Array.from([1, 0]), [b], 5, undefined, null).map((h) => h.id), [1, 2, 4, 5, 3]);
+  });
+
+  await t.test('topKFromBlocks: a large K over ascending scores stays O(N log K)', () => {
+    // Every row beats the K-th best, the worst case for a sorted-array insert:
+    // 400,000 rows × K 4096 is ~1.6 billion moves. K reaches 4096 through the
+    // doubling candidate budget in `search`.
+    const rows = 400_000;
+    const matrix = new Float32Array(rows);
+    const ids = new Float64Array(rows);
+    for (let i = 0; i < rows; i++) { matrix[i] = i + 1; ids[i] = i; }
+    const started = performance.now();
+    const out = topKFromBlocks(Float32Array.from([1]), [{ ids, matrix, dim: 1 }], 4096, undefined, null);
+    const elapsed = performance.now() - started;
+    assert.equal(out.length, 4096);
+    assert.equal(out[0]!.id, rows - 1);
+    assert.equal(out[4095]!.id, rows - 4096);
+    assert(elapsed < 1000, `took ${Math.round(elapsed)} ms`);
   });
 
   /* ================= openai.ts ================= */

@@ -3,13 +3,62 @@
  * and `src/neterror.ts`.
  */
 import http from 'node:http';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
-import { HostLine, ModelError, postJson, withDeadline } from '../src/model.js';
+import { HostLine, ModelError, postBytes, postDiscard, postJson, postStream, readLines, withDeadline } from '../src/model.js';
 import { describeFetchError } from '../src/neterror.js';
 import { checkedTest, baseConfig, close, closedPort, listen } from './helpers.mjs';
+
+test('Chat budgets outlast the transport defaults; transport timeouts remain recoverable', async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/body')) res.flushHeaders();
+    if (req.url?.endsWith('/stall')) return;
+    const timer = setTimeout(() => res.end('ok\n'), 1_500);
+    res.on('close', () => clearTimeout(timer));
+  });
+  const host = `http://127.0.0.1:${await listen(server)}`;
+  const original = getGlobalDispatcher();
+  // Compress Undici's five-minute defaults without shortening SiteMind's budget.
+  const transport = new Agent({ headersTimeout: 10, bodyTimeout: 10 });
+  setGlobalDispatcher(transport);
+  try {
+    await t.test('chat can wait for headers, including during warmup', async () => {
+      const [res] = await Promise.all([
+        postStream(host, '/headers', {}, 'ollama', undefined, 10_000),
+        postDiscard(host, '/headers', {}, 'ollama', undefined, 10_000),
+      ]);
+      assert.equal(await res.text(), 'ok\n');
+    });
+    await t.test('early headers do not shorten the first-token wait', async () => {
+      const res = await postStream(host, '/body', {}, 'openai', undefined, 10_000);
+      assert.equal(await res.text(), 'ok\n');
+    });
+    await t.test('a visitor can still cancel a stream after headers', async () => {
+      const visitor = new AbortController();
+      const res = await postStream(host, '/body/stall', {}, 'openai', visitor.signal, 10_000);
+      visitor.abort();
+      await assert.rejects(readLines(res.body!, visitor.signal).next(), { name: 'AbortError' });
+    });
+    await t.test('transport header and body timeouts take the timeout recovery path', async () => {
+      const timeout = (err: unknown) => err instanceof ModelError && err.timedOut && /UND_ERR_/.test(err.message);
+      const res = await fetch(`${host}/body/stall`);
+      await Promise.all([
+        assert.rejects(postBytes(host, '/headers/stall', {}, 'ollama', { timeoutMs: 5_000 }), timeout),
+        assert.rejects(postBytes(host, '/body/stall', {}, 'ollama', { timeoutMs: 5_000 }), timeout),
+        assert.rejects(readLines(res.body!, undefined, { firstTokenBy: Date.now() + 5_000 }).next(), timeout),
+      ]);
+    });
+  } finally {
+    setGlobalDispatcher(original);
+    await transport.destroy();
+    await close(server);
+  }
+});
 
 /**
  * Two protocols on one seam. The pitfall is that Ollama also serves an
@@ -516,3 +565,277 @@ checkedTest('Network errors', async (check) => {
     describeFetchError(Object.assign(new Error('aborted'), { name: 'AbortError' })) === 'timeout',
   );
 });
+
+/**
+ * Review of 2026-11-27: the seam's error classification and detection.
+ */
+checkedTest('Model errors are classified on what the server said', async (check) => {
+  const { looksLikeSystemRoleError, looksLikeKwargsError } = await import('../src/provider.js');
+  const { readTimeout, IDLE_TIMEOUT_MS, get } = await import('../src/model.js');
+  // The message carries the host; a host named "ai-system" made every 400 a
+  // system-role refusal, folded the prompt for good and asked again.
+  const http400 = (detail: string, host = 'http://ai-system:8000') =>
+    new ModelError(`${host}/v1/chat/completions gave HTTP 400: ${detail}`, undefined, 400, false, { detail });
+  check('a host with "system" in it is not a system-role refusal',
+    !looksLikeSystemRoleError(http400('max_tokens is too large')));
+  check('nor is a host whose name reads like role wording',
+    !looksLikeSystemRoleError(http400('max_tokens is too large', 'http://system-prompt-gw:8000')));
+  check('"system" without role wording is not either', !looksLikeSystemRoleError(http400('the system is overloaded')));
+  check('Gemma\'s refusal still is', looksLikeSystemRoleError(http400('System role not supported', 'http://h')));
+  check('…and so is a role list that names system', looksLikeSystemRoleError(http400("Unexpected role 'system'", 'http://h')));
+  check('the kwarg check reads the detail too',
+    !looksLikeKwargsError(new ModelError('http://chat_template_kwargs.invalid/v1 gave HTTP 400: unknown model', undefined, 400, false,
+      { detail: 'unknown model' })));
+
+  // After the first token only data lines restart the idle clock: a server
+  // sending nothing but `: keepalive` comments never timed out.
+  const now = 1_000_000;
+  check('the idle limit runs from the last data line, not the last read',
+    readTimeout({ firstTokenBy: 0, lastDataAt: now - 50_000 }, now).ms === IDLE_TIMEOUT_MS - 50_000);
+
+  // get(): a non-OK body is released, and a timeout says so.
+  let abandoned = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/hang') return; // never answers
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.write('{"partial":');
+    res.on('close', () => { if (!res.writableFinished) abandoned++; });
+  });
+  const host = `http://127.0.0.1:${await listen(server)}`;
+  try {
+    const timeout = await get(host, '/hang', null, 100).then(() => null, (e: unknown) => e);
+    check('a get() that runs out of time is marked timedOut', timeout instanceof ModelError && timeout.timedOut,
+      String(timeout));
+    const notFound = await get(host, '/x', null, 5_000).then(() => null, (e: unknown) => e);
+    for (let i = 0; i < 50 && abandoned === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    check('a get() with an error status releases the body', notFound instanceof ModelError && abandoned === 1,
+      `abandoned=${abandoned}`);
+  } finally {
+    server.closeAllConnections();
+    await close(server);
+  }
+});
+
+checkedTest('Detection does not guess openai when /api/version did not answer', async (check) => {
+  const { detectProtocol } = await import('../src/provider.js');
+  // Ollama serves /v1/models too. When /api/version timed out or dropped the
+  // connection (a busy Ollama), detection fell through to /v1/models, said
+  // "openai", and cached it for the life of the process.
+  let mode: 'drop' | '503' | 'ok' = 'drop';
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/version') {
+      if (mode === 'drop') return void req.socket.destroy();
+      if (mode === '503') { res.statusCode = 503; return void res.end('{}'); }
+      return void res.end(JSON.stringify({ version: '0.9.0' }));
+    }
+    if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'm' }] }));
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  const host = `http://127.0.0.1:${await listen(server)}`;
+  try {
+    const dropped = await detectProtocol(host).then((p) => p, (e: unknown) => e);
+    check('a dropped /api/version is an error to retry, not "openai"', dropped instanceof ModelError, String(dropped));
+    mode = '503';
+    const busy = await detectProtocol(host).then((p) => p, (e: unknown) => e);
+    check('a 5xx on /api/version is too', busy instanceof ModelError, String(busy));
+    mode = 'ok';
+    check('…and nothing was cached: the next attempt finds Ollama', (await detectProtocol(host)) === 'ollama');
+  } finally {
+    await close(server);
+  }
+});
+
+checkedTest('OpenAI stream: in-band errors and a server that ignores stream', async (check) => {
+  const { chatStream, connect } = await import('../src/provider.js');
+  const { ModelOutputError } = await import('../src/model.js');
+  const { outageVerdict } = await import('../src/request.js');
+  const seen: string[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url ?? '');
+    if (req.url === '/api/version') {
+      res.setHeader('content-type', 'application/json');
+      return void res.end(JSON.stringify({ version: '0.9.0' }));
+    }
+    if (req.url === '/v1/models') {
+      res.setHeader('content-type', 'application/json');
+      return void res.end(JSON.stringify({ data: ['busy', 'garbage', 'plain', 'plain-error'].map((id) => ({ id })) }));
+    }
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}') as { model: string; stream?: boolean };
+      if (!body.stream) {
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ choices: [{ message: { content: 'o' } }] }));
+      }
+      if (body.model === 'plain') {
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ choices: [{ message: { content: 'Whole answer' }, finish_reason: 'stop' }] }));
+      }
+      if (body.model === 'plain-error') {
+        res.setHeader('content-type', 'application/json; charset=utf-8');
+        return void res.end(JSON.stringify({ error: { message: 'context length exceeded', code: 400 } }));
+      }
+      res.setHeader('content-type', 'text/event-stream');
+      if (body.model === 'busy') {
+        res.write(`data: ${JSON.stringify({ error: { code: 429, message: 'too many requests' } })}\n\n`);
+      } else {
+        res.write('data: {not json\n\n');
+      }
+      res.end();
+    });
+  });
+  const host = `http://127.0.0.1:${await listen(server)}`;
+  try {
+    const cfg = await baseConfig();
+    const talk = async (model: string) => {
+      const c = { ...cfg, chat: { ...cfg.chat, host, protocol: 'openai' as const, model, warmup: false } };
+      try {
+        for await (const _ of chatStream(c, [{ role: 'user', content: 'hi' }])) { /* drain */ }
+        return null;
+      } catch (err) { return err; }
+    };
+    const busy = await talk('busy');
+    check('a mid-stream 429 keeps its status', busy instanceof ModelError && busy.status === 429, String(busy));
+    check('…so it does not put the app offline', outageVerdict(busy, 1, 1, true, null) === 'none');
+    const garbage = await talk('garbage');
+    check('an unparseable stream line is unusable output, not an outage', garbage instanceof ModelOutputError,
+      String(garbage));
+    const plain = await talk('plain');
+    check('a plain JSON answer to a streaming request is named, not "incomplete"',
+      plain instanceof ModelOutputError && /plain JSON/.test(plain.message) && plain.message.includes('Whole answer'),
+      String(plain));
+    const plainError = await talk('plain-error');
+    check('a 200 JSON error body gives its own message and code',
+      plainError instanceof ModelError && plainError.status === 400 && /context length/.test(plainError.message),
+      String(plainError));
+
+    // An explicitly configured protocol is used, not detected: this server
+    // also has /api/version, and the log said "Connected to Ollama".
+    seen.length = 0;
+    const lines: string[] = [];
+    const c = { ...cfg, chat: { ...cfg.chat, host, protocol: 'openai' as const, model: 'busy', warmup: false }, embed: null };
+    const status = await connect(c, (line) => lines.push(line));
+    check('a configured openai protocol is not overridden by detection',
+      status.ok && lines.some((l) => /OpenAI-compatible/.test(l)) && !lines.some((l) => /Ollama/.test(l)), lines.join(' | '));
+    check('…and /api/version is not asked', !seen.includes('/api/version'), seen.join(', '));
+  } finally {
+    await close(server);
+  }
+});
+
+test('postBytes and readLines bound response/line sizes and cancel reader on timeout', async (t) => {
+  const { ModelOutputError } = await import('../src/model.js');
+  const { EmbedBatcher } = await import('../src/embed-batcher.js');
+
+  await t.test('postBytes refuses a response larger than maxBytes with ModelOutputError', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('x'.repeat(2048));
+    });
+    const host = `http://127.0.0.1:${await listen(server)}`;
+    try {
+      const err = await postBytes(host, '/big', {}, 'ollama', { maxBytes: 512 } as never).then(() => null, (e: unknown) => e);
+      assert(err instanceof ModelOutputError, `expected ModelOutputError, got ${String(err)}`);
+    } finally {
+      await close(server);
+    }
+  });
+
+  await t.test('readLines refuses an unterminated line larger than maxLineChars with ModelOutputError', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('a'.repeat(1024)));
+        controller.close();
+      },
+    });
+    const err = await (async () => {
+      for await (const _ of (readLines as (...a: unknown[]) => AsyncGenerator<string>)(stream, undefined, undefined, 256)) {
+        /* drain */
+      }
+      return null;
+    })().catch((e: unknown) => e);
+    assert(err instanceof ModelOutputError, `expected ModelOutputError, got ${String(err)}`);
+  });
+
+  await t.test('readLines decodes a multibyte character split across network pieces', async () => {
+    const bytes = new TextEncoder().encode('café ☕\nnaïve 🚀');
+    // Cut inside "é" (2 bytes), inside "☕" (3 bytes) and inside the unterminated tail's "🚀" (4 bytes).
+    const cuts = [4, 8, 19, bytes.length];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let from = 0;
+        for (const to of cuts) {
+          controller.enqueue(bytes.slice(from, to));
+          from = to;
+        }
+        controller.close();
+      },
+    });
+    const lines: string[] = [];
+    for await (const line of readLines(stream, undefined)) lines.push(line);
+    assert.deepEqual(lines, ['café ☕', 'naïve 🚀']);
+  });
+
+  await t.test('an OpenAI stream with CRLF line endings and split characters answers in full', async () => {
+    const { chatStream } = await import('../src/provider.js');
+    const event = (o: unknown) => `data: ${JSON.stringify(o)}\r\n\r\n`;
+    const wire = Buffer.from(
+      event({ choices: [{ delta: { content: 'Ünïcödé ' } }] })
+      + event({ choices: [{ delta: { content: '答え' }, finish_reason: 'stop' }] })
+      + 'data: [DONE]\r\n\r\n',
+    );
+    const server = http.createServer((req, res) => {
+      if (req.url !== '/v1/chat/completions') {
+        res.setHeader('content-type', 'application/json');
+        return void res.end(JSON.stringify({ data: [{ id: 'm' }] }));
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      // One byte per write so every multibyte character and every \r\n is split.
+      let i = 0;
+      const next = () => {
+        if (i >= wire.length) return void res.end();
+        res.write(wire.subarray(i, ++i), next);
+      };
+      next();
+    });
+    const host = `http://127.0.0.1:${await listen(server)}`;
+    try {
+      const cfg = await baseConfig();
+      const c = { ...cfg, chat: { ...cfg.chat, host, protocol: 'openai' as const, model: 'm', warmup: false } };
+      let text = '';
+      for await (const token of chatStream(c, [{ role: 'user', content: 'hi' }])) text += token;
+      assert.equal(text, 'Ünïcödé 答え');
+    } finally {
+      await close(server);
+    }
+  });
+
+  await t.test('readLines cancels the underlying reader when a read times out', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true; },
+    });
+    const gen = readLines(stream, undefined, { firstTokenBy: Date.now() + 20 });
+    await assert.rejects(gen.next(), ModelError);
+    // Notice we did NOT call gen.return() yet: timeout itself must cancel the reader.
+    assert.equal(cancelled, true, 'reader was not cancelled on timeout');
+  });
+
+  await t.test('EmbedBatcher cancels an entry if signal aborts during registration', async () => {
+    const cfg = await baseConfig();
+    const batcher = new EmbedBatcher(cfg);
+    const controller = new AbortController();
+    const origSchedule = batcher['schedule'].bind(batcher);
+    let calls = 0;
+    batcher['schedule'] = () => {
+      if (++calls === 1) controller.abort(new Error('aborted mid-register'));
+      origSchedule();
+    };
+    await assert.rejects(batcher.run(['first', 'second'], controller.signal), /aborted mid-register/);
+    assert.equal(batcher['pending'].length, 0, 'aborted entry stayed in pending queue');
+  });
+});
+

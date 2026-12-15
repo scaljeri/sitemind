@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AppConfig } from '../src/config.js';
 import { anchorUrl, chunkPage, splitOversized } from '../src/chunk.js';
-import { extractPage, fenceCode, type Block } from '../src/extract.js';
+import { cellSpans, extractPage, fenceCode, type Block } from '../src/extract.js';
 import { itemAsDocument, type UploadItem } from '../src/upload.js';
 import { renderMarkdown } from '../public/markdown.js';
 import { checkedTest } from './helpers.mjs';
@@ -30,6 +30,32 @@ const block = (text: string, extra: Partial<Block> = {}): Block =>
   ({ text, headingPath: ['Title'], anchor: null, ...extra });
 
 test('Extraction and chunking on the upload path', async (t) => {
+  await t.test('a one-character answer survives under its heading without indexing empty list markers', () => {
+    const url = 'https://x.test/settings';
+    const html = itemAsDocument(item({ id: 's', url, format: 'html', body:
+      '<h2>Retry count</h2><p>3</p><ul><li></li></ul><h2>Transport</h2><p>HTTP</p>' }));
+    assert.deepEqual(chunkPage(extractPage(url, html), CHUNK).map(c => [c.heading, c.text]),
+      [['Retry count', '3'], ['Transport', 'HTTP']]);
+  });
+
+  await t.test('a crawled HTML document resolves stored links against its first declared base', () => {
+    const url = 'https://x.test/docs/index.html';
+    for (const [base, expected] of [['../manual/v2/', '/manual/v2/install'], ['http://[', '/docs/install']] as const) {
+      const body = `<html><head><base href="${base}"><base href="/ignored/"></head>` +
+        '<body><main><p>Read <a href="install">Installation</a>.</p></main></body></html>';
+      const page = extractPage(url, itemAsDocument(item({ id: 'd', url, format: 'html', body })));
+      assert.equal(page.blocks[0]?.text, `Read [Installation](https://x.test${expected}).`);
+      assert.equal(page.url, url);
+    }
+  });
+
+  await t.test('a fragment on another base document is a link, not a local anchor', () => {
+    const url = 'https://x.test/manual';
+    const links = '<p>See <a href="#install">installation</a>.</p>';
+    assert.equal(extractPage(url, `<base href="/reference">${links}`).blocks[0]?.text,
+      'See [installation](https://x.test/reference#install).');
+    assert.equal(extractPage(url, links).blocks[0]?.text, 'See installation.');
+  });
 
   /* ================= extract.ts — site furniture on the upload path ================= */
 
@@ -264,6 +290,35 @@ test('Extraction and chunking on the upload path', async (t) => {
     assert(chunks.every((c) => c.text.length <= 1400), chunks.map((c) => c.text.length).join(','));
     // The overlap still exists where it fits.
     assert(chunks.some((c, i) => i > 0 && c.text.startsWith('Sentence')), chunks.map((c) => c.text.slice(0, 12)).join(' | '));
+  });
+
+  await t.test('chunk: a merged tail overshoots targetChars by less than minChars, never more', () => {
+    // `mergeTinyChunks` appends a remainder below `minChars` to the chunk before
+    // it without checking `targetChars`: a stray tail of a few words is worse
+    // for retrieval than a chunk slightly over the target. That overshoot is
+    // the accepted ceiling — a second tail onto the same chunk, or a tail of
+    // `minChars` or more, would break it.
+    const cfg = { chunk: { targetChars: 400, overlapChars: 80, minChars: 60 } } as unknown as AppConfig;
+    let seed = 0x9e3779b9;
+    const rand = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+    const words = (n: number) => Array.from({ length: n }, () => 'w'.repeat(1 + Math.floor(rand() * 9))).join(' ');
+    let overshot = 0;
+    for (let doc = 0; doc < 400; doc++) {
+      const blocks = Array.from({ length: 1 + Math.floor(rand() * 12) }, () =>
+        block(words(1 + Math.floor(rand() * (rand() < 0.2 ? 150 : 30)))));
+      const chunks = chunkPage({ url: 'https://x.test/m', title: 'T', description: '', language: null, blocks }, cfg);
+      for (const c of chunks) {
+        assert(c.text.length < 400 + 60, `doc ${doc}: ${chunks.map((x) => x.text.length).join(',')}`);
+        if (c.text.length > 400) overshot++;
+      }
+    }
+    // The tail merge does happen on such input; otherwise this test pins nothing.
+    assert(overshot > 0, 'no chunk exceeded targetChars');
   });
 
   /* ================= extract.ts — a link inside a heading ================= */
@@ -615,4 +670,111 @@ checkedTest('What is left of a page', async (check) => {
     withTip.blocks.some((b) => b.text.includes('require version 2')),
     JSON.stringify(withTip.blocks.map((b) => b.text)),
   );
+});
+
+test('Chunking: splitting stays bounded and does not duplicate', async (t) => {
+  const page = (blocks: Block[]) => ({ url: 'https://x.test/p', title: 'T', description: '', language: null, blocks });
+
+  await t.test('splitOversized: a wide table does not blow up', () => {
+    // The header was repeated before every piece, with room for rows of
+    // max(40, limit - header): a 50-column header left 40 characters of data
+    // per piece, and 144 KB became 3,790 chunks and 6.4 MB.
+    const columns = Array.from({ length: 50 }, (_, i) => `Column number ${i} with a long name`);
+    const header = `| ${columns.join(' | ')} |\n|${' --- |'.repeat(50)}\n`;
+    const rows = Array.from({ length: 40 }, (_, r) => `| ${columns.map((_, c) => `v${r}.${c}`).join(' | ')} |`).join('\n');
+    const input = header + rows;
+    const pieces = splitOversized(block(input), 1400);
+    const total = pieces.reduce((n, p) => n + p.text.length, 0);
+    assert(total <= input.length * 2, `${total} characters out of ${input.length}`);
+    for (const piece of pieces) assert(piece.text.length <= 1400, String(piece.text.length));
+  });
+
+  await t.test('splitOversized: a table row is not cut at a sentence end', () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `| row${i} | Done. Shipped in ${i}. | ok |`).join('\n');
+    const header = '| Name | Note | State |\n| --- | --- | --- |\n';
+    const pieces = splitOversized(block(`${header}${rows}`), 300);
+    assert(pieces.length > 1);
+    for (const piece of pieces) {
+      assert(piece.text.startsWith(header), piece.text.slice(0, 60));
+      for (const line of piece.text.slice(header.length).split('\n').filter(Boolean)) {
+        assert.match(line, /^\| row\d+ \| .* \| ok \|$/, line);
+      }
+    }
+  });
+
+  await t.test('splitOversized: a run of blank lines in code makes no empty fence', () => {
+    const code = `first()\n${'\n'.repeat(3000)}second()`;
+    const pieces = splitOversized(block(fenceCode(code), { code: true }), 1400);
+    for (const piece of pieces) {
+      assert(piece.text.replace(/^`+\n|\n`+$/g, '').trim(), JSON.stringify(piece.text.slice(0, 20)));
+    }
+    const together = pieces.map((p) => p.text).join('\n');
+    assert(together.includes('first()') && together.includes('second()'));
+  });
+
+  await t.test('chunk: merging a tiny last chunk does not repeat its overlap', () => {
+    // The last chunk opens with the overlap carried from the one before; merged
+    // back whole, the 90-character sentence stood in that chunk twice.
+    const sentence = 'This ninety character sentence is carried over as overlap into the chunk that follows it.';
+    const chunks = chunkPage(page([
+      block('a'.repeat(700)), block('b'.repeat(600)), block(sentence), block('A short closing line here.'),
+    ]), CHUNK);
+    assert.equal(chunks.length, 1, JSON.stringify(chunks.map((c) => c.text.length)));
+    assert.equal(chunks[0]!.text.split(sentence).length - 1, 1, chunks[0]!.text.slice(-200));
+    assert(chunks[0]!.text.endsWith(`${sentence}\nA short closing line here.`));
+  });
+});
+
+test('Extraction: odd but valid markup', async (t) => {
+  const page = (html: string) => extractPage('https://e.test/p', html);
+  const texts = (html: string) => page(html).blocks.map((b) => b.text);
+
+  await t.test('cellSpans: spans are read the way a browser reads them', () => {
+    // "", "0" and "2px" failed the whole item; rowspan "" counted as the
+    // literal 0 and copied its cell into every later row of the group.
+    assert.deepEqual(cellSpans('', ''), { colSpan: 1, rowSpan: 1 });
+    assert.deepEqual(cellSpans('0', '0'), { colSpan: 1, rowSpan: 0 });
+    assert.deepEqual(cellSpans('2px', ' 3'), { colSpan: 2, rowSpan: 3 });
+    assert.deepEqual(cellSpans('x', undefined), { colSpan: 1, rowSpan: 1 });
+  });
+
+  await t.test('tables: an empty rowspan stays in its row, a long one ends with its group', () => {
+    const [table] = texts(
+      '<table><tr><th colspan="">A</th><th colspan="2px">B</th></tr>' +
+        '<tr><td rowspan="">1</td><td>2</td><td>3</td></tr><tr><td>4</td><td>5</td><td>6</td></tr>' +
+        '<tr><td rowspan="65534">7</td><td>8</td><td>9</td></tr></table>',
+    );
+    assert.equal(table, '| A | B | |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |');
+  });
+
+  await t.test('a second <body> from parse5 is filtered like the first', () => {
+    // The main walk covered both bodies, the filters only the first: furniture,
+    // forms and glued <br> text in the second one reached the chunks.
+    const out = texts(
+      '<p>Real text</p><svg><thead><title><select><select><th><tbody><select><select>' +
+        '<nav>NAVMENU</nav><form>FORMSECRET</form><footer>FOOTERTXT</footer><p>a<br>b</p>',
+    ).join('\n');
+    assert.doesNotMatch(out, /NAVMENU|FORMSECRET|FOOTERTXT/);
+    assert.match(out, /a\nb/);
+  });
+
+  await t.test('a content root that is itself hidden still has its furniture removed', () => {
+    const out = texts('<body><div id="content" aria-hidden="true"><nav>NAVMENU</nav><p>Body text that is real content here.</p></div></body>');
+    assert.deepEqual(out, ['Body text that is real content here.']);
+  });
+
+  await t.test('links: whitespace and angle brackets in an href are encoded', () => {
+    const [text] = texts('<main><p>See <a href="https://e.test/a b\nc>d">here</a> now.</p></main>');
+    assert.equal(text, 'See [here](https://e.test/a%20bc%3Ed) now.');
+  });
+
+  await t.test('anchors: an empty id falls back to the id inside the heading', () => {
+    const [first] = page('<main><h2 id=""><span id="inner">Head</span></h2><p>Paragraph text.</p></main>').blocks;
+    assert.equal(first?.anchor, 'inner');
+  });
+
+  await t.test('language: an empty lang is unknown, a region is dropped and the case folded', () => {
+    assert.equal(page('<html lang=""><body><p>x</p></body></html>').language, null);
+    assert.equal(page('<html lang="EN-us"><body><p>x</p></body></html>').language, 'en');
+  });
 });

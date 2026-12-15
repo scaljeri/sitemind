@@ -22,12 +22,12 @@ parentPort!.on('message', ({ id, method, args, cancellation }) => {
       );
     } else if (method === 'passages') {
       value = store.searchPassages(
-        args.question, args.vector, args.limit, args.model, args.sources, args.refsFor, undefined, cancelled,
+        args.question, args.vector, args.limit, args.model, args.sources, args.refsFor, undefined, args.access, cancelled,
       );
     } else if (method === 'refs') {
       value = store.passageRefs(args.ids);
     } else if (method === 'chunks') {
-      value = store.getChunks(args.ids);
+      value = store.getChunks(args.ids, undefined, args.access);
     } else {
       throw new Error(`Unknown search worker method "${method}".`);
     }

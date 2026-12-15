@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseMode, parseQuestion, parseSources, questionUrl, sameSources, shouldReask,
+  parseMode, parseQuestion, parseSources, questionUrl, sameSources, shouldReask, sourceChangeAction,
 } from '../public/route-state.js';
 import {
   allSelected, checkedState, citeNumber, errorText, finishState, knownSources, nextSources,
@@ -18,9 +18,38 @@ import {
   shouldPollStatus, sourcePickLabel, stripCodeFence,
 } from '../public/view-state.js';
 import { renderMarkdown } from '../public/markdown.js';
+import { numberCitations } from '../public/citations.js';
 import { DEFAULT_LANGUAGE, browserLanguage, isLanguage } from '../public/i18n.js';
 
 test('Unit — frontend', async (t) => {
+
+  await t.test('citations start at one in first-use order and reuse one number per page', () => {
+    const citations = [
+      { n: 1, pageId: 10, url: 'https://docs.test/unused', title: 'Unused' },
+      { n: 3, pageId: 20, url: 'https://docs.test/plugins#use', title: 'Plugins' },
+      { n: 4, pageId: 20, url: 'https://docs.test/plugins#build', title: 'Plugins' },
+      { n: 7, pageId: 30, url: 'https://docs.test/upload', title: 'Upload' },
+    ];
+    const result = numberCitations(citations, [4, 3, 7, 4]);
+    assert.deepEqual([...result.numbers], [[4, 1], [3, 1], [7, 2]]);
+    assert.deepEqual(result.citations.map(({ n, pageId }) => [n, pageId]), [[1, 20], [2, 30]]);
+    assert.equal(citations[2]!.n, 4, 'retrieval numbers stay unchanged for subsequent streaming renders');
+    assert.deepEqual(numberCitations(citations, [99, null]).citations, []);
+  });
+
+  await t.test('citations keep distinct page identities even when their URLs match', () => {
+    const citations = [
+      { n: 1, pageId: 10, pageUrl: 'https://docs.test/same' },
+      { n: 2, pageId: 20, pageUrl: 'https://docs.test/same' },
+    ];
+    assert.deepEqual(numberCitations(citations, [2, 1]).citations.map(({ pageId }) => pageId), [20, 10]);
+    const legacy = [
+      { n: 1, sourceId: 'docs', pageUrl: 'https://docs.test/same', url: 'https://docs.test/same#first' },
+      { n: 2, sourceId: 'docs', pageUrl: 'https://docs.test/same', url: 'https://docs.test/same#second' },
+      { n: 3, sourceId: 'other', pageUrl: 'https://docs.test/same' },
+    ];
+    assert.deepEqual([...numberCitations(legacy, [2, 1, 3]).numbers], [[2, 1], [1, 1], [3, 2]]);
+  });
 
   /* ================= route-state.js ================= */
 
@@ -107,6 +136,18 @@ test('Unit — frontend', async (t) => {
     assert.equal(shouldReask(onScreen, { ...same, question: 'something else' }), true);
     assert.equal(shouldReask(onScreen, { ...same, mode: 'refs' }), true);
     assert.equal(shouldReask(onScreen, { ...same, sources: new Set(['a']) }), true);
+  });
+
+  await t.test('sourceChangeAction: a running answer stops and is not restarted', () => {
+    // Every tick used to start a new answer while the model was still busy
+    // with the last one; now the visitor searches again when the selection is done.
+    const results = { question: 'plugins', view: 'results', cancelled: false };
+    assert.equal(sourceChangeAction({ ...results, busy: true }), 'stop');
+    assert.equal(sourceChangeAction({ ...results, busy: true, cancelled: true }), 'stop');
+    assert.equal(sourceChangeAction({ ...results, busy: false, cancelled: true }), 'url',
+      'the next tick after a stop must not start the answer anyway');
+    assert.equal(sourceChangeAction({ ...results, busy: false }), 'reask');
+    assert.equal(sourceChangeAction({ busy: false, cancelled: false, question: '', view: 'home' }), 'url');
   });
 
   await t.test('shouldReask: a language switch does ask the question again', () => {
@@ -223,6 +264,13 @@ test('Unit — frontend', async (t) => {
     }
   });
 
+  await t.test('finishState: an answer stopped by a source change asks to search again', () => {
+    for (const mode of ['refs', 'page']) {
+      const out = finishState({ complete: false, cancelled: true, hasText: true, citationCount: 2, mode });
+      assert.equal(out.statusKey, 'stream.cancelled');
+    }
+  });
+
   await t.test('finishState: the key follows the mode and whether any text came out', () => {
     assert.equal(finishState({ complete: true, hasText: true, citationCount: 2, mode: 'refs' }).statusKey, 'answer.done');
     assert.equal(finishState({ complete: true, hasText: false, citationCount: 0, mode: 'refs' }).statusKey, 'answer.none');
@@ -273,9 +321,8 @@ test('Unit — frontend', async (t) => {
     for (const url of ['https://wiki.test/a', 'http://x/y', 'obsidian://open?vault=work', 'file:///a.md']) {
       assert.equal(safeSourceHref(url), url, url);
     }
-    // A missing url does not come from here — `groupByPage` always delivers one
-    // — and is returned untouched instead of as '#'.
-    assert.equal(safeSourceHref(undefined), undefined);
+    // A missing url is no link at all: null, so the caller sets no href.
+    assert.equal(safeSourceHref(undefined), null);
   });
 
   await t.test('stripCodeFence: removes the fence that models put around it anyway', () => {
@@ -425,5 +472,111 @@ test('Unit — frontend', async (t) => {
     assert.equal(renderMarkdown('![i](https://x "t") and [l](http://y)', 0),
       '<p><em>i</em> and <a href="http://y" target="_blank" rel="noopener">l</a></p>');
     assert.equal(renderMarkdown('[a] (http://x) [b](ftp://y)', 0), '<p>[a] (http://x) [b](ftp://y)</p>');
+  });
+});
+
+/* Review of 2026-11-27: cancelled answers, the source picker, copying, the list. */
+test('Unit — frontend: answer lifecycle and citations', async (t) => {
+  const { finishState: finish, sourceChangeSettler, safeSourceHref: safeHref } = await import('../public/view-state.js');
+  const { sourceChangeAction: action } = await import('../public/route-state.js');
+  const { listedCitations, renumberCitations } = await import('../public/citations.js');
+
+  await t.test('finishState: a cancelled answer is not presented as finished', () => {
+    for (const mode of ['page', 'refs']) {
+      const got = finish({ complete: false, cancelled: true, hasText: true, citationCount: 2, mode });
+      assert.equal(got.statusKey, 'stream.cancelled');
+      assert.equal(got.showActions, false, 'no copy button on a cut-off answer');
+      assert.equal(got.showFoot, false, 'no source footer either');
+      assert.equal(got.showSources, false);
+      assert.equal(got.showCancelled, true, 'but a visible notice');
+    }
+    const done = finish({ complete: true, hasText: true, citationCount: 2, mode: 'page' });
+    assert.equal(done.showCancelled, false);
+    assert.equal(done.showActions, true);
+  });
+
+  await t.test('source picker: finished, then two quick changes ask again once and cancel nothing', () => {
+    const timers = new Map<number, () => void>();
+    let next = 0;
+    const answer = { busy: false, cancelled: false, question: 'plugins', view: 'results' };
+    const actions: string[] = [];
+    const settle = sourceChangeSettler({
+      apply: () => {
+        const what = action(answer);
+        actions.push(what);
+        if (what === 'reask') answer.busy = true;
+        if (what === 'stop') answer.cancelled = true;
+      },
+      setTimer: ((fn: () => void) => (timers.set(++next, fn), next)) as unknown as typeof setTimeout,
+      clearTimer: ((id: number) => void timers.delete(id)) as unknown as typeof clearTimeout,
+    });
+    settle.change();
+    settle.change();
+    assert.equal(timers.size, 1, 'the second tick replaces the first timer');
+    assert.deepEqual(actions, [], 'nothing happens while ticks keep coming');
+    for (const [id, fn] of [...timers]) (timers.delete(id), fn());
+    assert.deepEqual(actions, ['reask']);
+    assert.equal(answer.cancelled, false);
+    assert.equal(settle.pending, false);
+    settle.flush();
+    assert.deepEqual(actions, ['reask'], 'a flush with nothing pending does nothing');
+
+    // Closing the menu acts at once, without waiting for the timer.
+    answer.busy = false;
+    settle.change();
+    settle.flush();
+    assert.deepEqual(actions, ['reask', 'reask']);
+    assert.equal(timers.size, 0);
+
+    // A new question cancels what was pending.
+    settle.change();
+    settle.cancel();
+    assert.equal(settle.pending, false);
+    assert.equal(timers.size, 0);
+  });
+
+  await t.test('copy: passage numbers become the numbers on screen, code stays as written', () => {
+    const numbers = new Map([[4, 1], [3, 1], [7, 2]]);
+    const raw = '## Plugins\n\nFirst [4]. Again [3][7]. Unknown [9].\n\nCode `[4]`.\n\n```\n[3]\n```\nAfter [7].';
+    assert.equal(renumberCitations(raw, numbers),
+      '## Plugins\n\nFirst [1]. Again [1][2]. Unknown [9].\n\nCode `[4]`.\n\n```\n[3]\n```\nAfter [2].');
+    assert.equal(renumberCitations('open ```\n[4]', numbers), 'open ```\n[4]', 'an unclosed fence runs to the end');
+    assert.equal(renumberCitations('a ` stray [4]\nnext [3]', numbers), 'a ` stray [1]\nnext [1]',
+      'a lone backtick is text');
+    assert.equal(renumberCitations('[4]', new Map()), '[4]');
+  });
+
+  await t.test('listedCitations: an answer without a single [n] still lists its pages', () => {
+    const citations = [
+      { n: 1, pageId: 10, url: 'https://docs.test/a#x' },
+      { n: 2, pageId: 20, url: 'https://docs.test/b' },
+      { n: 3, pageId: 10, url: 'https://docs.test/a#y' },
+    ];
+    const cited = [{ n: 1, pageId: 20, url: 'https://docs.test/b' }];
+    assert.equal(listedCitations(citations, cited, true), cited, 'referenced pages win');
+    assert.deepEqual(listedCitations(citations, [], true).map((c: { n: number; pageId: number }) => [c.n, c.pageId]), [[1, 10], [2, 20]]);
+    assert.deepEqual(listedCitations(citations, [], false), [], 'no text, no list');
+  });
+
+  await t.test('safeSourceHref: a missing url gives no href at all', () => {
+    assert.equal(safeHref(undefined), null);
+    assert.equal(safeHref(''), null);
+  });
+
+  await t.test('latestRequest: cancel and a newer start abort and invalidate earlier requests', async () => {
+    const { latestRequest } = await import('../public/view-state.js');
+    const gate = latestRequest();
+    const first = gate.start();
+    assert.equal(first.current(), true);
+    assert.equal(first.signal.aborted, false);
+    gate.cancel();
+    assert.equal(first.current(), false);
+    assert.equal(first.signal.aborted, true);
+    const second = gate.start();
+    const third = gate.start();
+    assert.equal(second.current(), false);
+    assert.equal(second.signal.aborted, true);
+    assert.equal(third.current(), true);
+    assert.equal(third.signal.aborted, false);
   });
 });

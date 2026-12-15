@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { announcedBytes, authorized, machineGuard, mayAdmit, routePath } from '../request.js';
 import type { AppContext } from './context.js';
-import { busyEstimator, registerUploadRoutes } from './upload.js';
+import { busyEstimator, recordAdmission, registerUploadRoutes, sharedRelease } from './upload.js';
 import { registerMcpRoute } from './mcp.js';
 
 /**
@@ -41,7 +41,7 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
     let inflightBytes = 0;
     const tokens = { upload: ctx.accessToken, mcp: ctx.mcpToken };
     /** One estimate for both 429s on this side; see `retryAfterSeconds`. */
-    const busy = busyEstimator(cfg.server.maxQueuedRequests, cfg.server.uploadConcurrency);
+    const busy = busyEstimator(() => ctx.uploads.queued, cfg.server.uploadConcurrency);
 
     /**
      * Authentication belongs in `onRequest`, ahead of everything else — for
@@ -77,9 +77,13 @@ export function machineRoutes(ctx: AppContext): FastifyPluginAsync {
         });
       }
       inflightBytes += bytes;
-      // `onResponse` also fires on an aborted or failed request, so the counter
-      // does not run away.
-      reply.raw.once('close', () => { inflightBytes -= bytes; });
+      // Released when the response's socket closes — that also fires on an
+      // aborted or failed request, so the counter does not run away — *and*
+      // the upload route's job has settled: items a departed client started
+      // still hold the parsed body. See `sharedRelease`.
+      const admission = sharedRelease(() => { inflightBytes -= bytes; });
+      reply.raw.once('close', admission.hold());
+      recordAdmission(req.raw, admission);
     });
 
     /** Only the upload POST routes and `/mcp` take a body of `maxUploadBytes`; see `instanceOptions`. */

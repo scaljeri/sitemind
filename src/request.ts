@@ -13,7 +13,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { ExtractionError } from './extract.js';
 import { QueueFullError } from './work-queue.js';
-import { IDLE_TIMEOUT_MS, IncompleteAnswerError, ModelError, ModelOutputError, ReasoningBudgetError, ReasoningOnlyError } from './model.js';
+import { IDLE_TIMEOUT_MS, IncompleteAnswerError, LocalModelError, ModelError, ModelOutputError, ReasoningBudgetError, ReasoningOnlyError } from './model.js';
 import { ContextBudgetError, isAnswerLanguage } from './answer.js';
 import type { Source } from './config.js';
 import { StoreWriterError, storageFailureReason } from './storage-error.js';
@@ -89,16 +89,7 @@ export function readQuestion(raw: unknown, max = MAX_QUESTION_CHARS): string {
  * (or no longer does) exist we drop instead of returning zero results for it:
  * sources come and go, shared links stay.
  */
-export function readSourceFilter(raw: unknown, knownIds: Iterable<string>): Set<string> | null {
-  const value = first(raw);
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const known = new Set(knownIds);
-  const chosen = new Set(value.split(',').map((k) => k.trim()).filter((k) => known.has(k)));
-  // Everything chosen is the same as choosing nothing; then there is no need to
-  // filter either, and a new source benefits right away.
-  if (chosen.size === 0 || chosen.size === known.size) return null;
-  return chosen;
-}
+export { readSourceFilter } from './authz.js';
 
 /**
  * The language the answer has to be written in, from `?lang=`. An unknown code
@@ -257,7 +248,8 @@ export function describeError(err: unknown): ClientError {
  * A `ModelOutputError` is the fifth no: the server answered with a body that
  * does not fit (a vector count or a dimension that is off). It carries no
  * status, and that made it look exactly like a refused connection — one item
- * with a dimension mismatch put the app offline for every visitor.
+ * with a dimension mismatch put the app offline for every visitor. A
+ * `LocalModelError` is the sixth: the answer was lost on our side.
  */
 export function countsAsOutage(
   err: unknown,
@@ -267,7 +259,7 @@ export function countsAsOutage(
 ): err is ModelError {
   if (generation !== currentGeneration) return false;
   if (!statusIsOk || !(err instanceof ModelError)) return false;
-  if (err instanceof ModelOutputError) return false;
+  if (err instanceof ModelOutputError || err instanceof LocalModelError) return false;
   return err.status === null || err.status >= 500;
 }
 
@@ -386,8 +378,19 @@ export function machineBanner(
 ): string {
   const what = [hasUploadToken ? '/api/upload' : null, hasMcpToken ? '/mcp' : null].filter(Boolean);
   return what.length
-    ? `  machine-facing side (${what.join(', ')}) → http://${host}:${port}`
-    : `  machine-facing side → http://${host}:${port} (empty: no SITEMIND_ACCESS_TOKEN and no SITEMIND_MCP_TOKEN)`;
+    ? `  machine-facing side (${what.join(', ')}) → ${displayUrl(host, port)}`
+    : `  machine-facing side → ${displayUrl(host, port)} (empty: no SITEMIND_ACCESS_TOKEN and no SITEMIND_MCP_TOKEN)`;
+}
+
+/**
+ * The address to print, not the address to bind. A wildcard such as `0.0.0.0`
+ * means "every interface", and a browser cannot open it (Safari refuses it
+ * outright), so the banner shows `localhost` instead.
+ */
+export function displayUrl(host: string, port: number): string {
+  const wildcard = ['', '0.0.0.0', '::', '[::]', '::0'].includes(host.trim());
+  const shown = wildcard ? 'localhost' : host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${shown}:${port}`;
 }
 
 /**
@@ -605,11 +608,34 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
  * get `maxUploadBytes`, per route. An instance-wide 8 MB let any anonymous
  * client make the public port buffer 8 MB on its way to a 404.
  */
+/**
+ * The log level from the environment. `SITEMIND_LOG_LEVEL` says it exactly;
+ * `SITEMIND_DEBUG=true` is the switch for "show me what it is doing", which
+ * also turns on the step-by-step lines of a question (search, prompt, first
+ * token). An explicit level wins, so `SITEMIND_DEBUG=true` with
+ * `SITEMIND_LOG_LEVEL=trace` keeps trace. Anything other than true/false/1/0
+ * is an error: `SITEMIND_DEBUG=yes` silently doing nothing is the very
+ * "nothing seems to happen" this flag exists for.
+ */
+export function logLevelFromEnv(env: Record<string, string | undefined>): string | undefined {
+  const level = env.SITEMIND_LOG_LEVEL?.trim() || undefined;
+  const raw = env.SITEMIND_DEBUG?.trim().toLowerCase();
+  if (raw === undefined || raw === '' || raw === 'false' || raw === '0') return level;
+  if (raw !== 'true' && raw !== '1') {
+    throw new Error(`SITEMIND_DEBUG must be true or false, not ${JSON.stringify(env.SITEMIND_DEBUG)}.`);
+  }
+  return level ?? 'debug';
+}
+
 export function instanceOptions(logLevel: string | undefined) {
   return {
     // With a `SITEMIND_` prefix like every other variable of this app: a chart
     // that sets LOG_LEVEL=debug globally should not change this log level unasked.
-    logger: { level: logLevel ?? 'warn' },
+    logger: { level: logLevel ?? 'warn', serializers: {
+      // The raw URL carries the question, and on an OIDC callback the authorization code.
+      req: (req: { method: string; routeOptions?: { url?: string } }) =>
+        ({ method: req.method, route: req.routeOptions?.url }),
+    } },
     // Without this, `app.close()` keeps waiting for the hijacked SSE sockets,
     // and then Ctrl+C does not respond as long as a tab is open somewhere.
     forceCloseConnections: true,

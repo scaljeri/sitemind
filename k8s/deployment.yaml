@@ -32,11 +32,9 @@
 #    stays behind and is only processed at the next startup — that works, but a
 #    half-copied backup does not.
 #
-# Note: the app only has access control on *writing* (the token). Reading is open
-# to whoever reaches the port, and an answer cites everything that is indexed. So
-# keep the Service ClusterIP and put an Ingress with authentication in front of
-# it, or a NetworkPolicy — not a LoadBalancer. The same goes for the MCP token:
-# whoever has it searches the whole index.
+# Without Keycloak, reading is open to whoever reaches the Service, and answers
+# cite the whole index. Keep this Service internal and expose it through a
+# trusted Ingress. The optional Keycloak Secret below enables browser auth.
 ---
 apiVersion: v1
 kind: Secret
@@ -92,6 +90,12 @@ spec:
               containerPort: 4173
             # - name: machine
             #   containerPort: 8000
+          # Optional: create this Secret to enable Keycloak. If it is absent,
+          # browser authentication stays disabled.
+          envFrom:
+            - secretRef:
+                name: sitemind-keycloak
+                optional: true
           env:
             # The model servers. The image already sets SITEMIND_HOST=0.0.0.0 and
             # SITEMIND_DB_PATH=/data/index.db itself.
@@ -114,11 +118,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-          # /api/status always returns 200 and puts the model status in the body.
-          # That is intentional here: a model server that is briefly away must not
-          # push the pod into a restart loop — the app retries every 15 s itself.
+          # /api/health is public for probes and ignores a temporary model outage.
+          # It returns 503 only if a worker has stopped and needs a restart.
           readinessProbe:
-            httpGet: { path: /api/status, port: http }
+            httpGet: { path: /api/health, port: http }
             initialDelaySeconds: 5
             periodSeconds: 10
           # /api/health, not /api/status: a probe reads only the status code, and

@@ -121,7 +121,9 @@ Each passage carries:
 ```
 
 `pageId` is the handle you pass to `sitemind_get_page`. Treat it as opaque and
-valid for this index only; it is not a stable public identifier. `url` already
+valid for this index only; it is not a stable public identifier. Deleting a
+page retires its handle, even across restarts. Upgrading an older index keeps
+existing handles, but cannot undo reuse that already happened. `url` already
 carries the `#anchor` of the heading the passage sits under, so it is the link
 to give a reader. `sourceUpdated` is what the source said about its own last
 change, or `null` when it said nothing — `null` means unknown, never old.
@@ -243,9 +245,10 @@ long as the page itself does not change.
 
 ### `sitemind_list_sources`
 
-No arguments, and no paging: the list is the configuration file, a handful of
-entries, returned whole. Every configured source under `sources`, including ones
-that are still empty:
+No arguments, and no paging: the complete source registry is returned under
+`sources`, including empty sources. It combines config declarations and
+persistent API registrations; new registrations are visible without restarting.
+API-registered sources may also include a descriptive `url`:
 
 ```json
 {
@@ -258,7 +261,7 @@ that are still empty:
 
 Call this once at the start if you plan to use the `sources` filter. An unknown
 id in `sources` is an error, and the error names the ids that do exist. A source
-with `pages: 0` is configured but has had nothing pushed to it yet, so filtering
+with `pages: 0` is declared but has had nothing pushed to it yet, so filtering
 on it can only ever come back empty.
 
 ### Annotations
@@ -322,7 +325,11 @@ source, and that judgement belongs to whatever produced the export.
 **Reads are not access-controlled beyond the token.** Anyone holding
 `SITEMIND_MCP_TOKEN` can search everything in the index, and the index inherits
 the permissions of the account that exported into it. There is no per-user or
-per-source authorization. Hand the token out accordingly.
+per-source authorization. In particular, `/mcp` ignores Keycloak roles
+(`KEYCLOAK_REQUIRED_ROLES`, `KEYCLOAK_SOURCE_ROLES`, `sources[].roles`): the
+token carries no user, so it reads every source, restricted ones included, and
+the source listing and empty-result texts reveal their ids and counts. Hand the
+token out accordingly.
 
 ## Why there is no `ask` tool
 

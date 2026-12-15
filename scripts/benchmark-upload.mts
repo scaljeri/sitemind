@@ -1,3 +1,4 @@
+import './isolate-fixture-env.mjs';
 import http from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -52,7 +53,7 @@ try {
     const start = performance.now();
     const result = await run(process.execPath, [new URL('./upload.js', import.meta.url).pathname,
       '--source', 'bench', files, '--url', base, '--token', 'benchmark', '--yes', '--quiet',
-      ...(mode === 'serial-new' ? ['--batch-size', '1', '--concurrency', '1', '--no-check'] : [])]);
+      ...(mode === 'serial-new' ? ['--batch-size', '1', '--concurrency', '1', '--no-check'] : [])], { cwd: dir });
     const ms = performance.now() - start;
     if (!result.stdout.includes(`${count} ${mode === 'bulk-repeat' ? 'skipped' : 'new'}`)) throw new Error(result.stdout);
     console.log(JSON.stringify({ mode, items: count, ms: Math.round(ms), itemsPerSecond: +(count * 1000 / ms).toFixed(1),

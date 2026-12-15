@@ -8,8 +8,7 @@ memory are on-disk sizes of the default quantization (usually Q4_K_M) — reside
 memory sits a little above that. Always check with `ollama show <model>` and
 `ollama list` on your own machine; the library changes faster than this file.
 
-See `OLLAMA.md` for installing and connecting; this document is only about the
-choice.
+See the [quick start](README.md#quick-start) for setup.
 
 ## 1. What the app asks of a model
 
@@ -38,10 +37,9 @@ same time, so the memory of both adds up.
   the chunks.
 - Has to stay strictly with the chunks and **cite every claim** with `[n]`
   (reference mode) or `<a class="ref" href="#source-N">N</a>` (page mode). Leaving
-  out citations is the most common failure of small models (see the table in
-  `OLLAMA.md`).
+  out citations is the most common failure of small models.
 - In **page mode** (the default) it also has to use a fixed vocabulary of ~20 tags
-  and ~25 CSS classes from `skills/page-render.md` correctly, produce no markdown
+  and ~25 CSS classes from `src/prompts/page-render.md` correctly, produce no markdown
   and no code fences, and start with `<article class="doc">`. Everything outside
   that vocabulary is filtered away by `sanitize.js`, so it never goes wrong — but
   a model that does not pick up the classes produces a flat page with only
@@ -134,7 +132,7 @@ unverified.
 
 Memory = on-disk size of the default tag in the Ollama library (September 2026);
 resident adds ~10–20% on top, plus the KV cache. "Dutch" is a judgment based on
-the officially supported languages and the experience in `OLLAMA.md`, not on a
+the officially supported languages and local testing, not on a
 benchmark — reliable ones do not exist for Dutch. Measure for yourself, see §5.
 
 | Model (tag) | Memory | Context (model) | Thinking mode | Instruction following | Dutch | Page mode |
@@ -147,7 +145,7 @@ benchmark — reliable ones do not exist for Dutch. Measure for yourself, see §
 | `qwen3.5:9b` / `:27b` | ~6.6 / ~17 GB | 256K | **Yes, on by default** (hybrid) | Good | Yes (201 languages claimed) | Unknown — not measured yet |
 | `qwen3.6:27b` | ~18 GB | 256K | Probably; check with `ollama show` | Unknown | Unknown | Unknown |
 | `qwen2.5:7b` / `:14b` | ~4.7 / ~9 GB | 32K | No | Good | Reasonable; Dutch not in the official list of 29 | 7b flat, 14b usable |
-| `qwen2.5:32b` | ~19 GB | 32K | No | Very good | Good | Tidiest citations, but swapped on 32 GB (`OLLAMA.md`) |
+| `qwen2.5:32b` | ~19 GB | 32K | No | Very good | Good | Tidiest citations, but swapped on 32 GB |
 | `mistral-small:24b` | ~14 GB | 32K | No | Very good | Good (Dutch officially supported) | Good — the current default |
 | `llama3.1:8b` | ~4.9 GB | 128K | No | Reasonable | Weak; Dutch not official, switches to English | Flat; drops citations |
 | `llama3.2:3b` | ~2.0 GB | 128K | No | Weak for this prompt | Weak | Not suitable |
@@ -181,7 +179,7 @@ Notes on the qwen3 series, because that is where the question was:
 | Model | Memory | Dimensions | Max. input | Multilingual | Note |
 | --- | --- | --- | --- | --- | --- |
 | `bge-m3` | 1.2 GB | 1024 | 8192 tokens | Yes, 100+ languages | The current choice. Chunks of 1400 characters fit comfortably. |
-| `nomic-embed-text` (v1.5) | 274 MB | 768 | 2K tokens (Ollama tag) | No, English | Fast; for a Dutch site noticeably worse (`OLLAMA.md`). |
+| `nomic-embed-text` (v1.5) | 274 MB | 768 | 2K tokens (Ollama tag) | No, English | Fast; for a Dutch site noticeably worse. |
 | `mxbai-embed-large` | 670 MB | 1024 | **512 tokens** | No, English | Too short: a chunk of 1400 characters plus heading path gets truncated. Avoid. |
 | `snowflake-arctic-embed2` | 1.2 GB | 1024 | 8K tokens | Yes; tested on EN/FR/ES/IT/DE, Dutch not mentioned | A genuine alternative to `bge-m3`; no reason to switch without measuring. |
 | `qwen3-embedding:0.6b` / `:4b` | 0.6 / 2.5 GB | up to 4096 (configurable) | 32K / 40K tokens | Yes, 100+ languages | Strong on multilingual benchmarks; 4096 dimensions make the brute-force cosine in `vectorSearch` four times as expensive as 1024. With fewer than 100k chunks that is no problem. |
@@ -218,7 +216,7 @@ This is handled, but not completely.
 
 ## 4. Recommendations per situation
 
-The rule from `OLLAMA.md` still holds: count on roughly twice the size of the chat
+Count on roughly twice the size of the chat
 model in free memory, because the embedding model, the KV cache and the OS need
 room as well.
 
@@ -238,8 +236,8 @@ room as well.
 
 - **Embedding:** `bge-m3`.
 - **Chat:** `mistral-small:24b` (14 GB) is the safe choice and the current
-  default: no thinking mode, Dutch officially supported, good formatting, measured
-  in `OLLAMA.md` (99 s per page, 29 s reference mode on this machine).
+  default: no thinking mode, Dutch officially supported, good formatting
+  (99 s per page, 29 s in reference mode on the test machine).
 - **Worth trying:** `qwen3:30b-a3b-instruct-2507-q4_K_M` (19 GB). Faster per token
   than `mistral-small`, probably better at citations, no thinking mode. On 32 GB
   it is on the edge — this machine (32 GB) already swapped with `qwen2.5:32b` at

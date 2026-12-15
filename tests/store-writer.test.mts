@@ -180,6 +180,34 @@ test('Store writer thread', async (t) => {
       } finally { reopened.close(); }
     });
 
+    await t.test('close() gives up on a writer stuck behind another connection\'s lock after its timeout', async () => {
+      const path = dbPath('close-stuck');
+      const store = new Store(path, { writer: 'thread', groupCommit: { maxItems: 32, maxDelayMs: 60_000 } });
+      const warn = console.warn;
+      const warned: string[] = [];
+      console.warn = (m: string) => { warned.push(m); };
+      const other = new DatabaseSync(path);
+      try {
+        store.warmWriter();
+        // Pending in the writer's group; its flush at close needs the lock held below.
+        const pending = grouped(store, 'stuck', ['alpha block']).catch(() => null);
+        await new Promise((r) => setTimeout(r, 300));
+        other.exec('BEGIN IMMEDIATE');
+        const started = Date.now();
+        store.writerHandle!.close(300);
+        const elapsed = Date.now() - started;
+        assert(elapsed < 2000, `close() waited ${elapsed} ms; the writer's busy timeout won over the close deadline`);
+        assert(warned.some((m) => /did not close in time/.test(m)), warned.join(' | '));
+        other.exec('ROLLBACK');
+        await pending;
+      } finally {
+        console.warn = warn;
+        if (other.isTransaction) other.exec('ROLLBACK');
+        other.close();
+        store.close();
+      }
+    });
+
     await t.test('A writer that dies fails what it had in flight and is replaced; the process carries on', async () => {
       const store = new Store(dbPath('crash'), { writer: 'thread', groupCommit: { maxItems: 32, maxDelayMs: 60_000 } });
       const warn = console.error;

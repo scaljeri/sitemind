@@ -5,10 +5,18 @@
 data/
 # The ingest token lives in here.
 .env
+ca-bundle.pem
+.crawl.json
+.crawl.json.lock
+.crawl.json.*.tmp
+.upload-folder.json
+.upload-folder.json.lock
+.upload-folder.json.*.tmp
 node_modules/
 .git/
 .claude/
 *.md
+!src/prompts/page-render.md
 Dockerfile
 .dockerignore
 tests/

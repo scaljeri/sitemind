@@ -75,3 +75,70 @@ checkedTest('Renderer does not hang', async (check) => {
     renderMarkdown('  ## Heading', 0),
   );
 });
+
+checkedTest('Markdown: tables, links, fences and inline tags at the edges', async (check) => {
+  const intro = 'Intro:\n| a | b |\n|---|---|\n| 1 | 2 |';
+  for (const upload of [false, true]) {
+    const html = renderMarkdown(intro, 0, { upload });
+    check(
+      `a table right under a paragraph line is a table (upload: ${upload})`,
+      html.includes('<p>Intro:</p>') && html.includes('<th>a</th>') && html.includes('<td>2</td>'),
+      html,
+    );
+  }
+
+  const entity = renderMarkdown('use &lt;br&gt; for breaks<br>here', 0, { upload: true });
+  check(
+    'an escaped tag in an upload stays text; a real one passes',
+    entity.includes('use &lt;br&gt; for breaks<br>here'),
+    entity,
+  );
+
+  const wiki = renderMarkdown('[Foo](https://en.wikipedia.org/wiki/Foo_(bar)) after', 0);
+  check(
+    'a url with one level of parentheses keeps them',
+    wiki.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"') && wiki.endsWith('</a> after</p>'),
+    wiki,
+  );
+  const unbalanced = renderMarkdown('[x](http://x(y)', 0);
+  check('an unbalanced ( in a url still links as before', unbalanced.includes('href="http://x(y"'), unbalanced);
+
+  const tilde = renderMarkdown('~~~\n# comment\n~~~\n\n## After', 0, { upload: true });
+  check(
+    'a ~~~ fence is a code block',
+    tilde.includes('<pre><code># comment</code></pre>') && tilde.includes('<h2>After</h2>'),
+    tilde,
+  );
+  const nested = renderMarkdown('````\n```js\ninner\n```\n````\n\n## After', 0, { upload: true });
+  check(
+    'a ```` fence is not closed by an inner ```',
+    nested.includes('<pre><code>```js\ninner\n```</code></pre>') && nested.includes('<h2>After</h2>'),
+    nested,
+  );
+  const mixed = renderMarkdown('~~~\ncode\n```\n# still code\n~~~', 0, { upload: true });
+  check('a fence closes only with its own character', !mixed.includes('<h1>'), mixed);
+  const stray = renderMarkdown('````\nnot code\n```', 0);
+  check('a fence without a long enough closer stays literal', !stray.includes('<pre>'), stray);
+  const typing = renderMarkdown('````\n# typing', 0, { streaming: true });
+  check('while streaming an open ```` fence runs to the end', typing.includes('<pre><code># typing</code></pre>'), typing);
+
+  const within = (ms: number, fn: () => void): boolean => {
+    const start = Date.now();
+    fn();
+    return Date.now() - start < ms;
+  };
+  for (const [name, input] of [
+    ['unclosed link targets', '[](http://a'.repeat(20_000)],
+    ['unbalanced parentheses in link targets', '[a](http://a(b'.repeat(20_000)],
+    ['unclosed long fences before short closers', '````a\n'.repeat(20_000) + '```\n'.repeat(20_000)],
+    ['fences of growing length', Array.from({ length: 20_000 }, (_, i) => '`'.repeat(3 + (i % 200))).join('\n')],
+    ['pipe lines under a paragraph', 'x|\n'.repeat(20_000) + '|-|'],
+    ['unclosed inline tags', '<br x'.repeat(20_000)],
+  ] as const) {
+    check(
+      `renderMarkdown stays linear on ${name}`,
+      within(1000, () => renderMarkdown(input, 0, { upload: true })),
+      'ran longer than a second',
+    );
+  }
+});

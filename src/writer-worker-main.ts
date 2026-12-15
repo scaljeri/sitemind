@@ -36,6 +36,15 @@ parentPort!.on('message', ({ id, op, args }: { id: number; op: string; args: any
     case 'remove':
       try { reply(id, store.removePage(args.key)); } catch (err) { fail(id, err); }
       return;
+    case 'source':
+      // This store never got `setSources`, so its `declared` list is empty and
+      // it cannot see a config source of the same id. The main thread checks
+      // against its own `sources()` before it sends (`registerSourceAsync`).
+      try { reply(id, store.registerSource(args)); } catch (err) { fail(id, err); }
+      return;
+    case 'unregister':
+      try { reply(id, store.unregisterSource(args.id)); } catch (err) { fail(id, err); }
+      return;
     case 'stats':
       reply(id, { groupCommits: store.groupCommits, checkpoints: store.checkpoints });
       return;

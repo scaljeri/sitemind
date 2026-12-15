@@ -17,6 +17,9 @@ export interface AppContext {
   answers: WorkQueue;
   uploads: WorkQueue;
   connection: ModelConnection;
+  authEnabled: boolean;
+  /** Per-source role overrides from `KEYCLOAK_SOURCE_ROLES`. */
+  sourceRoles: Readonly<Record<string, readonly string[]>>;
   /** The write token; `null` means the upload routes do not exist. */
   accessToken: string | null;
   /** The read token for `/mcp`; `null` means `/mcp` does not exist. */

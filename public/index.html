@@ -88,6 +88,9 @@
                one, Escape closes and hands focus back to the button. -->
           <div class="langpick-menu" id="langpick-menu" data-field="langpick-menu" role="group" aria-label="Language" data-i18n-attr="aria-label:language.label" hidden></div>
         </div>
+        <form action="/auth/logout" method="post" data-auth-logout hidden>
+          <button class="ghost" type="submit" data-i18n="auth.logout">Sign out</button>
+        </form>
       </div>
     </header>
 
@@ -116,6 +119,12 @@
 
       <!-- Page mode (the default): the model supplies the layout itself. -->
       <section class="page" data-panel="page" tabindex="-1" aria-label="Answer" data-i18n-attr="aria-label:answer.label">
+        <!-- Shown when a source change cut the answer off. Not a live region: the
+             status line next to the answer already announces the same sentence. -->
+        <div class="notice" data-field="cancelled" hidden>
+          <span data-i18n="stream.cancelled">Stopped because the sources changed; search again to use the new selection.</span>
+          <button class="ghost" type="button" data-action="reask" data-i18n="search.again">Search again</button>
+        </div>
         <div class="page-body" data-field="page"></div>
         <p class="sr-only" role="status" data-field="page-status"></p>
         <div class="page-foot" hidden data-field="page-foot">
@@ -135,6 +144,13 @@
       <!-- Referentiemodus (?refs=true): antwoord in Markdown plus bronkaarten. -->
       <section class="results" data-panel="results">
         <h2 class="question" data-field="question" tabindex="-1"></h2>
+
+        <!-- Shown when a source change cut the answer off. Not a live region: the
+             status line next to the answer already announces the same sentence. -->
+        <div class="notice" data-field="cancelled" hidden>
+          <span data-i18n="stream.cancelled">Stopped because the sources changed; search again to use the new selection.</span>
+          <button class="ghost" type="button" data-action="reask" data-i18n="search.again">Search again</button>
+        </div>
 
         <div class="answer-card">
           <div class="answer-head">
@@ -161,6 +177,7 @@
       <div>
         <strong data-field="offline-title">No connection to Ollama</strong>
         <p data-field="offline-text"></p>
+        <p data-field="reconnect-error" role="alert" data-i18n="server.quiet" hidden>The server is not responding yet; reload the page in a moment.</p>
       </div>
       <button class="ghost" type="button" data-action="reconnect" data-i18n="reconnect">Reconnect</button>
     </div>

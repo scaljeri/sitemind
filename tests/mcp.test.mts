@@ -14,13 +14,14 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
 import { joinChunks, longestOverlap } from '../src/mcp.js';
+import { SECURITY_HEADERS } from '../src/request.js';
 import { listen, close, fakeModel } from './helpers.mjs';
 
 interface RpcResponse {
@@ -206,6 +207,48 @@ test('MCP', async (t) => {
       assert(body?.error || body?.result?.isError, JSON.stringify(body));
     });
 
+    await t.test('query and sources are bounded like the HTTP API, and nothing too long is embedded', async () => {
+      let largestEmbed = 0;
+      const watch = (req: http.IncomingMessage) => {
+        largestEmbed = Math.max(largestEmbed, Number(req.headers['content-length'] ?? 0));
+      };
+      model.on('request', watch);
+      try {
+        // Over the HTTP API's 1000 code points: a tool error that says the limit.
+        const over = await callTool('sitemind_search_passages', { query: 'x'.repeat(1001) });
+        assert.equal(over.body?.result?.isError, true, JSON.stringify(over.body));
+        assert.match(over.body!.result!.content![0]!.text, /1001 characters; 1000 is the maximum/);
+        // 1000 emoji are 2000 UTF-16 units and still one allowed question.
+        const emoji = await callTool('sitemind_search_passages', { query: '\u{1F600}'.repeat(1000) });
+        assert.equal(emoji.body?.result?.isError, undefined, JSON.stringify(emoji.body));
+        largestEmbed = 0;
+        // Megabytes are refused by the schema before anything is embedded.
+        const huge = await callTool('sitemind_search_passages', { query: 'x'.repeat(2_000_000) });
+        assert(huge.body?.error || huge.body?.result?.isError, JSON.stringify(huge.body).slice(0, 300));
+        const many = await callTool('sitemind_search_passages', {
+          query: 'leave', sources: Array.from({ length: 5000 }, () => 'handbook'),
+        });
+        assert(many.body?.error || many.body?.result?.isError, JSON.stringify(many.body).slice(0, 300));
+        const longId = await callTool('sitemind_search_passages', { query: 'leave', sources: ['h'.repeat(100_000)] });
+        assert(longId.body?.error || longId.body?.result?.isError, JSON.stringify(longId.body).slice(0, 300));
+        assert.equal(largestEmbed, 0, 'a refused query must not reach the embedder');
+      } finally {
+        model.off('request', watch);
+      }
+    });
+
+    await t.test('an MCP response carries the same security headers as every other route', async () => {
+      const res = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          authorization: 'Bearer read-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++sequence, method: 'tools/list', params: {} }),
+      });
+      await res.text();
+      assert.equal(res.status, 200);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) assert.equal(res.headers.get(name), value, name);
+    });
+
     await t.test('search reports how far the ranking goes and how to continue', async () => {
       const first = await callTool('sitemind_search_passages', { query: 'leave portal paragraph', limit: 3 });
       const page1 = first.body!.result!.structuredContent as {
@@ -374,6 +417,24 @@ test('MCP', async (t) => {
       assert.equal((await rpc('tools/list', {}, 'write-token')).status, 401);
     });
 
+    await t.test('API sources appear and can be searched without restarting MCP', async () => {
+      const source = { id: 'runtime-docs', title: 'Runtime docs', url: 'https://runtime.example/' };
+      const registration = await app.inject({ method: 'POST', url: '/api/upload',
+        headers: { authorization: 'Bearer write-token' }, payload: source });
+      assert.equal(registration.statusCode, 201, registration.body);
+      const listing = await callTool('sitemind_list_sources');
+      const sources = listing.body?.result?.structuredContent?.sources as { id: string; title: string; url?: string }[];
+      assert.ok(sources.some((entry) => entry.id === source.id && entry.title === source.title && entry.url === source.url));
+      const result = await upload(source.id, { id: 'runtime-page', url: `${source.url}page`, format: 'html',
+        body: '<h1>Runtime plugins</h1><p>Plugins can be registered while the server is running.</p>' });
+      assert.equal(result.new, 1, JSON.stringify(result));
+      const search = await callTool('sitemind_search_passages', { query: 'plugins', sources: [source.id] });
+      assert.notEqual(search.body?.result?.isError, true);
+      const passages = search.body?.result?.structuredContent?.passages as { source: string; sourceTitle: string }[];
+      assert.ok(passages.length > 0);
+      assert.ok(passages.every((entry) => entry.source === source.id && entry.sourceTitle === source.title));
+    });
+
     await t.test('A query string on /mcp does not walk past the token check', async () => {
       // The guard compared `req.url`, which carries the query string, so
       // `POST /mcp?x=1` was unequal to `/mcp`, returned early from the hook and
@@ -388,6 +449,70 @@ test('MCP', async (t) => {
         const ok = await rpc('tools/list', {}, 'read-token', url);
         assert.equal(ok.status, 200, `good token, ${suffix}`);
         assert.equal((ok.body?.result?.tools ?? []).length, 3, `tools missing on ${suffix}`);
+      }
+    });
+
+    await t.test('A client handshake works end to end: initialize, initialized, list, call', async () => {
+      // What an AI client really does on connect. The other cases jump straight
+      // to tools/list, which a stateless server allows; a client does not.
+      const init = await rpc('initialize', {
+        protocolVersion: '2025-11-25', capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      });
+      assert.equal(init.status, 200);
+      const info = init.body?.result as unknown as {
+        protocolVersion: string; serverInfo: { name: string }; capabilities: { tools?: object };
+      };
+      assert.equal(info.serverInfo.name, 'sitemind');
+      assert.ok(info.capabilities.tools, 'tools capability missing');
+      assert.equal(typeof info.protocolVersion, 'string');
+
+      const initialized = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          authorization: 'Bearer read-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+      await initialized.arrayBuffer();
+      assert.equal(initialized.status, 202, 'a notification gets 202 and no body');
+
+      const tools = await rpc('tools/list', {});
+      assert.deepEqual((tools.body?.result?.tools ?? []).map((tool) => tool.name).sort(),
+        ['sitemind_get_page', 'sitemind_list_sources', 'sitemind_search_passages']);
+      const search = await callTool('sitemind_search_passages', { query: 'plugins', limit: 3 });
+      const passages = (search.body?.result?.structuredContent as { passages: { pageId: number }[] }).passages;
+      const page = await callTool('sitemind_get_page', { pageId: passages[0]!.pageId });
+      assert.notEqual(page.body?.result?.isError, true);
+      assert.ok(page.body?.result?.content?.[0]?.text, 'get_page returned no text');
+    });
+
+    await t.test('The Bearer scheme is case-insensitive, the token is not', async () => {
+      const send = async (authorization: string) => {
+        const res = await fetch(`${base}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization },
+          body: JSON.stringify({ jsonrpc: '2.0', id: ++sequence, method: 'tools/list' }),
+        });
+        await res.arrayBuffer();
+        return res.status;
+      };
+      assert.equal(await send('bearer read-token'), 200);
+      assert.equal(await send('BEARER   read-token  '), 200);
+      assert.equal(await send('Bearer READ-TOKEN'), 401);
+      assert.equal(await send('Basic read-token'), 401);
+      assert.equal(await send('read-token'), 401);
+      assert.equal(await send('Bearer read-token-and-more'), 401);
+    });
+
+    await t.test('Only POST exists: GET and DELETE on /mcp still need the token', async () => {
+      // Stateless means no server-sent stream to GET and no session to DELETE.
+      for (const method of ['GET', 'DELETE']) {
+        const anonymous = await fetch(`${base}/mcp`, { method });
+        await anonymous.arrayBuffer();
+        assert.notEqual(anonymous.status, 200, `${method} without a token`);
+        const authed = await fetch(`${base}/mcp`, { method, headers: { authorization: 'Bearer read-token' } });
+        await authed.arrayBuffer();
+        assert.notEqual(authed.status, 200, `${method} with a token`);
       }
     });
 
@@ -486,6 +611,26 @@ test('MCP', async (t) => {
       const res = await without.inject({ method: 'POST', url: '/mcp', payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
       assert.equal(res.statusCode, 404);
     } finally { await without.close(); await close(model2); }
+  });
+
+  await t.test('A token of only whitespace keeps /mcp off, it does not open it', async () => {
+    // Compose passes `${SITEMIND_MCP_TOKEN:-}`: an unset variable arrives as an
+    // empty string. That must mean "off", never "every token matches".
+    for (const token of ['', '   ']) {
+      const { app: blank } = await createApp({ ...cfg, dbPath: join(dir, `blank-${token.length}.db`) }, 'write-token', token);
+      try {
+        const res = await blank.inject({ method: 'POST', url: '/mcp',
+          headers: { authorization: `Bearer ${token}` }, payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+        assert.equal(res.statusCode, 404, JSON.stringify(token));
+      } finally { await blank.close(); }
+    }
+  });
+
+  await t.test('compose.yaml passes SITEMIND_MCP_TOKEN into the container', () => {
+    // It passed only the upload token, so MCP stayed off in Docker however the
+    // .env was filled in, and nothing said why.
+    const compose = readFileSync(new URL('../compose.yaml', import.meta.url), 'utf8');
+    assert.match(compose, /^\s+SITEMIND_MCP_TOKEN: "\$\{SITEMIND_MCP_TOKEN:-\}"$/m);
   });
 
   await t.test('With a machine port both /mcp and /api/upload move to the second instance', async () => {

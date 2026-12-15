@@ -11,6 +11,92 @@ node scripts/upload.js --source jira ./export
 The folder holds one or more `.json` files. Each file is a single item or an
 array of items.
 
+Every item is identified by its `id` within the source, and a SHA-256 hash of
+its content decides whether a repeated upload changed it. Unchanged items are
+skipped, changed items replace their old version, and nothing is ever removed
+because it is missing from an upload. See
+[Identity and updates](#identity-and-updates-id-plus-a-content-hash).
+
+## Uploading a folder of documents
+
+For ordinary documents instead of prepared JSON, install the project
+dependencies with `npm ci` and run:
+
+```bash
+node scripts/upload-folder.js --source local-docs --title "Local documents" ./documents
+```
+
+Without arguments it asks for the SiteMind URL, source ID, title and folder path.
+`.upload-folder.json` in the current directory keeps that URL as `url`, the
+default for every source (it beats `SITEMIND_URL`; `--url` replaces it), and
+each source's settings and latest run under `sources`, so a rerun needs only `--source local-docs`; flags given on a
+rerun replace the saved values. Tokens are never saved there.
+
+It reads `SITEMIND_ACCESS_TOKEN` and `SITEMIND_URL` from `.env` or the environment,
+and registers the source automatically if needed. No new environment settings
+are required. Use `--url` to override the API address and `--timeout` to override
+the upload silence limit (`SITEMIND_TIMEOUT_MS`, default 120 seconds). Streaming
+keepalives allow slow embedding to continue, just as with the JSON uploader.
+
+Supported extensions, case-insensitively: `.txt`, `.md`, `.markdown`, `.html`,
+`.htm`, `.pdf` and `.docx`. Text and Markdown stay in their original formats;
+PDF becomes plain text, and DOCX becomes HTML to preserve headings and tables.
+Extraction happens locally, without a document conversion service. PDF requires
+selectable/searchable text; there is no OCR or password prompt. DOCX images are
+not embedded or followed, and old binary `.doc` files are skipped with a hint
+to convert them first. PDF reading order, columns and tables may not retain
+their visual layout. Text files must be UTF-8 or BOM-marked UTF-16.
+
+Subfolders are included. Hidden entries, symbolic links and special files are
+ignored. Unsupported extensions count as skipped; unreadable, corrupt or empty
+documents count as failed without preventing the remaining files from uploading.
+The terminal shows progress and final new/updated/skipped/failed counts; any
+failure exits with code 1. Three consecutive requests without an HTTP response
+stop the run and report the remaining files as not sent. An empty folder or
+one with no supported documents also exits with code 1.
+
+The relative filename becomes the title, the file modification time becomes
+`lastUpdated`, and the absolute `file://` URL determines the stable item ID.
+Rerunning from the same location skips unchanged content. Renaming or moving a
+file creates a new item, and removing it from disk never deletes the stored
+version. Citations contain local paths: browsers may block `file://` links from
+the website, and visitors on other machines cannot access them.
+
+Files are read one at a time, with a 64 MiB input limit and an 8 MiB extracted
+text limit. The API's `server.maxUploadBytes` still limits the serialized request,
+so JSON escaping can make a document too large even below the text limit.
+Split large documents or raise the API limit when appropriate. For all options:
+
+```bash
+node scripts/upload-folder.js --help
+```
+
+## Registering sources
+
+Before uploading items to a new source, send `POST /api/upload` with the upload
+bearer token and an object containing `id`, `title` and an optional HTTP(S)
+`url`. The URL describes the source; SiteMind never fetches it.
+
+The source is stored in SQLite, appears immediately in source discovery, and
+survives restarts. A new source returns HTTP 201 with `{ source, created: true }`;
+an existing ID returns HTTP 200 with its existing metadata and `created: false`.
+Registration does not rename existing sources or replace their metadata.
+Sources in `sitemind.config.json` still work and take precedence on an ID
+collision. An empty `"sources": []` supports an API-managed installation.
+Removing a configured source still cleans its pages up at startup, unless that
+ID was also registered through the API. API-registered sources are not pruned.
+
+For websites, `scripts/crawl.js` handles registration automatically:
+
+```bash
+node scripts/crawl.js --source docs --title "Documentation" https://docs.example.com/
+```
+
+The script reads `SITEMIND_ACCESS_TOKEN` from `.env`, registers the source if
+needed, and then uploads the pages. The token is sent only to SiteMind.
+For a website that accepts Bearer authentication, set a separate
+`CRAWL_TOKEN` in `.env`; that token is sent only to the crawled origin.
+
 ## The item
 
 ```json
@@ -205,14 +291,57 @@ embedding/waiting and storage. Request-level `timings` give queue and total
 milliseconds. Parallel per-item durations overlap; they are not wall-clock totals.
 
 
-## Identity and metadata
+## Identity and updates: `id` plus a content hash
 
-The key is `(source, id)`. A new upload with that key replaces the same item.
-Different sources or IDs remain independent even if their URLs match. When only
-the URL or `lastUpdated` changes, the response says `updated` and embeddings are
-reused. Duplicate IDs within one request are reported as failed items; different
-IDs may share a URL. The upload script checks duplicate IDs across the entire run.
-Legacy records without a content hash are processed even if their date matches.
+Everything SiteMind does with a repeated upload rests on two things:
+
+1. **The `id` decides *which* item it is.** The key is `(source, id)`. Not the
+   URL, not the title, not the content.
+2. **A SHA-256 hash of the content decides *whether* it changed.** The app
+   hashes the document it builds from `body`, `format` and `title`, and
+   stores that hash with the item.
+
+What happens when an item arrives:
+
+| The source already has this `id`? | Content hash | Result |
+| --- | --- | --- |
+| no | — | `new`: extracted, chunked, embedded, stored. |
+| yes | same | `skipped`. If only `url` or `lastUpdated` changed: `updated`, metadata only, no new embeddings. |
+| yes | different | `updated`: the old chunks are replaced by the new ones. Embeddings of passages that did not change are reused. |
+| yes | different, but no text left after extraction | `failed`: the old version stays. |
+
+`lastUpdated` plays no part in this decision. It only weighs recent content
+higher in search results. A changed body with an unchanged date is still
+replaced; a new date on identical content re-embeds nothing.
+
+Consequences:
+
+- **Same content under another `id` is a second item.** SiteMind does not
+  deduplicate on content. Two copies are both stored and both citable.
+- **A new `id` for the same page is a new item, and the old one stays.** An
+  item missing from an upload is never deleted. Remove it explicitly (see
+  below).
+- **So the `id` must be stable.** The script that produces the items owns
+  that. Derive the `id` from something that does not change when the page
+  changes: a database key, a ticket number, a file path.
+- Different sources, or different ids, may share a URL. Duplicate ids within
+  one request fail; `scripts/upload.js` checks for duplicate ids across the
+  whole run and reports ids that share a URL.
+
+The `id` each bundled script uses:
+
+| Script | `id` | A new item when… |
+| --- | --- | --- |
+| `scripts/crawl.js` | SHA-256 of the page URL after redirects, without `#fragment` | the URL changes, including `?query` variants, a trailing `/`, or `http` vs `https`. |
+| `scripts/upload-folder.js` | SHA-256 of the file's absolute `file://` URL | the file is renamed or moved, or the folder is uploaded from another location. |
+| `scripts/jira.js` | Jira's numeric issue id | never within the project: the id survives a key change. An issue moved to another project lands in that project's source. |
+| `scripts/upload.js` | the `id` field in your JSON | your export changes it. |
+
+Changing the extraction or chunk settings (`chunk.*` in the config, or a new
+SiteMind version that extracts differently) clears the stored hashes. The next
+upload processes every item again, reusing unchanged vectors. `--force`
+does the same on request. Legacy records without a content hash are processed
+even if their date matches.
 
 ## Deleting an item
 
