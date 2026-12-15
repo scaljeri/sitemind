@@ -571,7 +571,7 @@ function renderCitations(citations) {
     // and then it is noise instead of answer. Two sources can both have a page
     // "Aan de slag", and then this is the only way to see where a source comes
     // from.
-    if (page.source && (state.config?.sources?.length ?? 0) > 1) {
+    if (page.source && (page.sourceId === 'sitemind-help' || (state.config?.sources?.length ?? 0) > 1)) {
       a.append(
         Object.assign(document.createElement('span'), {
           className: 'source-origin',

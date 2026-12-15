@@ -477,7 +477,11 @@ test('Storage — write side, FTS and WAL', async (t) => {
       } finally { store.close(); }
     });
 
-    const until = async (condition: () => boolean, ms = 5000) => {
+    // 30 s, not 5: these wait for "a checkpoint happens", not for how fast.
+    // A checkpoint ends in an fsync, and on the Pi's SD card under load one
+    // took 2-21 s, so 5 s failed "the paused writer got its checkpoint" while
+    // nothing was wrong. A passing check returns as soon as it holds.
+    const until = async (condition: () => boolean, ms = 30_000) => {
       const deadline = Date.now() + ms;
       while (!condition() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
       return condition();
@@ -556,6 +560,15 @@ test('Storage — write side, FTS and WAL', async (t) => {
       // the writes stop, and then there is nothing left to catch up with.
       const store = new Store(dbPath('catch-up'), { checkpointMs: 20, checkpoint: { catchUpAboveBytes: 0, quietMs: 0 } });
       try {
+        // The worker starts on the first commit and only catches up once a
+        // checkpoint has measured the WAL in use (`walUsedBytes`) *and* a
+        // commit came after it. On a loaded Pi the worker thread took longer
+        // to start than the whole burst below took to write: its first tick
+        // saw all of it at once, one passive pass copied everything, no commit
+        // followed, and "the worker never caught up" while nothing was wrong.
+        // So the worker is up and has measured before the burst begins.
+        await grouped(store, 'warm', ['warm block']);
+        assert(await until(() => store.checkpoints >= 1), 'the worker started');
         const writes: Promise<void>[] = [];
         for (let i = 0; i < 60; i++) {
           writes.push(grouped(store, `p${i}`, [`block ${i} alpha`, `block ${i} bravo`]));
@@ -564,7 +577,7 @@ test('Storage — write side, FTS and WAL', async (t) => {
         await Promise.all(writes);
         assert(await until(() => (store['checkpointer']?.resets ?? 0) >= 1), 'the worker never caught up');
         assert.equal(store['checkpointer']!.holding(), false, 'the hold is released');
-        assert.equal((store['db'].prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n, 60);
+        assert.equal((store['db'].prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n, 61);
       } finally { store.close(); }
     });
 

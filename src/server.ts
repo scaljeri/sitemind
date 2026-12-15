@@ -51,7 +51,7 @@ const startup = createApp(
   auth,
 );
 shutdown.starting(startup);
-const { app, machine, connectModels } = await startup;
+const { app, machine, connectModels, startHelp } = await startup;
 
 // A signal that came in during startup is closing the app right now; listening
 // on a closed instance would only throw, and the handler exits when it is done.
@@ -74,6 +74,7 @@ try {
   if (!shutdown.requested) shutdown.fail(err as Error);
 }
 if (listening) {
+  startHelp();
   if (mcpToken && !machine) console.log(`  MCP → POST /mcp on the same port`);
   console.log('');
 

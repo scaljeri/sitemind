@@ -52,12 +52,15 @@ export function groupByPage(citations) {
       // chunk of the same page does have.
       if (!found.title && citation.title) found.title = citation.title;
       if (!found.source && citation.source) found.source = citation.source;
+      if (!found.sourceId && citation.sourceId) found.sourceId = citation.sourceId;
     } else {
       pages.set(key, {
         url,
         title: citation.title ?? '',
         // All chunks of one page come from the same source by definition.
         source: citation.source ?? '',
+        // Keep the source id so the UI can label built-in help citations.
+        sourceId: citation.sourceId ?? '',
         numbers: [citation.n],
       });
     }

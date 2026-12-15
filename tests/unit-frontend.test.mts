@@ -322,6 +322,7 @@ test('Unit — frontend', async (t) => {
       assert.equal(safeSourceHref(url), url, url);
     }
     // A missing url is no link at all: null, so the caller sets no href.
+    assert.equal(safeSourceHref('sitemind:help/keycloak#port'), '/help/keycloak#port');
     assert.equal(safeSourceHref(undefined), null);
   });
 

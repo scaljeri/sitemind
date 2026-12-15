@@ -208,46 +208,76 @@ checkedTest('Protocol and model discovery', async (check) => {
  * app marks itself offline for everybody afterwards.
  */
 checkedTest('Deadline does not cut the answer in half', async (check) => {
-  // Sends the headers right away and after that a line every 40 ms for a
-  // second: well longer than the deadline below. The deadline is not tighter
-  // because the headers themselves have to arrive within it, and with test
-  // files running in parallel on a small machine 60 ms was not always enough.
+  // The server sends its headers and a first line at once, and the rest of
+  // the body only when the test opens the gate — after the deadline has
+  // fired. That makes the order fixed instead of a race between two real
+  // clocks: this used to be a stream of a line every 40 ms against a 400 ms
+  // deadline, which needed the machine to keep pace.
+  const LINES = 5;
+  let opened: Promise<void> = Promise.resolve();
   const server = http.createServer((_req, res) => {
+    res.on('error', () => {});
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
-    let n = 0;
-    const timer = setInterval(() => {
-      res.write(`${JSON.stringify({ n: n++ })}\n`);
-      if (n >= 25) { clearInterval(timer); res.end(); }
-    }, 40);
-    res.on('close', () => clearInterval(timer));
+    res.write(`${JSON.stringify({ n: 0 })}\n`);
+    void opened.then(() => {
+      if (res.destroyed) return;
+      for (let n = 1; n < LINES; n++) res.write(`${JSON.stringify({ n })}\n`);
+      res.end();
+    });
   });
   const port = await listen(server);
 
-  const read = async (signal: AbortSignal) => {
-    const res = await fetch(`http://127.0.0.1:${port}/`, { signal });
-    let pieces = 0;
-    for await (const _ of res.body!) pieces++;
-    return pieces;
+  /**
+   * One request under a deadline of `ms`. The headers have to beat that
+   * deadline for the body to be what is tested; when they did not (a loaded
+   * machine), the round says so and the caller tries a longer deadline —
+   * that is a precondition, not the outcome.
+   */
+  const round = async (ms: number, detach: boolean) => {
+    const deadline = withDeadline(undefined, ms);
+    // Same length, created after it: Node fires equal timers in creation
+    // order, so once this one fires the deadline's has fired too (or was
+    // cleared by `detach`).
+    const past = new Promise((resolve) => setTimeout(resolve, ms));
+    let release!: () => void;
+    opened = new Promise<void>((resolve) => { release = resolve; });
+    let res: Response;
+    try {
+      res = await fetch(`http://127.0.0.1:${port}/`, { signal: deadline.signal });
+    } catch {
+      release();
+      await past;
+      return null;
+    }
+    if (detach) deadline.detach();
+    await past;
+    release();
+    let text = '';
+    let error: string | null = null;
+    try {
+      for await (const piece of res.body!) text += Buffer.from(piece).toString();
+    } catch (err) { error = (err as Error).name; }
+    return { lines: text.split('\n').filter(Boolean).length, error };
+  };
+  const firstThatGotHeaders = async (detach: boolean) => {
+    for (const ms of [400, 1600, 6400, 25_600]) {
+      const outcome = await round(ms, detach);
+      if (outcome) return outcome;
+    }
+    return { lines: 0, error: 'the headers never arrived within the deadline' };
   };
 
   try {
     // Without detach: the deadline truncates a healthy stream.
-    const tight = withDeadline(undefined, 400);
-    let truncated = false;
-    try { await read(tight.signal); } catch { truncated = true; }
-    check('a coupled deadline does truncate the body', truncated);
+    const tight = await firstThatGotHeaders(false);
+    check('a coupled deadline does truncate the body', tight.error !== null && tight.lines < LINES, JSON.stringify(tight));
 
     // With detach after the headers: the answer comes in complete.
-    const loose = withDeadline(undefined, 400);
-    const res = await fetch(`http://127.0.0.1:${port}/`, { signal: loose.signal });
-    loose.detach();
-    let pieces = 0;
-    let error: string | null = null;
-    try { for await (const _ of res.body!) pieces++; } catch (err) { error = (err as Error).name; }
+    const loose = await firstThatGotHeaders(true);
     check(
       'after detach the whole answer comes through, even past the deadline',
-      error === null && pieces > 0,
-      `${pieces} pieces, error: ${error}`,
+      loose.error === null && loose.lines === LINES,
+      JSON.stringify(loose),
     );
 
     // The visitor signal keeps working; only the clock is detached.
@@ -272,7 +302,15 @@ checkedTest('Deadline does not cut the answer in half', async (check) => {
  * were done.
  */
 checkedTest('Embed deadline on a serial server', async (check) => {
-  // Works one request at a time, 150 ms each, like a CPU embedder.
+  // Works one request at a time, like a CPU embedder. Four requests at once
+  // queue up to 4 x WORK_MS inside it, so without the line the last one can
+  // only miss DEADLINE_MS: no timer fires early, whatever the load. With the
+  // line, each answer restarts the clock, so the margin that matters is
+  // DEADLINE_MS - WORK_MS between two answers. That margin was 250 ms
+  // (150 against 400) and a loaded Pi spent it before the first answer: all
+  // four timed out. Same ratio of 2.5, now with 900 ms to spare.
+  const WORK_MS = 600;
+  const DEADLINE_MS = 1500;
   let busy = Promise.resolve();
   const server = http.createServer((req, res) => {
     req.resume();
@@ -281,7 +319,7 @@ checkedTest('Embed deadline on a serial server', async (check) => {
         res.setHeader('content-type', 'application/json');
         res.end('{"ok":true}');
         resolve();
-      }, 150)));
+      }, WORK_MS)));
     });
   });
   const port = await listen(server);
@@ -289,7 +327,7 @@ checkedTest('Embed deadline on a serial server', async (check) => {
   const call = async (line: HostLine | null) => {
     const turn = line?.enter();
     try {
-      await postJson(host, '/api/embed', {}, 'ollama', { timeoutMs: 400, turn });
+      await postJson(host, '/api/embed', {}, 'ollama', { timeoutMs: DEADLINE_MS, turn });
       turn?.leave(true);
       return 'ok';
     } catch (err) {

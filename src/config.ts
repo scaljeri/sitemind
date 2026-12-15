@@ -194,6 +194,7 @@ export interface AppConfig {
     maxQueuedRequests: number;
   };
   answerLanguage: string;
+  help: boolean;
   dbPath: string;
 }
 
@@ -231,7 +232,7 @@ export function readToken(name: string): string | null {
   return readEnv(name)?.trim() || null;
 }
 
-const DEFAULTS: Omit<AppConfig, 'sources' | 'embed'> & { embed: EmbedEndpoint } = {
+const DEFAULTS: Omit<AppConfig, 'sources' | 'embed' | 'help'> & { embed: EmbedEndpoint } = {
   title: 'SiteMind',
   subtitle: 'Your site thinks along with you',
   chat: {
@@ -437,6 +438,7 @@ export function readSources(sourcesRaw: readonly unknown[]): Source[] {
       );
     }
     seenIds.set(id, i);
+    if (id === HELP_SOURCE_ID) throw new Error(`sources[${i}].id "${id}" is reserved for SiteMind's built-in help.`);
 
     // Required, unlike before. There is nothing left to fall back on: the app
     // no longer crawls and therefore never sees a page title that could serve
@@ -584,7 +586,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
   // path instead of on the volume. After the three name-specific checks above,
   // so that those keep their own, better message.
   const TOP_LEVEL = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
-    'search', 'server', 'answerLanguage', 'dbPath'];
+    'search', 'server', 'answerLanguage', 'dbPath', 'help'];
   const unknownTop = Object.keys(raw).filter((k) => !TOP_LEVEL.includes(k));
   if (unknownTop.length) {
     throw new Error(
@@ -734,6 +736,7 @@ export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConf
     answerLanguage: readText(raw, 'answerLanguage', DEFAULTS.answerLanguage, abs, true),
     // The config value is checked even when the environment overrides it: the
     // mistake is still in the file, and it comes back the day the variable goes.
+    help: readHelpFlag(raw.help, abs),
     dbPath: dbPathEnv?.trim() ?? readText(raw, 'dbPath', DEFAULTS.dbPath, abs, true),
   };
 }
@@ -793,4 +796,23 @@ export function checkCrossFields(
         'the top-K is chosen from the candidates. Raise candidates or lower topK.',
     );
   }
+}
+
+export const HELP_SOURCE_ID = 'sitemind-help';
+export const HELP_SOURCE_TITLE = 'SiteMind help';
+
+export function declaredSources(cfg: Pick<AppConfig, 'sources' | 'help'>): (Source & { hidden?: boolean })[] {
+  return cfg.help ? [...cfg.sources, { id: HELP_SOURCE_ID, title: HELP_SOURCE_TITLE, hidden: true }] : cfg.sources;
+}
+
+export function withHelpSource(ids: Set<string> | null, enabled: boolean): Set<string> | null {
+  return ids && enabled ? new Set([...ids, HELP_SOURCE_ID]) : ids;
+}
+
+export function readHelpFlag(raw: unknown, source: string): boolean {
+  if (raw === undefined) return true;
+  if (typeof raw !== 'boolean') {
+    throw new Error(`"help" in ${source} must be true or false (got: ${JSON.stringify(raw)}).`);
+  }
+  return raw;
 }

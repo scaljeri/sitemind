@@ -71,7 +71,7 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
       // The /mcp guard once compared `req.url` and walked past the token on
       // `?x=1`; only /mcp had a test for that. Each upload route writes into
       // the index, so each one is asked here, with and without decoration.
-      const routes: [string, string][] = [
+      const routes: ['GET' | 'POST' | 'DELETE', string][] = [
         ['GET', '/api/upload'], ['POST', '/api/upload'], ['POST', '/api/upload/handbook'],
         ['POST', '/api/upload/handbook/check'], ['DELETE', '/api/upload/handbook/some-id'],
         ['DELETE', '/api/upload/handbook'],
@@ -127,23 +127,42 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
       // Two stalled /mcp requests fill it (maxUploadBytes x (uploadConcurrency + 1));
       // an upload after that must get the 429.
       const listening = await port();
-      const stalled = await Promise.all([0, 1].map(() => stall(listening, '/mcp', 'read-token', cfg.server.maxUploadBytes)));
-      try {
-        // The hook runs as soon as the headers are in; give the server a moment to see them.
-        let res: Awaited<ReturnType<typeof app.inject>> | undefined;
-        for (let i = 0; i < 50; i++) {
-          res = await app.inject({ method: 'POST', url: '/api/upload/handbook',
-            headers: { ...broken, authorization: 'Bearer write-token' }, payload: '[]' });
-          if (res.statusCode === 429) break;
-          await new Promise((r) => setTimeout(r, 20));
+      let res: Awaited<ReturnType<typeof app.inject>> | undefined;
+      // The two stalls fill the counter to the byte, so a probe that lands
+      // between them takes 2 bytes of room and the *second stall* gets the
+      // 429; after that the counter holds one stall and every probe is a 200,
+      // however long the test polls. Seen under load (logged on the counter):
+      // the counter was right, the test raced itself. A stall that gets any
+      // answer is that case, and the setup is done again.
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const stalled = await Promise.all([0, 1].map(() => stall(listening, '/mcp', 'read-token', cfg.server.maxUploadBytes)));
+        let turnedAway = false;
+        for (const socket of stalled) socket.once('data', () => { turnedAway = true; });
+        try {
+          // The hook runs as soon as the headers are in; give the server a
+          // moment to see them. "Eventually 429", so the deadline is generous
+          // and a passing run returns at the first 429: ~1 s (50 x 20 ms) was
+          // not enough on a Pi under a load of 14. It stays well below the
+          // 60 s `requestTimeout`, which drops the stalled sockets and would
+          // empty the counter again.
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline && !turnedAway) {
+            res = await app.inject({ method: 'POST', url: '/api/upload/handbook',
+              headers: { ...broken, authorization: 'Bearer write-token' }, payload: '[]' });
+            if (res.statusCode === 429) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        } finally {
+          for (const socket of stalled) socket.destroy();
         }
-        assert.equal(res!.statusCode, 429, res!.body);
-        // An estimate from the uploads seen so far (see `retryAfterSeconds`),
-        // not a fixed second; what matters here is that there is one.
-        assert.match(String(res!.headers['retry-after']), /^[1-9]\d*$/);
-      } finally {
-        for (const socket of stalled) socket.destroy();
+        if (res?.statusCode === 429 || !turnedAway) break;
+        // Let the destroyed stalls' `close` empty the counter before the next try.
+        await new Promise((r) => setTimeout(r, 200));
       }
+      assert.equal(res!.statusCode, 429, res!.body);
+      // An estimate from the uploads seen so far (see `retryAfterSeconds`),
+      // not a fixed second; what matters here is that there is one.
+      assert.match(String(res!.headers['retry-after']), /^[1-9]\d*$/);
     });
 
     await t.test('A wrong-typed top-level field and a crossed pair of fields do not load', async () => {
@@ -202,7 +221,12 @@ test('App wiring — guards, body limits, machine instance', async (t) => {
   });
 
   await close(model);
-  rmSync(dir, { recursive: true, force: true });
+  // Retries: `close()` waits for the store writer only `WRITER_CLOSE_MS`, and
+  // with the SD card saturated by fsyncs it ran out ("The store writer did not
+  // close in time") — the thread then closes its database a moment later and
+  // removes `-wal`/`-shm` while this deletes the directory: ENOTEMPTY. That is
+  // the shutdown budget doing its job, not something this file tests.
+  rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 async function listenFastify(app: { listen(o: { port: number; host: string }): Promise<string>; server: { address(): unknown } }): Promise<number> {

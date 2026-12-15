@@ -216,6 +216,8 @@ const DANGEROUS_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:', 'blob:']
  */
 export function safeSourceHref(url) {
   if (!url) return null;
+  const help = /^sitemind:help\/([a-z0-9][a-z0-9-]*)(#[^\s]*)?$/.exec(url);
+  if (help) return `/help/${help[1]}${help[2] ?? ''}`;
   let protocol;
   try {
     protocol = new URL(url).protocol;

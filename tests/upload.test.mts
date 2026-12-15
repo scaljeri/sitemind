@@ -266,7 +266,8 @@ checkedTest('Item format of the push path', async (check) => {
 checkedTest('Examples in docs/', async (check) => {
   const cfgForDocs = await baseConfig();
 
-  const files = ['README.md', 'JIRA.md', 'CONFLUENCE.md', 'HTML.md', 'PLAINTEXT.md'];
+  // The shipped help explains the item format too, to anyone who asks the app.
+  const files = ['README.md', 'JIRA.md', 'CONFLUENCE.md', 'HTML.md', 'PLAINTEXT.md', '../help/sitemind.md'];
   let seen = 0;
 
   for (const name of files) {
@@ -310,7 +311,7 @@ checkedTest('Examples in docs/', async (check) => {
     }
   }
 
-  check('there are examples in docs/', seen >= 5, `${seen} found`);
+  check('there are examples in docs/ and help/', seen >= 6, `${seen} found`);
 });
 
 test('lastUpdated: the uploader and the app read every date the same way', async () => {

@@ -16,6 +16,7 @@ node_modules/
 .git/
 .claude/
 *.md
+!help/*.md
 !src/prompts/page-render.md
 Dockerfile
 .dockerignore

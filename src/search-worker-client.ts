@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import type { AppConfig } from './config.js';
+import { declaredSources, type AppConfig } from './config.js';
 import type { Store } from './store.js';
 import { QueueFullError } from './work-queue.js';
 import type { SourceAccess } from './authz.js';
@@ -57,7 +57,7 @@ export class SearchWorker {
     this.worker = new Worker(new URL('./search-worker.js', import.meta.url), {
       workerData: {
         dbPath: this.cfg.dbPath,
-        sources: this.cfg.sources,
+        sources: declaredSources(this.cfg),
         vectorCacheBytes: this.cfg.search.vectorCacheMiB * 1024 * 1024,
       },
     });

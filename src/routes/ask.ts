@@ -1,3 +1,4 @@
+import { withHelpSource } from '../config.js';
 import type { FastifyPluginAsync } from 'fastify';
 import { search, buildCitations } from '../search.js';
 import { buildPrompt, emptyAnswer, parseMode } from '../answer.js';
@@ -31,7 +32,7 @@ export function askRoutes(ctx: AppContext, options: { sseWriteTimeoutMs?: number
   const sourceFilter = (req: { query: unknown }) => {
     const roles = requestRoles(req);
     const filter = resolveSourceFilter((req.query as { sources?: unknown }).sources, store.sources(), roles, ctx.sourceRoles);
-    return { filter, access: roles ? { roles, overrides: ctx.sourceRoles } : undefined };
+    return { filter: withHelpSource(filter, cfg.help), access: roles ? { roles, overrides: ctx.sourceRoles } : undefined };
   };
 
   /**

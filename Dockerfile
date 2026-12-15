@@ -82,6 +82,7 @@ COPY src ./src
 # second image.
 COPY scripts ./scripts
 COPY public ./public
+COPY help ./help
 COPY sitemind.config.json ./
 
 # Empty, and owned by the sitemind user. Mount your volume over it; without a

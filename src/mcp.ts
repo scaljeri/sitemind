@@ -1,3 +1,4 @@
+import { withHelpSource } from './config.js';
 /**
  * The index as a set of tools for an AI client.
  *
@@ -386,7 +387,7 @@ export function createMcpServer({ cfg, store, searchWorker, questions, signal }:
       const searchCfg = { ...cfg, search: { ...cfg.search, topK: depth } };
       let hits;
       try {
-        hits = await questions.run(() => search(question, searchCfg, searchWorker, filter, signal), signal);
+        hits = await questions.run(() => search(question, searchCfg, searchWorker, withHelpSource(filter, cfg.help), signal), signal);
       } catch (err) {
         // Through the same filter as the HTTP routes. A raw message names
         // paths, table names and sometimes a piece of a query, and this tool

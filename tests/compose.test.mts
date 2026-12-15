@@ -95,6 +95,12 @@ test('Compose configurations and the Keycloak test realm agree', (t) => {
   assert.equal(client.attributes['pkce.code.challenge.method'], 'S256');
   assert.equal(keycloak.environment.KC_BOOTSTRAP_ADMIN_USERNAME, 'admin');
   assert.equal(keycloak.environment.KC_BOOTSTRAP_ADMIN_PASSWORD, 'admin');
+  const moved = config(['compose.yaml', 'compose.keycloak.yaml'], { KEYCLOAK_PORT: '18080' }).services;
+  assert.equal(moved.keycloak.environment.KC_HTTP_PORT, '18080');
+  assert.equal(moved.sitemind.environment.KEYCLOAK_ISSUER_URL, 'http://127.0.0.1:18080/realms/sitemind');
+  assert.ok(moved.sitemind.ports.some((p: { published: string; target: number }) => p.published === '18080' && p.target === 18080));
+  assert.ok(moved.keycloak.volumes.some((v: { source: string; target: string }) =>
+    v.source === 'keycloak-data' && v.target === '/opt/keycloak/data/h2'));
   const withCa = config(['compose.yaml', 'compose.keycloak.yaml', 'compose.ca.yaml']);
   assert.ok(withCa.services.sitemind.build.secrets.some((secret: { source: string }) => secret.source === 'npm_ca'));
   assert.ok(withCa.secrets.npm_ca.file.endsWith('/ca-bundle.pem'));

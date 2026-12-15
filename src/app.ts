@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import type { AppConfig } from './config.js';
+import { declaredSources, HELP_SOURCE_ID, type AppConfig } from './config.js';
 import { Store } from './store.js';
 import { indexFingerprint } from './ingest.js';
 import { SearchWorker } from './search-worker-client.js';
@@ -17,6 +17,9 @@ import { askRoutes } from './routes/ask.js';
 import { warmExtractPool } from './extract-pool.js';
 import { registerAuthentication } from './auth.js';
 import type { AuthConfig } from './auth-config.js';
+
+import { HELP_DIR, startHelpIndexing } from './help.js';
+import { helpRoutes } from './routes/help.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -56,10 +59,11 @@ export async function createApp(
    */
   machinePort: number | null = null,
   auth: AuthConfig | null = null,
+  options: { helpDir?: string } = {},
 ) {
   const cleanup: (() => void | Promise<unknown>)[] = [];
   try {
-    return await buildApp(cfg, accessToken, mcpToken, machinePort, auth, cleanup);
+    return await buildApp(cfg, accessToken, mcpToken, machinePort, auth, cleanup, options.helpDir ?? HELP_DIR);
   } catch (err) {
     // A rejected startup never reaches the server's normal shutdown path.
     for (const close of cleanup.reverse()) {
@@ -70,7 +74,7 @@ export async function createApp(
 }
 
 async function buildApp(cfg: AppConfig, accessToken: string | null, mcpToken: string | null,
-  machinePort: number | null, auth: AuthConfig | null, cleanup: (() => void | Promise<unknown>)[]) {
+  machinePort: number | null, auth: AuthConfig | null, cleanup: (() => void | Promise<unknown>)[], helpDir: string) {
   // First, before the store opens: a bad SITEMIND_DEBUG must not leave it open.
   const logLevel = logLevelFromEnv(process.env);
   // Without a vector cache budget: this store does no `loadVectors`, that is
@@ -84,15 +88,17 @@ async function buildApp(cfg: AppConfig, accessToken: string | null, mcpToken: st
   cleanup.push(() => store.close());
   // Again on every startup, before the first request: a title you adjust in the
   // config should take effect immediately.
-  store.setSources(cfg.sources);
+  store.checkHelpSource();
+  store.setSources(declaredSources(cfg));
   // Changed chunk settings or extractor: clear the hashes so pages re-chunk.
   store.applyIndexFingerprint(indexFingerprint(cfg.chunk));
 
   // Sources removed from config, unless API-registered, are pruned here. This is the
   // only place that wipes a whole source, so it says *what* is gone — a count
   // alone is indistinguishable from a source you just removed yourself.
-  for (const { source, pages } of store.pruneSourcesExcept(new Set(cfg.sources.map((s) => s.id)), cfg.sourcesOmitted)) {
+  for (const { source, pages } of store.pruneSourcesExcept(new Set(declaredSources(cfg).map((s) => s.id)), cfg.sourcesOmitted)) {
     console.warn(
+      source === HELP_SOURCE_ID ? `  Help is off ("help": false); removed its ${pages} page(s).` :
       `  ⚠️  Source "${source}" is no longer in sources[]; removed ${pages} page(s).`,
     );
   }
@@ -157,16 +163,32 @@ async function buildApp(cfg: AppConfig, accessToken: string | null, mcpToken: st
 
   await app.register(askRoutes(ctx));
 
+  if (cfg.help) await app.register(helpRoutes(helpDir));
+
+  /**
+   * The help is indexed after `listen`, by `server.ts`, never awaited: a
+   * model that takes minutes to load must not hold the site back. Stopped
+   * first on close, so no help write is in flight when the store closes.
+   */
+  let help: ReturnType<typeof startHelpIndexing> | null = null;
+  const startHelp = (opts: Parameters<typeof startHelpIndexing>[1] = {}) => {
+    if (!cfg.help) return null;
+    help ??= startHelpIndexing({ cfg, store, dir: helpDir }, opts);
+    return help;
+  };
+
   warnIfNoFts(store.hasFts);
   // The extraction pool belongs to the process, not this app. Warm it only
   // once all of this app's fallible registrations have succeeded.
   if (ACCESS_TOKEN) warmExtractPool();
   app.addHook('onClose', async () => {
+    await help?.stop();
     connection.close();
     try { await searchWorker.close(); } finally { store.close(); }
   });
   return {
     app, machine, machinePort,
+    startHelp,
     connectModels: (opts?: { quiet?: boolean }) => connection.connect(opts),
     store,
   };

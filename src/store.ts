@@ -1,3 +1,4 @@
+import { HELP_SOURCE_ID, HELP_SOURCE_TITLE, withHelpSource } from './config.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { hash } from 'node:crypto';
 import { mkdirSync, statSync } from 'node:fs';
@@ -1306,9 +1307,26 @@ export class Store {
   /** Config declarations stay in config order and override matching API labels. */
   private declared: { id: string; title: string; roles?: string[] }[] = [];
 
-  setSources(sources: { id: string; title: string; roles?: string[] }[]): void {
-    this.declared = sources.map((s) => ({ ...s, ...(s.roles ? { roles: [...s.roles] } : {}) }));
+  private helpEnabled = false;
+
+  setSources(sources: { id: string; title: string; roles?: string[]; hidden?: boolean }[]): void {
+    this.helpEnabled = sources.some((s) => s.id === HELP_SOURCE_ID && s.hidden);
+    this.declared = sources.filter((s) => !s.hidden).map((s) => ({ ...s, ...(s.roles ? { roles: [...s.roles] } : {}) }));
     this.statsCache = null;
+  }
+
+  externalIds(source: string): string[] {
+    return (
+      this.prepare('SELECT external_id FROM pages WHERE source = ? AND external_id IS NOT NULL ORDER BY external_id')
+        .all(source) as { external_id: string }[]
+    ).map((r) => r.external_id);
+  }
+
+  checkHelpSource(): void {
+    // Older local versions allowed users to register this id. Never index over their pages.
+    if (this.apiSources().some((s) => s.id === HELP_SOURCE_ID) || this.prepare(
+      "SELECT 1 FROM pages WHERE source = ? AND (external_id IS NULL OR url != 'sitemind:help/' || external_id) LIMIT 1",
+    ).get(HELP_SOURCE_ID)) throw new Error(`Source "${HELP_SOURCE_ID}" contains user content. Migrate it before enabling built-in help.`);
   }
 
   private apiSources(): RegisteredSource[] {
@@ -1401,6 +1419,7 @@ export class Store {
   /** What the visitor reads. An unknown id falls back to the id itself. */
   sourceTitle(id: string): string {
     // Never per row: see `getChunks`.
+    if (this.helpEnabled && id === HELP_SOURCE_ID) return HELP_SOURCE_TITLE;
     return this.sources().find((s) => s.id === id)?.title ?? id;
   }
 
@@ -1422,7 +1441,7 @@ export class Store {
   pruneSourcesExcept(sources: Set<string>, sourcesOmitted = false): { source: string; pages: number }[] {
     const registered = new Set(this.apiSources().map((source) => source.id));
     const unknown = this.sourceIds().filter((id) => !sources.has(id) && !registered.has(id));
-    if (sourcesOmitted && unknown.length) {
+    if (sourcesOmitted && unknown.some((id) => id !== HELP_SOURCE_ID)) {
       throw new Error(`Restore the previous "sources" declarations (including roles) for: ${unknown.join(', ')}. ` +
         'These indexed sources are not API-registered. No pages were removed.');
     }
@@ -1459,6 +1478,7 @@ export class Store {
   detailedStats(): SourceStats[] {
     return this.readSnapshot(() => {
       const counts = new Map(this.sourceCounts());
+      counts.delete(HELP_SOURCE_ID);
       const declared = this.sources().map(({ id, title }) => {
         const row = sourceStats(id, title, true, counts.get(id));
         counts.delete(id);
@@ -1497,8 +1517,19 @@ export class Store {
     const now = Date.now();
     const cached = this.statsCache;
     if (cached && statsCacheUsable({ ...cached, chunks: cached.value.chunks }, version, now)) return cached.value;
-    const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n;
-    const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n;
+    const hidden = JSON.stringify([HELP_SOURCE_ID]);
+    // The hidden sources' share is taken off the totals, not left out of one
+    // big join: `COUNT(*)` over the whole table stays the cheap count, and the
+    // subtraction only touches the handful of help pages.
+    const hiddenPages = this.prepare(
+      'SELECT COUNT(*) n FROM pages WHERE source IN (SELECT value FROM json_each(?))',
+    ).get(hidden) as { n: number };
+    const hiddenChunks = this.prepare(
+      `SELECT COUNT(*) n FROM chunks WHERE page_id IN
+         (SELECT id FROM pages WHERE source IN (SELECT value FROM json_each(?)))`,
+    ).get(hidden) as { n: number };
+    const pages = (this.prepare('SELECT COUNT(*) n FROM pages').get() as { n: number }).n - hiddenPages.n;
+    const chunks = (this.prepare('SELECT COUNT(*) n FROM chunks').get() as { n: number }).n - hiddenChunks.n;
     const perSource = new Map(
       (
         this.prepare('SELECT source, COUNT(*) n FROM pages GROUP BY source').all() as {
@@ -1514,8 +1545,12 @@ export class Store {
       ...s,
       pages: perSource.get(s.id) ?? 0,
     }));
-    const last = this.prepare('SELECT MAX(fetched_at) AS last FROM pages').get()!.last;
-    const models = this.prepare("SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != ''").all() as { model: string }[];
+    const last = this.prepare(
+      'SELECT MAX(fetched_at) AS last FROM pages WHERE source NOT IN (SELECT value FROM json_each(?))',
+    ).get(hidden)!.last;
+    const models = this.prepare(
+      "SELECT DISTINCT embed_model AS model FROM pages WHERE embed_model != '' AND source NOT IN (SELECT value FROM json_each(?))",
+    ).all(hidden) as { model: string }[];
     const value: IndexStats = {
       pages,
       chunks,
@@ -1699,7 +1734,7 @@ export class Store {
     try {
       if (access) {
         const selected = sources;
-        sources = new Set(this.readableSources(access).map((s) => s.id).filter((id) => !selected || selected.has(id)));
+        sources = withHelpSource(new Set(this.readableSources(access).map((s) => s.id).filter((id) => !selected || selected.has(id))), this.helpEnabled && (!selected || selected.has(HELP_SOURCE_ID)));
       }
       const vectorHits = vector ? this.vectorSearch(vector, limit, model, sources, isCancelled) : [];
       const keywordHits = this.keywordSearch(question, limit, sources, refsFor, isCancelled);
@@ -1796,7 +1831,7 @@ export class Store {
     if (!access) return this.readChunks(ids, null);
     // Check the registration again in the text read's own snapshot. An id may
     // have been registered with new roles since ranking finished.
-    return this.readSnapshot(() => this.readChunks(ids, new Set(this.readableSources(access).map((s) => s.id))));
+    return this.readSnapshot(() => this.readChunks(ids, withHelpSource(new Set(this.readableSources(access).map((s) => s.id)), this.helpEnabled)));
   }
 
   private readChunks(ids: number[], allowed: Set<string> | null): Map<number, StoredChunk> {
@@ -1826,6 +1861,7 @@ export class Store {
     // call rather than cached, because the writer thread registers sources on
     // its own connection and this one (the search worker's) must see them.
     const titles = new Map(this.sources().map((s) => [s.id, s.title]));
+    if (this.helpEnabled) titles.set(HELP_SOURCE_ID, HELP_SOURCE_TITLE);
     for (const r of rows) {
       if (allowed && !allowed.has(r.source)) continue;
       out.set(r.id, {
@@ -1850,7 +1886,10 @@ export class Store {
    * data version moved — and during an upload it moves all the time.
    */
   hasChunks(): boolean {
-    return this.prepare('SELECT 1 FROM chunks LIMIT 1').get() !== undefined;
+    if (!this.helpEnabled) return this.prepare('SELECT 1 FROM chunks LIMIT 1').get() !== undefined;
+    return this.prepare(
+      'SELECT 1 FROM pages p WHERE source != ? AND EXISTS (SELECT 1 FROM chunks c WHERE c.page_id = p.id) LIMIT 1',
+    ).get(HELP_SOURCE_ID) !== undefined;
   }
 }
 

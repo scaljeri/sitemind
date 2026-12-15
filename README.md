@@ -228,6 +228,10 @@ require `--build`.
   headers; once tokens arrive, only silence times out, not the whole answer.
   Set `SITEMIND_DEBUG=false` in `.env` to quiet the logs.
 
+The bundled Keycloak demo uses port 8080 by default. Set `KEYCLOAK_PORT` in `.env` to change it. The `keycloak-data` volume preserves demo users and roles across container recreation.
+
+SiteMind indexes its built-in help at startup and includes it in source-filtered searches. Set `"help": false` in `sitemind.config.json` to disable it.
+
 ## Optional Keycloak login
 
 Login is off by default. To enable it in your own environment, create a

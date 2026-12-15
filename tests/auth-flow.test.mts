@@ -656,7 +656,7 @@ test('Keycloak roles enforce app-level access and fine-grained per-source filter
     const bobAskAll = await app.inject({ url: '/api/ask?q=deploy', headers: { cookie: bobCookie } });
     assert.equal(bobAskAll.statusCode, 200);
     const bobAskSources = /event: sources\ndata: (.*)\n/.exec(bobAskAll.body);
-    assert.ok(bobAskSources, bobAskAll.body);
+    assert.ok(bobAskSources?.[1], bobAskAll.body);
     const bobCited = JSON.parse(bobAskSources[1]) as { url: string }[];
     assert.ok(bobCited.length > 0, 'the open source should still answer');
     assert.ok(bobCited.every((s) => !s.url.includes('jira.example')), bobAskSources[1]);

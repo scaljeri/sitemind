@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const site = 'http://127.0.0.1:4173';
+const keycloakPort = process.env.KEYCLOAK_PORT || '8080';
 const mode = process.env.SITEMIND_COMPOSE_MODE;
 
 test('running Compose stack', async () => {
@@ -10,7 +11,7 @@ test('running Compose stack', async () => {
   async function request(url, options = {}) {
     const target = new URL(url, site);
     assert.equal(target.hostname, '127.0.0.1');
-    assert.ok(target.port === '4173' || target.port === '8080');
+    assert.ok(target.port === '4173' || target.port === keycloakPort);
     const headers = new Headers(options.headers);
     const applicable = [...cookies.values()]
       .filter((entry) => target.pathname === entry.path || target.pathname.startsWith(entry.path.endsWith('/') ? entry.path : `${entry.path}/`))
@@ -50,7 +51,7 @@ test('running Compose stack', async () => {
   assert.equal((await request('/api/config')).status, 401);
   const login = await follow(home);
   assert.equal(login.status, 200);
-  assert.equal(new URL(login.url).port, '8080');
+  assert.equal(new URL(login.url).port, keycloakPort);
   const html = await login.text();
   const form = html.match(/<form\b[^>]*\bid="kc-form-login"[^>]*>/i)?.[0];
   assert.ok(form, 'Keycloak login form was not found.');
