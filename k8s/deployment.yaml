@@ -1,0 +1,183 @@
+# SiteMind in Kubernetes — an example, not a template.
+#
+# Before `kubectl apply`, adapt at least: the image, the two model hosts, the
+# token in the Secret, the PVC size and the storageClassName.
+#
+#   kubectl apply -f k8s/deployment.yaml
+#   node scripts/upload.js --source <id> ./export --url http://<host>:4173 --token …
+#
+# Four things that are not the way they are by accident:
+#
+# 1. `replicas: 1` and `strategy: Recreate`. The index is SQLite with WAL on one
+#    ReadWriteOnce volume; that tolerates exactly one writer. A second pod on the
+#    same volume is not scaling up but corruption, and a RollingUpdate hangs
+#    because the new pod does not get the volume as long as the old one holds it.
+#
+# 2. `fsGroup: 10001`. The image runs as uid 10001 (`sitemind`) with gid 999; the
+#    PVC is handed to the fsGroup by the kubelet and the container gets that group
+#    added. Without fsGroup, /data is owned by root and the app starts with
+#    `SQLITE_CANTOPEN`.
+#
+# 3. `/data` and nothing else. The image sets `SITEMIND_DB_PATH=/data/index.db`,
+#    so the config does not have to come into the container: one volumeMount is
+#    enough. The three files (index.db, -wal, -shm) live there together; never
+#    copy only the first one while the pod is running.
+#
+# 4. `terminationGracePeriodSeconds: 45`. On SIGTERM the app closes the store and
+#    checkpoints the WAL (measured: exit 0 within a second when idle). With an
+#    upload in flight the shutdown is bounded at 40 s (`CLOSE_BUDGET_MS` in
+#    src/shutdown.ts: 10 s for items still writing, 15 s for the writer thread,
+#    10 s for the checkpoint worker, 5 s margin); the grace period sits above it,
+#    or the kubelet's SIGKILL lands first. Do not set this to zero: the WAL then
+#    stays behind and is only processed at the next startup — that works, but a
+#    half-copied backup does not.
+#
+# Without Keycloak, reading is open to whoever reaches the Service, and answers
+# cite the whole index. Keep this Service internal and expose it through a
+# trusted Ingress. The optional Keycloak Secret below enables browser auth.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sitemind
+type: Opaque
+stringData:
+  # Without this token the upload routes do not exist; see the Dockerfile.
+  SITEMIND_ACCESS_TOKEN: replace-me-with-a-long-random-token
+  # And without this token /mcp does not exist. Deliberately a *different* token:
+  # MCP only reads, and whoever only reads should not hold a key that also writes.
+  SITEMIND_MCP_TOKEN: replace-me-too-with-a-different-long-token
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sitemind-data
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName: standard
+  resources:
+    requests:
+      # Roughly: 1024 dimensions × 4 bytes ≈ 4 KB of vector per chunk, plus the
+      # text and FTS5. Measured: 800,000 chunks ≈ 3.7 GB.
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sitemind
+  labels: { app: sitemind }
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: sitemind }
+  template:
+    metadata:
+      labels: { app: sitemind }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: sitemind
+          image: sitemind:latest   # replace with your registry path and a fixed tag
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4173
+            # - name: machine
+            #   containerPort: 8000
+          # Optional: create this Secret to enable Keycloak. If it is absent,
+          # browser authentication stays disabled.
+          envFrom:
+            - secretRef:
+                name: sitemind-keycloak
+                optional: true
+          env:
+            # The model servers. The image already sets SITEMIND_HOST=0.0.0.0 and
+            # SITEMIND_DB_PATH=/data/index.db itself.
+            - name: SITEMIND_CHAT_HOST
+              value: http://vllm.models.svc:8000
+            - name: SITEMIND_EMBED_HOST
+              value: http://sitemind-embed.models.svc:11434
+            - name: SITEMIND_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: sitemind, key: SITEMIND_ACCESS_TOKEN }
+            - name: SITEMIND_MCP_TOKEN
+              valueFrom:
+                secretKeyRef: { name: sitemind, key: SITEMIND_MCP_TOKEN }
+            # Set this variable to move /mcp and /api/upload/* to a port of their
+            # own, so a NetworkPolicy can shield them without touching the site.
+            # If you do, also uncomment the two `machine` ports below and in the
+            # Service.
+            # - name: SITEMIND_MCP_PORT
+            #   value: "8000"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          # /api/health is public for probes and ignores a temporary model outage.
+          # It returns 503 only if a worker has stopped and needs a restart.
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          # /api/health, not /api/status: a probe reads only the status code, and
+          # /api/status is always 200. /api/health answers 503 once the search
+          # worker or the store writer has stopped for good (both give up after
+          # five crashes in a row, and only a new process brings them back); it
+          # never looks at the model server.
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            # Generous, but not because the app answers slowly: `listen()` comes
+            # before connecting to the model server, so /api/health responds
+            # immediately. The margin is there for a slow first start of the
+            # search worker on a large index.
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 500m
+              # The search worker keeps vectors in memory up to
+              # search.vectorCacheMiB: 4096 in the shipped sitemind.config.json,
+              # overridable per host with SITEMIND_VECTOR_CACHE_MIB. That number
+              # is a ceiling, not a reservation: the cache fills lazily, one page
+              # at a time, and stops there. So `requests` follows the index you
+              # actually have and `limits` has to cover the ceiling.
+              #
+              # The request below is the floor for a small index: Node's baseline
+              # plus the SQLite cache, roughly 400 MiB, plus room to grow. Raise
+              # it once the cache is really resident, otherwise the scheduler
+              # places the pod on a node that cannot hold it and the kubelet
+              # evicts it under pressure.
+              #
+              # The limit must stay above the ceiling plus that 400 MiB, or the
+              # pod is OOMKilled the moment the cache fills. For scale: 200,000
+              # pages is about 800,000 chunks, and at 1024 dimensions in float32
+              # that is 3.05 GiB of vectors — which is what the 4096 default is
+              # sized for. Lower both together if your index is smaller.
+              memory: 1Gi
+            limits:
+              memory: 5Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sitemind-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sitemind
+spec:
+  type: ClusterIP
+  selector: { app: sitemind }
+  ports:
+    - name: http
+      port: 4173
+      targetPort: http
+    # - name: machine
+    #   port: 8000
+    #   targetPort: machine

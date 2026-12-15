@@ -1,0 +1,767 @@
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
+/**
+ * A configured source. API registrations may additionally carry a metadata URL.
+ * The app no longer fetches anything
+ * itself, it receives. What ends up in a source is decided by the script that
+ * uploads to `POST /api/upload/:source` — an export from Jira, from Confluence,
+ * or from wherever else.
+ *
+ * That is the reason `url`, `path`, `scope`, `maxPages`, `include` and
+ * `exclude` are no longer here: those are instructions for whoever fetches, and
+ * that lives outside the app.
+ */
+export interface Source {
+  /**
+   * The identity of this source, chosen by you and not derived. It ends up
+   * under `pages.source`, `pruneSourcesExcept` works on it, and it appears in
+   * `?sources=` of a shared link.
+   *
+   * Explicit, because a derived key has already wiped a complete index once:
+   * it was `file://` plus the absolute path, so the same config in a container
+   * (working directory `/app`) gave a different key and the first run cleaned
+   * up everything it did not see again — silently, because from the inside that
+   * looks exactly like a source you removed from the config yourself.
+   *
+   * That also makes it **permanent**: change it and the content underneath is
+   * orphaned, and the next start cleans it up. There is deliberately no rename
+   * helper — a path that is rarely exercised is a path that is rarely correct.
+   *
+   * Limited to letters, digits, `.`, `_` and `-`: it goes into the query string
+   * unencoded.
+   */
+  id: string;
+  /**
+   * The label in the source picker of the UI and on the citations under an
+   * answer. Required: there is nothing left to fall back on now that the app no
+   * longer crawls and therefore no longer "sees" a page title.
+   */
+  title: string;
+  /**
+   * Optional Keycloak roles allowed to read this source. Empty or omitted means
+   * every signed-in user may read it.
+   */
+  roles?: string[];
+}
+
+/** What every model endpoint has in common. */
+interface Endpoint {
+  host: string;
+  /**
+   * Empty = discover it at startup. If there are several, the first one wins —
+   * with the choice and the list in the terminal, because a wrongly guessed
+   * embed model yields vectors that mean nothing.
+   */
+  model: string;
+  /** `auto` (discover), `ollama` (its own API) or `openai` (vLLM and relatives). */
+  protocol: string;
+  /**
+   * How long Ollama keeps the model in memory after a request. A string must be
+   * a Go duration (`10m`, `30s`); numbers are seconds, and `-1` (without
+   * quotes) means unlimited. Ignored for `openai` — there the model is always
+   * loaded.
+   */
+  keepAlive: string | number;
+}
+
+export interface ChatEndpoint extends Endpoint {
+  temperature: number;
+  /**
+   * The context window. For Ollama we send this along as `num_ctx`; for an
+   * OpenAI-compatible server it is fixed at startup (`--max-model-len`) and
+   * this value is therefore an *assumption about that server*, which only
+   * bounds the prompt budget. Keep it in sync, otherwise you over- or
+   * underestimate it.
+   */
+  numCtx: number;
+  /** How long to wait for the model server at startup. */
+  startupTimeoutMs: number;
+  /** Load the model at startup already. */
+  warmup: boolean;
+  /**
+   * Upper bound on the length of a single answer. Without this bound a model
+   * that gives no end signal keeps generating until the context window is full
+   * — for minutes, with a model slot occupied.
+   */
+  maxTokens: number;
+  /**
+   * Fold the system text into the first user turn instead of sending it as its
+   * own message. Needed for chat templates that do not know a system role (the
+   * Gemma family); if this is off, it is still switched on automatically after
+   * one HTTP 400.
+   */
+  foldSystemPrompt: boolean;
+  /**
+   * How long an answer may take to its first token: model load, queueing and
+   * prompt evaluation. Separate from the 120 s per-request deadline because a
+   * long prompt on a CPU easily takes longer, and Ollama sends no headers
+   * before the first token. After the first token the idle limit applies.
+   */
+  firstTokenTimeoutMs: number;
+  /**
+   * Ollama only: when a question comes in, start loading the chat model while
+   * the search runs, so a model that was unloaded after `keepAlive` is not
+   * loaded only after retrieval. Errors are ignored.
+   */
+  preload: boolean;
+}
+
+export type EmbedEndpoint = Endpoint;
+
+export interface AppConfig {
+  title: string;
+  subtitle: string;
+  /**
+   * The sources that content may fall under. Declarations only: the app no
+   * longer fetches anything, so it does not say where the content comes from.
+   * Other sources can be registered through the upload API.
+   */
+  sources: Source[];
+  /** Omission is not an instruction to delete previously declared sources. */
+  sourcesOmitted?: boolean;
+  /** The model that writes answers. May live on a remote GPU machine. */
+  chat: ChatEndpoint;
+  /**
+   * The model that makes vectors — while indexing and again for every question,
+   * because the question has to end up in the same vector space as the chunks.
+   * `null` means: no vectors, keyword search only. That is a valid choice (an
+   * image with a baked-in index and only a chat model), but it costs you
+   * exactly the semantic search, so the app says so out loud.
+   */
+  embed: EmbedEndpoint | null;
+  chunk: {
+    targetChars: number; overlapChars: number; minChars: number;
+    /**
+     * Remove a `<header>`, `<aside>` or `[role="banner"]` that sits at the top
+     * level of an html body, outside any `<article>`/`<main>` of its own. On by
+     * default: a scraped page pushed as-is carries its site's banner and
+     * related-links list exactly there, and those chunks crowd out real
+     * answers. Off for an export whose top-level header or aside is content —
+     * an intro or a tip — and whose producer strips site furniture itself.
+     */
+    stripTopLevelChrome: boolean;
+  };
+  search: {
+    candidates: number;
+    /**
+     * Upper bound for cached vector matrices; 0 disables caching. A ceiling,
+     * not a reservation: the cache fills lazily per page and stops here, so
+     * a value above what the index needs costs nothing. `SITEMIND_VECTOR_CACHE_MIB`
+     * overrides it per host, which is where it belongs — the same index runs
+     * on a laptop and on a server with room to keep all of it resident.
+     */
+    vectorCacheMiB: number;
+    topK: number;
+    minScore: number;
+    /** Lower bound for cosine, before RRF. Tune it with your own evaluation questions. */
+    minVectorScore: number;
+    /**
+     * How heavily the age of a page weighs, as a factor on the RRF score:
+     * `1 + boost` for something from now, `1` at the half-life, `1 - boost`
+     * for something much older. `0` turns it off.
+     *
+     * The midpoint is deliberately at 1, so that a page without a date — every
+     * crawled page — is neutral. A factor that can only go up would let every
+     * dated item beat every undated page purely because it carries a date.
+     *
+     * Two separate fields and not a nested object: `mergeSection` is shallow
+     * and `checkTypes` looks at primitives, so a nested object would come in
+     * unchecked — exactly the silence the rest of this file protects against.
+     */
+    recencyBoost: number;
+    /** After how many days the weighting comes out at 1; see `recencyBoost`. */
+    recencyHalfLifeDays: number;
+  };
+  server: {
+    port: number;
+    host: string;
+    /**
+     * How large the whole upload request may be, in bytes.
+     *
+     * Fastify allows 1 MB by default, and that is too little for a long
+     * Confluence page — it got a bare `Payload Too Large` back. Configurable
+     * because the limit depends on your content and not on the app. For an
+     * array too, this limit applies to the whole request.
+     */
+    maxUploadBytes: number;
+    questionConcurrency: number;
+    uploadConcurrency: number;
+    uploadItemConcurrency: number;
+    embedConcurrency: number;
+    embedBatchSize: number;
+    embedBatchBytes: number;
+    maxQueuedRequests: number;
+  };
+  answerLanguage: string;
+  help: boolean;
+  dbPath: string;
+}
+
+/** SiteMind's own setting `SITEMIND_<name>`, or undefined when it is not set. */
+export function readEnv(name: string): string | undefined {
+  return process.env[`SITEMIND_${name}`];
+}
+
+/** A host override that is set but blank is a mistake, not "use the config's". */
+function requireNonBlank(name: string, value: string | undefined): void {
+  if (value !== undefined && !value.trim()) {
+    throw new Error(`${name} is set but empty; give a host (for example http://127.0.0.1:11434) or unset it.`);
+  }
+}
+
+/**
+ * A token variable as the app uses it: trimmed, and blank means off. The app
+ * trims its tokens, so a check that reads the raw value (a startup banner)
+ * would call `"  "` on while every request is refused.
+ */
+export function readToken(name: string): string | null {
+  return readEnv(name)?.trim() || null;
+}
+
+const DEFAULTS: Omit<AppConfig, 'sources' | 'embed' | 'help'> & { embed: EmbedEndpoint } = {
+  title: 'SiteMind',
+  subtitle: 'Your site thinks along with you',
+  chat: {
+    host: 'http://127.0.0.1:11434',
+    model: 'mistral-small:24b',
+    protocol: 'auto',
+    temperature: 0.2,
+    numCtx: 8192,
+    startupTimeoutMs: 30_000,
+    keepAlive: '10m',
+    warmup: true,
+    maxTokens: 1500,
+    foldSystemPrompt: false,
+    firstTokenTimeoutMs: 600_000,
+    preload: true,
+  },
+  embed: {
+    host: 'http://127.0.0.1:11434',
+    model: 'bge-m3',
+    protocol: 'auto',
+    keepAlive: '10m',
+  },
+  chunk: { targetChars: 1400, overlapChars: 200, minChars: 120, stripTopLevelChrome: true },
+  // The recency values were 0.15 and 180, reasoned but not measured. Measured
+  // on 2026-09-29 (17 dated and undated chunks, 10 questions, bge-m3): RRF
+  // scores near the top differ by ~1.6 % per rank, so ±15 % outweighed about
+  // twenty ranks — a fresh party announcement reached top-3 for 3 of 9
+  // unrelated questions, and the right page was first for 4 of 10 (6 of 10
+  // with no weighting, 9 of 10 at 0.05/365). 0.05 still puts the newer of two
+  // equally relevant versions first. Set `recencyBoost` to 0 to turn the
+  // weighting off and get exactly the old ordering back.
+  search: { vectorCacheMiB: 512, candidates: 60, topK: 8, minScore: 0, minVectorScore: 0.35, recencyBoost: 0.05, recencyHalfLifeDays: 365 },
+  server: { port: 4173, host: '127.0.0.1', maxUploadBytes: 8 * 1024 * 1024,
+    questionConcurrency: 2, uploadConcurrency: 4, uploadItemConcurrency: 24,
+    embedConcurrency: 2, embedBatchSize: 32, embedBatchBytes: 131072, maxQueuedRequests: 16 },
+  answerLanguage: 'auto',
+  dbPath: 'data/index.db',
+};
+
+/** See `Source.id`: it ends up in a query string, so no free text. */
+const ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** OLLAMA_HOST may be "host:port"; our fetch needs a full URL. */
+export function normalizeHost(value: string): string {
+  const trimmed = value.trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+/**
+ * Shallow merge per section. Always returns a copy — otherwise a later change
+ * (such as the OLLAMA_HOST override) would pollute the module-global DEFAULTS
+ * object.
+ *
+ * Unknown keys are now an error instead of silence. `"timeoutms": 1` loaded
+ * without a single word with the default of 20 seconds in it, and `"ollma"`
+ * at the top level disappeared entirely — you then think you have configured
+ * something while nothing happens, and that is indistinguishable from a bug.
+ */
+export function mergeSection<T extends object>(base: T, override: unknown, where: string, source: string): T {
+  if (!isRecord(override)) {
+    if (override !== undefined) {
+      throw new Error(`${where} in ${source} must be an object (got: ${JSON.stringify(override)}).`);
+    }
+    return { ...base };
+  }
+  // `Object.hasOwn`, not `in`: `in` walks the prototype, so `"toString"`,
+  // `"constructor"` and `"__proto__"` counted as known keys and loaded without
+  // a word.
+  const unknown = Object.keys(override).filter((k) => !Object.hasOwn(base, k));
+  if (unknown.length) {
+    throw new Error(
+      `Unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${where}.${k}"`).join(', ')} ` +
+        `in ${source}. Known are: ${Object.keys(base).join(', ')}.`,
+    );
+  }
+  const merged = { ...base, ...override } as T;
+  checkTypes(base, merged, where, source);
+  return merged;
+}
+
+/**
+ * Every field must keep the type of its default value, and numbers must be
+ * usable. Without this check `concurrency: "four"` ended up as NaN in
+ * `Array.from({ length: NaN })`: zero workers, zero pages, and a diagnosis that
+ * sent you to the network for a typo in the config.
+ */
+/**
+ * Fields where zero has no meaning but does quietly take effect:
+ * `concurrency: 0` gave zero workers and therefore zero pages, `topK: 0` never
+ * gave any sources, and `targetChars: 0` made the chunking fail on a
+ * `RangeError`. Zero is meaningful elsewhere (`minScore`, `requestDelayMs`,
+ * `maxAgeHours`), so this is a list and not a general rule.
+ */
+const AT_LEAST_ONE = new Set([
+  'search.recencyHalfLifeDays',
+  'chunk.targetChars',
+  'chunk.minChars',
+  'search.candidates',
+  'search.topK',
+  'chat.numCtx',
+  'chat.startupTimeoutMs',
+  'chat.maxTokens',
+  'chat.firstTokenTimeoutMs',
+  'server.port',
+  'server.maxUploadBytes',
+  'server.questionConcurrency',
+  'server.uploadConcurrency',
+  'server.uploadItemConcurrency',
+  'server.embedConcurrency',
+  'server.embedBatchSize',
+  'server.embedBatchBytes',
+]);
+
+export function checkTypes<T extends object>(base: T, merged: T, where: string, source: string): void {
+  for (const key of Object.keys(base) as (keyof T & string)[]) {
+    const defaultValue = base[key];
+    const value = merged[key];
+    const path = `${where}.${key}`;
+
+    if (typeof defaultValue === 'boolean' && typeof value !== 'boolean') {
+      throw new Error(`${path} in ${source} must be true or false (got: ${JSON.stringify(value)}).`);
+    }
+    if (typeof defaultValue === 'number') {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        throw new Error(
+          `${path} in ${source} must be a number of 0 or higher (got: ${JSON.stringify(value)}).`,
+        );
+      }
+      if (AT_LEAST_ONE.has(path) && value < 1) {
+        throw new Error(
+          `${path} in ${source} must be at least 1 (got: ${JSON.stringify(value)}); ` +
+            'with 0 the app does nothing and does not report that.',
+        );
+      }
+      if ((path.startsWith('server.') || ['chat.numCtx', 'chat.maxTokens', 'search.topK', 'search.candidates'].includes(path)) && !Number.isInteger(value)) {
+        throw new Error(`${path} must be a whole number.`);
+      }
+      if (path === 'server.port' && value > 65535) {
+        throw new Error(`${path} in ${source} must be between 1 and 65535 (got: ${JSON.stringify(value)}).`);
+      }
+      if (['search.minVectorScore', 'search.recencyBoost'].includes(path) && value > 1) {
+        throw new Error(`${path} must lie between 0 and 1.`);
+      }
+    }
+    // Strings with a free form (host, keepAlive) are checked elsewhere; here
+    // only that the type does not flip. The number exception exists for
+    // `keepAlive: string | number` and applied by accident to every text field:
+    // `"model": 3` got through that way and only blew up in `provider.ts` on
+    // `.trim()` — a TypeError, so no ModelError, so no proper message.
+    const mayBeNumber = path.endsWith('.keepAlive');
+    if (typeof defaultValue === 'string' && typeof value !== 'string' && !(mayBeNumber && typeof value === 'number')) {
+      throw new Error(`${path} in ${source} must be text (got: ${JSON.stringify(value)}).`);
+    }
+  }
+}
+
+/**
+ * The `sources[]` array from the config, checked field by field.
+ *
+ * Every line here covers a case that went wrong silently: a bare URL string
+ * from the time the app still crawled, an id with characters the query string
+ * cannot bear, two sources with the same id (they then share their pages, their
+ * label and their cleanup, and that is invisible in the index), a missing title
+ * that makes the source picker show the bare id, and the six fields that moved
+ * away along with the crawling.
+ */
+export function readSources(sourcesRaw: readonly unknown[]): Source[] {
+  const KNOWN_KEYS = ['id', 'title', 'roles'];
+  const seenIds = new Map<string, number>();
+  return sourcesRaw.map((entry, i): Source => {
+    if (!isRecord(entry)) {
+      throw new Error(
+        `sources[${i}] must be an object with "id" and "title"` +
+          `${typeof entry === 'string' ? ' — a bare URL string cannot carry an "id", and the app no longer crawls itself' : ''}.`,
+      );
+    }
+    const obj = entry;
+
+    if (typeof obj.id !== 'string' || !obj.id.trim()) {
+      throw new Error(
+        `sources[${i}] has no "id". Pick one yourself (for example "handbook"); ` +
+          `it is the identity of this source in the index, in shared links, and in the URL ` +
+          `you push to (POST /api/upload/<id>).`,
+      );
+    }
+    const id = obj.id.trim();
+    if (!ID_PATTERN.test(id)) {
+      throw new Error(
+        `sources[${i}].id may only contain letters, digits, "." , "_" and "-" ` +
+          `(got: ${JSON.stringify(obj.id)}). It goes into the query string unencoded.`,
+      );
+    }
+    // Two sources with the same id share their pages, their label and their
+    // cleanup — and that is invisible in the index.
+    const previous = seenIds.get(id);
+    if (previous !== undefined) {
+      throw new Error(
+        `sources[${i}].id "${id}" is already used by sources[${previous}]; an id should be unique.`,
+      );
+    }
+    seenIds.set(id, i);
+    if (id === HELP_SOURCE_ID) throw new Error(`sources[${i}].id "${id}" is reserved for SiteMind's built-in help.`);
+
+    // Required, unlike before. There is nothing left to fall back on: the app
+    // no longer crawls and therefore never sees a page title that could serve
+    // as a label. Without this requirement the source picker would show the
+    // bare id.
+    if (typeof obj.title !== 'string' || !obj.title.trim()) {
+      throw new Error(
+        `sources[${i}].title is missing or empty. It is required: it appears in the source picker ` +
+          `and on every citation under an answer, and there is nothing to fall back on.`,
+      );
+    }
+
+    // These fields are listed here by name, because they say something about
+    // fetching — and the app does not do that. "Unknown key" would send you
+    // looking for a typo that is not there.
+    const moved = ['url', 'path', 'scope', 'maxPages', 'include', 'exclude'].filter(
+      (k) => k in obj,
+    );
+    if (moved.length) {
+      throw new Error(
+        `sources[${i}] has ${moved.map((k) => `"${k}"`).join(', ')}. Those no longer belong in the ` +
+          `app config: the app no longer fetches anything itself. Put them in the invocation of the ` +
+          `script that uploads to this source.`,
+      );
+    }
+    const unknown = Object.keys(obj).filter((k) => !KNOWN_KEYS.includes(k));
+    if (unknown.length) {
+      throw new Error(
+        `sources[${i}] has unknown key(s) ${unknown.map((k) => `"${k}"`).join(', ')}. ` +
+          `Known are: ${KNOWN_KEYS.join(', ')}.`,
+      );
+    }
+
+    let roles: string[] | undefined;
+    if (obj.roles !== undefined) {
+      if (!Array.isArray(obj.roles) || obj.roles.some((r) => typeof r !== 'string' || !r.trim())) {
+        throw new Error(`sources[${i}].roles must be an array of non-empty role names.`);
+      }
+      const unique = [...new Set(obj.roles.map((r) => (r as string).trim()))];
+      if (unique.length) roles = unique;
+    }
+
+    return { id, title: obj.title.trim(), ...(roles ? { roles } : {}) };
+  });
+}
+
+/**
+ * What a model endpoint has to get right before a single request goes out.
+ *
+ * Normalizes `host` in place: `"localhost:11434"` loaded just fine and only
+ * died on the first request with `Invalid URL`, presented as "start
+ * `ollama serve`" — the wrong next step.
+ */
+export function validateEndpoint(ep: { host: string; protocol: string; keepAlive: string | number }, where: string): void {
+  // Ollama parses this value with Go's time.ParseDuration: `"-1"` as a string
+  // gives HTTP 400 ("missing unit in duration"), and that came out as "Start the
+  // server with `ollama serve`" while Ollama was simply running. Catching it
+  // here is the difference between an incomprehensible failure and one clear line.
+  if (typeof ep.keepAlive === 'string' && !/^-?\d+(ms|s|m|h)$/.test(ep.keepAlive.trim())) {
+    throw new Error(
+      `${where}.keepAlive must be a duration with a unit ("10m", "30s") or a number in seconds ` +
+        `(-1 without quotes = unlimited). Got: ${JSON.stringify(ep.keepAlive)}.`,
+    );
+  }
+  if (!['auto', 'ollama', 'openai'].includes(String(ep.protocol))) {
+    throw new Error(
+      `${where}.protocol must be "auto", "ollama" or "openai" (got: ${JSON.stringify(ep.protocol)}). ` +
+        '"auto" works it out itself at startup.',
+    );
+  }
+  ep.host = normalizeHost(String(ep.host));
+  let u: URL;
+  try {
+    u = new URL(ep.host);
+  } catch {
+    throw new Error(`${where}.host is not a usable URL: ${JSON.stringify(ep.host)}.`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`${where}.host must use http:// or https://: ${JSON.stringify(ep.host)}.`);
+  }
+  if (!u.hostname) {
+    throw new Error(`${where}.host is not a usable URL: ${JSON.stringify(ep.host)}.`);
+  }
+}
+
+export async function loadConfig(path = 'sitemind.config.json'): Promise<AppConfig> {
+  const abs = resolve(process.cwd(), path);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(abs, 'utf8'));
+  } catch (err) {
+    throw new Error(`Could not read config (${abs}): ${(err as Error).message}`);
+  }
+  if (!isRecord(raw)) throw new Error(`Config ${abs} must be a JSON object.`);
+
+  const sourcesRaw = raw.sources === undefined ? [] : raw.sources;
+  if (!Array.isArray(sourcesRaw)) {
+    throw new Error(`"sources" in ${abs} must be an array, or omit it to register sources through the API.`);
+  }
+
+  const sources = readSources(sourcesRaw);
+
+  // Unknown keys at the top level. `mergeSection` refuses them within a
+  // section, and the comment there promises that for the top level too — but
+  // `loadConfig` read this level by hand and checked nothing. The result:
+  // `"serach": { "topK": 20 }` loaded without a single word with `topK: 8`, and
+  // `"dbpath"` with a lowercase p quietly put the index back on the default
+  // path instead of on the volume.
+  const TOP_LEVEL = ['title', 'subtitle', 'sources', 'chat', 'embed', 'chunk',
+    'search', 'server', 'answerLanguage', 'dbPath', 'help'];
+  const unknownTop = Object.keys(raw).filter((k) => !TOP_LEVEL.includes(k));
+  if (unknownTop.length) {
+    throw new Error(
+      `Unknown key(s) ${unknownTop.map((k) => `"${k}"`).join(', ')} in ${abs}. ` +
+        `Known are: ${TOP_LEVEL.join(', ')}.`,
+    );
+  }
+
+  const chat = mergeSection(DEFAULTS.chat, raw.chat, 'chat', abs);
+  // `"embed": null` is a deliberate choice and not a mistake: no vectors, so
+  // keyword search only. Leaving the section out gives you the default (local
+  // Ollama), because that is what nearly everyone wants.
+  const embed = raw.embed === null ? null : mergeSection(DEFAULTS.embed, raw.embed, 'embed', abs);
+
+  for (const [ep, where] of [
+    [chat, 'chat'],
+    ...(embed ? [[embed, 'embed'] as const] : []),
+  ] as const) {
+    validateEndpoint(ep, where);
+  }
+
+  // Env overrides, so that one image can run against different servers without
+  // the config having to go into the container.
+  const chatHost = readEnv('CHAT_HOST');
+  requireNonBlank('SITEMIND_CHAT_HOST', chatHost);
+  if (chatHost) chat.host = normalizeHost(chatHost);
+  // Model names on `!== undefined` and not on truthiness: an empty value means
+  // "discover it yourself" in the config, and `SITEMIND_CHAT_MODEL=` should do
+  // exactly the same. Testing on truthiness silently dropped such an empty
+  // override, after which the model from the config was looked up anyway — on a
+  // server that does not have it.
+  const chatModel = readEnv('CHAT_MODEL');
+  if (chatModel !== undefined) chat.model = chatModel.trim();
+  const embedHost = readEnv('EMBED_HOST');
+  requireNonBlank('SITEMIND_EMBED_HOST', embedHost);
+  const embedModelEnv = readEnv('EMBED_MODEL');
+  // Silently ignoring a setting makes you think you configured something. An
+  // image with `"embed": null` in
+  // the baked-in config, deployed with SITEMIND_EMBED_HOST (exactly what the
+  // k8s example sets), then did nothing: search stayed keyword-only and the only
+  // knob the container offered was a no-op.
+  if (!embed && (embedHost || embedModelEnv !== undefined)) {
+    throw new Error(
+      `SITEMIND_EMBED_HOST or SITEMIND_EMBED_MODEL is set, but ${abs} has "embed": null — ` +
+        `then no vectors are made and those variables do nothing. Remove that line from the ` +
+        `config, or leave the variables out.`,
+    );
+  }
+  if (embedHost && embed) embed.host = normalizeHost(embedHost);
+  if (embedModelEnv !== undefined && embed) embed.model = embedModelEnv.trim();
+
+  const server = mergeSection(DEFAULTS.server, raw.server, 'server', abs);
+  // In a container 127.0.0.1 is only reachable by the container itself, and
+  // from the outside that reads as "the app does not start".
+  const serverHost = readEnv('HOST');
+  // Empty is an error and not a silent fallback, just as with SITEMIND_DB_PATH:
+  // a variable that you set and that does nothing is indistinguishable from a
+  // variable that does not work.
+  if (serverHost !== undefined && !serverHost.trim()) {
+    throw new Error('SITEMIND_HOST is set but empty; give an address (for example 0.0.0.0).');
+  }
+  if (serverHost) server.host = serverHost.trim();
+  const serverPort = readEnv('PORT');
+  if (serverPort !== undefined && !serverPort.trim()) {
+    throw new Error('SITEMIND_PORT is set but empty; give a port number.');
+  }
+  if (serverPort) {
+    const port = Number(serverPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`SITEMIND_PORT must be a port number (got: ${JSON.stringify(serverPort)}).`);
+    }
+    server.port = port;
+  }
+  // The same env var as the Ollama CLI. It only applies to endpoints that
+  // really are Ollama; on an explicit `openai` host it would silently break the
+  // address.
+  // The specific variable wins over the general one: whoever sets
+  // `SITEMIND_EMBED_HOST` to a remote embedder and `OLLAMA_HOST` to their local
+  // Ollama silently got the local host for embedding without the `!embedHost`
+  // guard. Chat already had that guard; embed did not, and that difference was
+  // accidental.
+  if (process.env.OLLAMA_HOST) {
+    const host = normalizeHost(process.env.OLLAMA_HOST);
+    if (chat.protocol !== 'openai' && !chatHost) chat.host = host;
+    if (embed && embed.protocol !== 'openai' && !embedHost) embed.host = host;
+  }
+
+  for (const [ep, where] of [
+    [chat, 'chat'],
+    ...(embed ? [[embed, 'embed'] as const] : []),
+  ] as const) {
+    validateEndpoint(ep, where);
+  }
+
+  // Where the index lives. In a container that should be a volume and not a
+  // path under /app: the Dockerfile sets `SITEMIND_DB_PATH=/data/index.db`, so
+  // that a Kubernetes deployment does one mount on `/data` and the config stays
+  // untouched.
+  const dbPathEnv = readEnv('DB_PATH');
+  if (dbPathEnv !== undefined && !dbPathEnv.trim()) {
+    throw new Error('SITEMIND_DB_PATH is set but empty; give a file path (for example /data/index.db).');
+  }
+
+  const chunk = mergeSection(DEFAULTS.chunk, raw.chunk, 'chunk', abs);
+  const search = mergeSection(DEFAULTS.search, raw.search, 'search', abs);
+
+  /**
+   * The vector cache budget is the one search setting that genuinely differs
+   * per machine, so it gets an env override like `SITEMIND_DB_PATH`: one image,
+   * one config file, a different budget per host.
+   *
+   * It is a ceiling and not a reservation: the cache fills lazily, one page at
+   * a time, and stops here, so a value above what the index needs costs
+   * nothing. `DEFAULTS` holds 512 MiB for a config that does not mention it;
+   * the shipped `sitemind.config.json` sets 4096, because 512 keeps a large
+   * index at a fraction resident and that costs a full cold scan per question.
+   * On a machine with room, raising this is a bigger win than any change to the
+   * stored format, and it costs no recall at all. On a board with unified
+   * memory it competes with the models on the same GPU, which is exactly why
+   * the number belongs to the host and not to the repository. `0` switches
+   * vector caching off entirely.
+   */
+  const cacheEnv = readEnv('VECTOR_CACHE_MIB');
+  if (cacheEnv !== undefined && !cacheEnv.trim()) {
+    throw new Error('SITEMIND_VECTOR_CACHE_MIB is set but empty; give a number of MiB (for example 4096).');
+  }
+  if (cacheEnv) {
+    const mib = Number(cacheEnv);
+    if (!Number.isInteger(mib) || mib < 0) {
+      throw new Error(`SITEMIND_VECTOR_CACHE_MIB must be a whole number of MiB of 0 or higher (got: ${JSON.stringify(cacheEnv)}).`);
+    }
+    search.vectorCacheMiB = mib;
+  }
+
+  checkCrossFields(chunk, search, abs);
+
+  return {
+    title: readText(raw, 'title', DEFAULTS.title, abs),
+    subtitle: readText(raw, 'subtitle', DEFAULTS.subtitle, abs),
+    sources,
+    sourcesOmitted: raw.sources === undefined,
+    chat,
+    embed,
+    chunk,
+    search,
+    server,
+    answerLanguage: readText(raw, 'answerLanguage', DEFAULTS.answerLanguage, abs, true),
+    // The config value is checked even when the environment overrides it: the
+    // mistake is still in the file, and it comes back the day the variable goes.
+    help: readHelpFlag(raw.help, abs),
+    dbPath: dbPathEnv?.trim() ?? readText(raw, 'dbPath', DEFAULTS.dbPath, abs, true),
+  };
+}
+
+/**
+ * A top-level text field: absent means the default, anything else has to be
+ * text.
+ *
+ * These four fell back to their default on a wrong type, and silently.
+ * `"dbPath": 42` put the index back on `data/index.db` instead of on the
+ * volume — in a container a path that is gone at the next restart — and nothing
+ * said so. `nonEmpty` for the fields where "" can only be a mistake.
+ */
+export function readText(
+  raw: Record<string, unknown>,
+  key: string,
+  fallback: string,
+  source: string,
+  nonEmpty = false,
+): string {
+  const value = raw[key];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string') {
+    throw new Error(`"${key}" in ${source} must be text (got: ${JSON.stringify(value)}).`);
+  }
+  if (nonEmpty && !value.trim()) {
+    throw new Error(`"${key}" in ${source} is empty; leave it out to get the default (${JSON.stringify(fallback)}).`);
+  }
+  return value;
+}
+
+/**
+ * Relations between fields that `checkTypes` cannot see, because it looks at
+ * one field at a time.
+ *
+ * - `overlapChars` at or above `targetChars`: every chunk would be carried
+ *   almost whole into the next, and the index fills with near-duplicates that
+ *   crowd each other out of the top-K.
+ * - `topK` above `candidates`: `search()` quietly raised the candidates to
+ *   `topK`, so the configured `candidates` meant nothing — a value you set and
+ *   that does nothing is indistinguishable from a bug.
+ */
+export function checkCrossFields(
+  chunk: AppConfig['chunk'],
+  search: AppConfig['search'],
+  source: string,
+): void {
+  if (chunk.overlapChars >= chunk.targetChars) {
+    throw new Error(
+      `chunk.overlapChars (${chunk.overlapChars}) in ${source} must be smaller than chunk.targetChars ` +
+        `(${chunk.targetChars}); otherwise every chunk repeats nearly all of the previous one.`,
+    );
+  }
+  if (search.topK > search.candidates) {
+    throw new Error(
+      `search.topK (${search.topK}) in ${source} must not exceed search.candidates (${search.candidates}): ` +
+        'the top-K is chosen from the candidates. Raise candidates or lower topK.',
+    );
+  }
+}
+
+export const HELP_SOURCE_ID = 'sitemind-help';
+export const HELP_SOURCE_TITLE = 'SiteMind help';
+
+export function declaredSources(cfg: Pick<AppConfig, 'sources' | 'help'>): (Source & { hidden?: boolean })[] {
+  return cfg.help ? [...cfg.sources, { id: HELP_SOURCE_ID, title: HELP_SOURCE_TITLE, hidden: true }] : cfg.sources;
+}
+
+export function withHelpSource(ids: Set<string> | null, enabled: boolean): Set<string> | null {
+  return ids && enabled ? new Set([...ids, HELP_SOURCE_ID]) : ids;
+}
+
+export function readHelpFlag(raw: unknown, source: string): boolean {
+  if (raw === undefined) return true;
+  if (typeof raw !== 'boolean') {
+    throw new Error(`"help" in ${source} must be true or false (got: ${JSON.stringify(raw)}).`);
+  }
+  return raw;
+}

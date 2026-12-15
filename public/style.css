@@ -1,0 +1,757 @@
+:root {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f6f7f9;
+  --text: #1f2328;
+  --text-muted: #6b7280;
+  --border: #e3e6ea;
+  --accent: #2f6df6;
+  --accent-soft: #eaf0fe;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 8px 24px rgba(16, 24, 40, 0.06);
+  --radius: 14px;
+  --max: 760px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115;
+    --surface: #161a20;
+    --surface-2: #1b2028;
+    --text: #e8eaed;
+    --text-muted: #9aa3af;
+    --border: #262b33;
+    --accent: #6f9bff;
+    --accent-soft: #1b2540;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+* { box-sizing: border-box; }
+
+/* An element's own `display` beats the UA rule for [hidden]; without this the
+   offline bar (display:flex), for one, would stay on screen forever. */
+[hidden] { display: none !important; }
+
+/* Screen readers only: the status line that goes with the answer. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  min-height: 100vh;
+}
+
+/* ---------- topbar ---------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  z-index: 10;
+}
+
+body[data-view='home'] .topbar { border-bottom-color: transparent; }
+body[data-view='home'] .topbar .search--bar,
+body[data-view='home'] .brand { display: none; }
+
+/* On the home screen the brand name and the search bar drop away, and then the
+   site picker sat all the way to the left — while its menu unfolds leftward
+   with `right: 0` and so fell half off screen. The `margin-left: auto` of
+   `.topbar-status` is switched off here, so `justify-content` pushes both to
+   the right and the menu opens back into view. */
+body[data-view='home'] .topbar { justify-content: flex-end; }
+body[data-view='home'] .topbar-status { margin-left: 0; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--accent), #9b6bff);
+}
+
+.topbar-status {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.pill {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+.ghost {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 11px;
+  cursor: pointer;
+}
+.ghost:hover { color: var(--text); border-color: var(--text-muted); }
+.ghost:disabled { opacity: 0.55; cursor: default; }
+
+/* Buttons that swap out their own label ("Copy answer" → "Copied",
+   "Connecting…") shrank along with it, so everything next to them shifted
+   while you were looking right at it. A minimum width keeps the row still. */
+[data-action='copy'] { min-width: 13ch; }
+[data-action='reconnect'] { min-width: 11ch; }
+a.ghost { display: inline-block; text-decoration: none; }
+
+/* ---------- search ---------- */
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 6px 6px 18px;
+  box-shadow: var(--shadow);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.search:focus-within { border-color: var(--accent); }
+
+.search--bar { flex: 1; max-width: 560px; padding: 3px 3px 3px 16px; }
+.search--hero { width: min(100%, 620px); padding: 8px 8px 8px 22px; }
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  padding: 8px 0;
+}
+.search--hero .search-input { font-size: 17px; padding: 10px 0; }
+.search-input::-webkit-search-cancel-button { display: none; }
+
+.search-submit {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.search--bar .search-submit { width: 30px; height: 30px; font-size: 15px; }
+.search-submit:hover { filter: brightness(1.08); }
+
+/* ---------- language picker ---------- */
+
+.langpick { position: relative; flex-shrink: 0; }
+
+/* The flag alone. Adding a language name would give the header a different
+   width in every language, and in the corner the flag is the fastest thing to
+   recognize. */
+.langpick-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.langpick-button:hover { border-color: var(--accent); }
+
+.langpick-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 31;
+  min-width: 170px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+
+.langpick-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.langpick-item:hover { background: var(--surface-2); }
+/* `aria-pressed` and no longer `aria-checked`: the items lost `role="menuitemradio"`
+   when the dropdown stopped calling itself a menu it could not operate. Both
+   spellings are listed so that a stale item does not silently lose its mark. */
+.langpick-item[aria-pressed='true'],
+.langpick-item[aria-checked='true'] { color: var(--accent); font-weight: 600; }
+.langpick-flag { font-size: 15px; line-height: 1; }
+
+/* ---------- site picker ---------- */
+
+.sourcepick { position: relative; flex-shrink: 0; }
+
+.sourcepick-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+.sourcepick-button:hover { border-color: var(--accent); }
+.sourcepick-button > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sourcepick-caret { color: var(--text-muted); font-size: 10px; }
+
+.sourcepick-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  min-width: 240px;
+  max-width: 340px;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+
+.sourcepick-item {
+  display: flex;
+  /* Align to the top, don't center: a site name that runs across three lines
+     otherwise put the checkmark halfway down beside line two, detached from the
+     text it belongs to. The margin nudges it up to the height of the first
+     line. */
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.sourcepick-item:hover { background: var(--surface-2); }
+.sourcepick-item input { accent-color: var(--accent); flex-shrink: 0; margin: 4px 0 0; }
+/* Without a title the key is the only thing to go on; it has to be able to break. */
+.sourcepick-item span { overflow-wrap: anywhere; }
+
+/* "All sites" stands apart from the list: it is not a site but a control. */
+.sourcepick-all { border-bottom: 1px solid var(--border); margin-bottom: 4px; padding-bottom: 8px; }
+
+/* ---------- home ---------- */
+
+main { padding: 0 20px 96px; }
+
+.home {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-top: min(18vh, 140px);
+}
+body[data-view='results'] .home { display: none; }
+body[data-view='home'] .results,
+body[data-view='home'] .page { display: none; }
+
+/* Two views of the same answer; exactly one of them is always visible. */
+body[data-mode='page'] .results { display: none; }
+body[data-mode='refs'] .page { display: none; }
+
+/* ---------- page mode ---------- */
+
+.page { max-width: 760px; margin: 0 auto; padding-top: 34px; }
+
+/* `tabindex="-1"` is there so focus does not land on <body> when the hero form
+   disappears (see ask() in app.js), but it also makes the panel focusable by
+   click: the browser drew a full ring around the whole section, both right away
+   on the first question and on every click inside it — while clicking does
+   nothing. `:focus-visible` does *not* solve that: that heuristic also looks at
+   the previous element, and that is the search field, which as a text input
+   always deserves a ring. So the section inherits that state, even after a
+   mouse click. The focus does not need to be visible here: the whole page
+   changing is the notification for whoever is looking, and
+   `[data-field="page-status"]` with role="status" is the notification for
+   whoever is listening. */
+.page:focus,
+.question:focus { outline: none; }
+
+/* As long as nothing has come in yet, a skeleton holds the page in place. */
+body[data-busy='true'] .page-body:empty::before {
+  content: '';
+  display: block;
+  height: 3px;
+  width: 140px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), #9b6bff);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.page-foot {
+  max-width: 720px;
+  margin: 46px auto 0;
+  padding-top: 22px;
+  border-top: 1px solid var(--border);
+}
+
+.page-note { margin: 14px 0 0; }
+.page-note a { color: var(--accent); }
+
+.home-title {
+  font-size: clamp(34px, 6vw, 52px);
+  font-weight: 680;
+  letter-spacing: -0.03em;
+  margin: 0 0 6px;
+  background: linear-gradient(120deg, var(--text), var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.home-subtitle { color: var(--text-muted); margin: 0 0 28px; }
+.home-meta { color: var(--text-muted); font-size: 13px; margin: 18px 0 0; min-height: 1.2em; }
+
+.sources-list {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 0 0;
+  margin: 0;
+  max-width: var(--max);
+}
+
+/* ---------- results ---------- */
+
+.results { max-width: var(--max); margin: 0 auto; padding-top: 30px; }
+
+.question {
+  font-size: 21px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  margin: 0 0 18px;
+}
+
+.answer-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  box-shadow: var(--shadow);
+}
+
+.answer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 12px;
+}
+.answer-head .muted { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: auto; }
+
+.spark {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--accent), #9b6bff);
+}
+body[data-busy='true'] .spark { animation: pulse 1.1s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+
+.answer-actions { margin-top: 16px; display: flex; align-items: center; gap: 8px; }
+
+/* Without a minimum height the answer card is one blinking sliver tall while
+   you wait and flies open at the first token. Reserving one line height saves
+   that jump; reserving more would leave a gap instead. */
+body[data-busy='true'] .answer:empty { min-height: 1.6em; }
+
+body[data-busy='true'] .answer:empty::after {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 17px;
+  background: var(--text-muted);
+  animation: blink 1s steps(2) infinite;
+  vertical-align: -3px;
+}
+@keyframes blink { 0%, 50% { opacity: 1; } 50.01%, 100% { opacity: 0; } }
+
+/* ---------- prose ---------- */
+
+.prose > *:first-child { margin-top: 0; }
+.prose > *:last-child { margin-bottom: 0; }
+.prose h2, .prose h3, .prose h4 { font-size: 16px; margin: 20px 0 8px; letter-spacing: -0.01em; }
+.prose p, .prose ul, .prose ol { margin: 0 0 12px; }
+.prose ul, .prose ol { padding-left: 22px; }
+.prose li { margin: 4px 0; }
+.prose a { color: var(--accent); }
+.prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.prose pre {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 0 0 12px;
+}
+.prose pre code { background: none; border: 0; padding: 0; font-size: 0.86em; }
+.prose blockquote {
+  margin: 0 0 12px;
+  padding-left: 14px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+}
+.prose table { border-collapse: collapse; width: 100%; margin: 0 0 12px; font-size: 14px; display: block; overflow-x: auto; }
+.prose th, .prose td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+.prose th { background: var(--surface-2); }
+
+.cite {
+  display: inline-block;
+  min-width: 17px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 0 4px;
+  margin: 0 1px;
+  text-decoration: none;
+  vertical-align: 1px;
+}
+.cite:hover { background: var(--accent); color: #fff; }
+
+/* ---------- sources ---------- */
+
+.sources-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin: 28px 0 10px;
+}
+
+.sources { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+
+/* One line per source page: a link, not a card with excerpt text. */
+.source {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 9px 12px;
+  background: var(--surface);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.4s, background-color 0.4s;
+}
+.source:hover { border-color: var(--accent); transform: translateY(-1px); }
+.source:hover .source-title { text-decoration: underline; }
+.source:target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* A click on [5] jumps down and lands "somewhere in the middle" — in a list of
+   eight lines that is not enough to see which one it belongs to. The `:target`
+   above does not do that job: the click deliberately uses `replaceState`
+   instead of `location.hash`, because otherwise the back button produces a
+   popstate and the whole question goes to the model again. On top of that,
+   `#source-3` points at an empty little anchor *inside* the line, not at the line
+   itself. Hence app.js sets this class and removes it again after a few
+   seconds — the transition above then lets it fade out. */
+.source.highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--surface-2);
+}
+
+.source-n {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+/* Without a title there is a URL here; it has to be able to break. */
+.source-title { font-weight: 580; font-size: 14.5px; overflow-wrap: anywhere; }
+
+/* Which source this page comes from. Right-aligned so that it forms a column
+   instead of trailing behind every title of varying length; it shrinks sooner
+   than the title does, because the title is the answer and this is the
+   context. */
+.source-origin {
+  margin-left: auto;
+  padding-left: 14px;
+  /* Do *not* let it shrink: the title already wraps across several lines, so it
+     is the one that can spare the room. If the source name shrank along with
+     it, what was left was "Handleiding Han…" — a label that still does not tell
+     you where the source comes from, and that is the one question this column
+     answers. The upper bound keeps an absurdly long source name from crowding
+     out the title. */
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+/* Nothing but a jump target for [2], [3]… pointing at the same page. */
+.source-anchor { display: inline-block; width: 0; }
+
+.error {
+  border: 1px solid #e5484d;
+  background: color-mix(in srgb, #e5484d 8%, transparent);
+  color: #c62a2f;
+  border-radius: 11px;
+  padding: 12px 14px;
+  margin-top: 16px;
+  font-size: 14px;
+}
+@media (prefers-color-scheme: dark) { .error { color: #ff9ea1; } }
+
+/* An answer that a source change cut off: says so, and offers to ask again.
+   On top of the panel, because a cut-off page may be long — or empty. */
+.notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  border-radius: 11px;
+  padding: 12px 14px;
+  margin: 0 0 18px;
+  font-size: 14px;
+}
+.notice > span { flex: 1 1 260px; }
+.page > .notice { max-width: 720px; margin-left: auto; margin-right: auto; }
+
+/* ---------- offline notice ---------- */
+
+.offline {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  width: min(640px, calc(100% - 36px));
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: var(--surface);
+  border: 1px solid #e5484d;
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 12px 15px;
+  z-index: 21;
+}
+.offline strong { font-size: 13.5px; }
+.offline p { margin: 3px 0 0; font-size: 12.5px; color: var(--text-muted); }
+.offline .ghost { margin-left: auto; flex-shrink: 0; }
+
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; }
+  .topbar-status { order: 3; margin-left: 0; }
+  .search--bar { max-width: none; }
+  /* The picker can wrap to either edge. Anchor its menu to the sticky header
+     instead of opening leftward from a button that might be on the left. */
+  .sourcepick { position: static; }
+  .sourcepick-menu { inset: 100% 12px auto; min-width: 0; margin-inline: auto; }
+}
+
+/* ---------- reduced motion ---------- */
+
+/* Whoever has this set in their system is either bothered by motion or made
+   uneasy by it. The pulsing and blinking indicators stay visible — they say
+   "something is happening" — but they hold still, and nothing shifts around
+   animated anymore. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .source:hover { transform: none; }
+}
+
+/* ---------- statistics ---------- */
+
+/* One style for every round icon button in the bar; the language picker uses
+   the same size, so that side by side they do not jump out of line. */
+.iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+}
+.iconbtn:hover { color: var(--accent); border-color: var(--accent); }
+.iconbtn svg { fill: currentColor; }
+
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 64px 18px 24px;
+  background: rgba(0, 0, 0, 0.55);
+  overflow-y: auto;
+}
+.sheet-card {
+  width: min(860px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 20px 22px 24px;
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.sheet-head h2 { margin: 0; font-size: 17px; }
+.sheet-head .iconbtn { margin-left: auto; font-size: 13px; }
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 10px;
+  margin-bottom: 22px;
+}
+.stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.stats-label { font-size: 11.5px; color: var(--text-muted); }
+.stats-value { font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+
+.stats-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.stats-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+/* Right-align the number columns: that way the thousands line up under each
+   other and you see at a glance which source is the largest. */
+.stats-table th.num, .stats-table td.num { text-align: right; white-space: nowrap; }
+.stats-table td { padding: 11px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+.stats-table td:not(:first-child) { padding-left: 14px; }
+.stats-table tr:last-child td { border-bottom: 0; }
+
+.stats-source { display: block; font-weight: 580; }
+.stats-table code { font-size: 11.5px; color: var(--text-muted); }
+.stats-note, .stats-warn { display: block; font-size: 11.5px; margin-top: 3px; }
+.stats-note { color: var(--text-muted); }
+.stats-warn { color: var(--warn, #e5a03c); }
+
+@media (max-width: 640px) {
+  .sheet { padding: 12px; }
+  /* The last two columns are context, not answer; they may go before the table
+     wrings itself into illegibility. */
+  .stats-table th:nth-child(n + 5), .stats-table td:nth-child(n + 5) { display: none; }
+}

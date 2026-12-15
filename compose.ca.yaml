@@ -1,0 +1,9 @@
+services:
+  sitemind:
+    build:
+      secrets:
+        - npm_ca
+
+secrets:
+  npm_ca:
+    file: ./ca-bundle.pem

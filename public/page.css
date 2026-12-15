@@ -1,0 +1,258 @@
+/*
+ * Markup vocabulary for generated pages.
+ *
+ * This is the complete vocabulary the model has at its disposal; the
+ * description of it lives in src/prompts/page-render.md and goes along into the
+ * prompt. Every class you add here has to be written up there and in the
+ * allowlist in public/sanitize.js as well — otherwise it gets filtered back out
+ * during rendering.
+ *
+ * Design premise: editorial, calm, a single column that breathes. The content
+ * comes from a website and has to read like a written page, not like a chat
+ * answer with headings.
+ */
+
+.doc {
+  --doc-gap: 30px;
+  max-width: 720px;
+  margin: 0 auto;
+  font-size: 16.5px;
+  line-height: 1.68;
+  color: var(--text);
+}
+
+/* The complete spacing arrangement lives at the bottom, under "spacing between
+   siblings". It has to come after the components that set their own `margin: 0`,
+   otherwise it loses to them — see the explanation there. */
+
+/* ---------- typography ---------- */
+
+.doc h1,
+.doc h2,
+.doc h3 {
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin: 0;
+  text-wrap: balance;
+}
+
+.doc h1, .doc .title { font-size: clamp(28px, 4.4vw, 38px); font-weight: 660; }
+.doc h2 { font-size: 22px; font-weight: 620; }
+.doc h3 { font-size: 17px; font-weight: 620; }
+
+.eyebrow {
+  font-size: 12px;
+  font-weight: 640;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0;
+}
+
+.lede {
+  font-size: 19px;
+  line-height: 1.56;
+  color: var(--text);
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.muted { color: var(--text-muted); }
+.small { font-size: 13.5px; line-height: 1.55; }
+
+.doc p { margin: 0; text-wrap: pretty; }
+.doc strong { font-weight: 620; }
+.doc a { color: var(--accent); text-underline-offset: 2px; }
+
+.doc code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.doc pre {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  overflow-x: auto;
+  margin: 0;
+}
+.doc pre code { background: none; border: 0; padding: 0; font-size: 13.5px; line-height: 1.6; }
+
+/* ---------- rhythm ---------- */
+
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.stack > * { margin: 0 !important; }
+
+.divider { border: 0; border-top: 1px solid var(--border); margin: 0; }
+
+/* ---------- lists ---------- */
+
+.doc ul, .doc ol { margin: 0; padding-left: 22px; }
+.doc li + li { margin-top: 7px; }
+.doc li::marker { color: var(--text-muted); }
+
+/* Numbered steps with a little number disc of their own. */
+.doc .steps { list-style: none; padding: 0; counter-reset: step; display: flex; flex-direction: column; gap: 14px; }
+.doc .steps > li {
+  counter-increment: step;
+  position: relative;
+  padding-left: 42px;
+  margin: 0;
+}
+.steps > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 640;
+  display: grid;
+  place-items: center;
+}
+
+/* ---------- blocks ---------- */
+
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+/* `.doc` in front, for the same reason as with `.tags` further down: without
+   that extra class `.card > * + *` is only (0,1,0) and `.doc p { margin: 0 }`
+   wins — and then the text in the card sits tight against its own heading. */
+.doc .card > * + * { margin-top: 10px; }
+.card h3 { font-size: 15.5px; }
+
+.callout {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--text-muted);
+  border-radius: 0 10px 10px 0;
+  background: var(--surface-2);
+  padding: 14px 16px;
+  font-size: 15px;
+}
+.doc .callout > * + * { margin-top: 10px; }
+.callout-info { border-left-color: var(--accent); }
+.callout-warn { border-left-color: #d98324; }
+.callout-ok { border-left-color: #2f9e5f; }
+
+.quote {
+  margin: 0;
+  padding-left: 18px;
+  border-left: 3px solid var(--border);
+  font-size: 17px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+/* Key-value table: definitions, specifications, options. */
+.kv { width: 100%; border-collapse: collapse; font-size: 14.5px; display: block; overflow-x: auto; }
+.kv th, .kv td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.kv thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); font-weight: 620; }
+.kv tbody tr:last-child th, .kv tbody tr:last-child td { border-bottom: 0; }
+.kv tbody th { font-weight: 600; white-space: nowrap; padding-right: 20px; }
+
+/* `.doc ul` and `.doc li + li` have higher specificity than a bare component
+   class and beat it regardless of source order: step lists were indented 22px
+   and tag chips stepped down 7px. Hence `.doc` in front. */
+.doc .tags { display: flex; flex-wrap: wrap; gap: 7px; padding: 0; list-style: none; }
+.doc .tags > li { margin: 0; }
+.doc .tag {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 11px;
+}
+
+/* Inline source reference: small superscript chip after a claim. */
+.ref {
+  display: inline-block;
+  min-width: 16px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 640;
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 0 4px;
+  margin-left: 2px;
+  text-decoration: none;
+  vertical-align: 2px;
+}
+.ref:hover { background: var(--accent); color: #fff; }
+
+@media (max-width: 640px) {
+  .doc { --doc-gap: 24px; font-size: 16px; }
+  .lede { font-size: 17.5px; }
+}
+
+/* ---------- spacing between siblings ----------
+ *
+ * All vertical space in a generated page is arranged here, and its place in the
+ * file is not a matter of tidiness but the reason it works.
+ *
+ * The trap: `.doc > * + *` is only (0,1,0), while every component sets its own
+ * `margin: 0` with a type selector in it — `.doc p` and
+ * `.doc h1, .doc h2, .doc h3` are (0,1,1) and therefore always won. Only
+ * elements *without* a margin rule of their own (`.grid`, `.callout`) got their
+ * 30px; the lede stuck to the title and every heading to the block above it.
+ * There once was a `margin-bottom: -12px` on the headings to mask that, and it
+ * then leaked into every container with a smaller spacing of its own: in a
+ * `.card` it became 8 − 12 = −4 and the heading slid over its own paragraph.
+ *
+ * That is why every rule here carries at least one type selector, so that it
+ * weighs as much as the reset, and sits all the way at the bottom, so that the
+ * tie falls our way on source order. Do not move this block up and never use a
+ * negative margin here: the first breaks it silently, the second leaks into
+ * every container.
+ *
+ * And then the same bug came back a second time, in both halves at once. The
+ * block claimed the bottom of the file but actually sat in the middle, above
+ * `.doc pre { margin: 0 }` and `.doc ul, .doc ol { margin: 0 }`; and it named
+ * only `h1, h2, h3, p`, so `ul`, `ol`, `pre` and `.quote` had nothing here that
+ * weighed as much as their reset. Measured in a running page: `UL` 0px, `PRE`
+ * 0px, `BLOCKQUOTE.quote` 0px, while `H2` and `.card` did get their 30px — and
+ * the markup `src/prompts/page-render.md` teaches the model hits that on every
+ * generated page. So: every element type that resets its own margin needs a
+ * line here, and this block really does have to be the last thing in the file.
+ * `.quote` is (0,1,0) and loses to `.doc > * + blockquote` at (0,1,1), which is
+ * why the element and not the class is named.
+ *
+ * The order within the block matters too: from roomy to tight, because at equal
+ * specificity the last one wins. */
+.doc > * + * { margin-top: var(--doc-gap); }
+.doc > * + h1,
+.doc > * + h2,
+.doc > * + h3,
+.doc > * + p,
+.doc > * + ul,
+.doc > * + ol,
+.doc > * + pre,
+.doc > * + table,
+.doc > * + blockquote { margin-top: var(--doc-gap); }
+
+/* Exceptions: what belongs together sits closer together. */
+.doc > p + p { margin-top: 14px; }
+.doc > h2 + *,
+.doc > h3 + * { margin-top: 18px; }
+.doc > .eyebrow + * { margin-top: 12px; }
+.doc > .title + .lede { margin-top: 14px; }
+.doc > * + .divider { margin-top: var(--doc-gap); }

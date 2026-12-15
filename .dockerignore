@@ -1,0 +1,29 @@
+# The index belongs in a volume, not in the image (see Dockerfile). A local
+# data/ that got copied along would smuggle an index from another machine into
+# the image, and the first volume mount would then hide it again — leaving you
+# unsure what you are actually running.
+data/
+# The ingest token lives in here.
+.env
+# Certificates stay out of image layers; the build gets the CA as a secret.
+*.pem
+.crawl.json
+.crawl.json.lock
+.crawl.json.*.tmp
+.upload-folder.json
+.upload-folder.json.lock
+.upload-folder.json.*.tmp
+.jira.json
+.jira.json.lock
+.jira.json.*.tmp
+node_modules/
+.git/
+.claude/
+*.md
+!help/*.md
+!src/prompts/page-render.md
+Dockerfile
+.dockerignore
+tests/
+# Manifests belong in the repo, not in the image.
+k8s/

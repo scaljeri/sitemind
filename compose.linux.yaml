@@ -1,0 +1,8 @@
+# Docker Engine on Linux only: it does not resolve host.docker.internal by
+# itself. Docker Desktop and Podman do, and Podman refuses to start a
+# container with host-gateway when it finds no host address for it, so this
+# is not in compose.yaml. Add it with -f compose.yaml -f compose.linux.yaml.
+services:
+  sitemind:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -1,0 +1,44 @@
+{
+  "name": "sitemind",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "author": "Lucas Calje",
+  "type": "module",
+  "description": "Give your static site a mind. Receives content through an upload API, indexes it locally and answers questions with citations.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --import tsx src/server.ts",
+    "dev": "tsx watch src/server.ts",
+    "upload": "node scripts/upload.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import ./scripts/isolate-fixture-env.mjs --import tsx --test --test-timeout=300000 \"tests/*.test.mts\"",
+    "test:e2e": "node scripts/e2e.mjs",
+    "benchmark": "tsx scripts/benchmark.mts",
+    "benchmark:upload": "tsx scripts/benchmark-upload.mts",
+    "evaluate": "node scripts/evaluate.js",
+    "build": "set -a; [ -f .env ] && . ./.env; set +a; ${CONTAINER_ENGINE:-docker} build ${BUILD_PLATFORM:+--platform $BUILD_PLATFORM} $([ -f ca-bundle.pem ] && echo --secret id=npm_ca,src=ca-bundle.pem) -t sitemind:latest .",
+    "tag": "set -a; [ -f .env ] && . ./.env; set +a; ${CONTAINER_ENGINE:-docker} tag sitemind:latest ${REGISTRY_HOST:?set REGISTRY_HOST in .env}/${REGISTRY_PROJECT:?set REGISTRY_PROJECT in .env}/sitemind:${npm_package_version}",
+    "push": "npm run tag && set -a; [ -f .env ] && . ./.env; set +a; ${CONTAINER_ENGINE:-docker} push $REGISTRY_HOST/$REGISTRY_PROJECT/sitemind:${npm_package_version}"
+  },
+  "dependencies": {
+    "@fastify/static": "^10.1.3",
+    "@modelcontextprotocol/node": "^2.1.0",
+    "@modelcontextprotocol/server": "^2.1.0",
+    "cheerio": "^1.2.0",
+    "domhandler": "^6.0.1",
+    "fastify": "^5.12.1",
+    "mammoth": "^1.13.0",
+    "openid-client": "^6.9.1",
+    "pdfjs-dist": "^6.5.438",
+    "undici": "^7.29.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2"
+  }
+}

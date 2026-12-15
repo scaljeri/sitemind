@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Ten read-only, independent evaluation questions for the SiteMind MCP server,
+  one <qa_pair> per question with its expected answer.
+
+  They are answered against the fixture corpus in docs/MCP.md, not against live
+  content: a question whose answer moves with tomorrow's upload measures nothing.
+  tests/mcp-evaluation.test.mts reads both files, uploads the corpus and solves all ten
+  through POST /mcp, so this file cannot drift away from what the tools return.
+-->
+<evaluation>
+  <qa_pair>
+    <question>Exactly one of the configured sources has never had a page pushed into it. Give its id.</question>
+    <answer>scratch</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>One source holds only pages whose last reported change date is unknown. Give that source's title exactly as it is configured.</question>
+    <answer>Decommissioned wiki</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Of every page that does report a change date, which one reports the oldest? Give the page title.</question>
+    <answer>Your first week</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Above which single amount in euro does a claim need a receipt attached? Answer with digits only.</question>
+    <answer>25</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Unused leave beyond the carry-over limit disappears on a fixed date each year. Give that date as DD-MM.</question>
+    <answer>31-03</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The operations page about getting a copy of the database back into service breaks the work into a list of steps. How many steps does that list hold?</question>
+    <answer>5</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Of the two tokens the runbook says to rotate, one goes first. Name the environment variable that holds it.</question>
+    <answer>SITEMIND_MCP_TOKEN</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The decommissioned wiki names the final release in a line of visual add-ons. What is that release called?</question>
+    <answer>Meadow</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The runbook quotes two measured throughput figures for uploading in parallel. Give the higher one, in items per second.</question>
+    <answer>7.8</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Search returns a deep link for the section that fixes the monthly deadline for reimbursement claims. What is the fragment identifier, without the #?</question>
+    <answer>cut-off</answer>
+  </qa_pair>
+</evaluation>
